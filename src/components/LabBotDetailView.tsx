@@ -478,12 +478,15 @@ export const LabBotDetailView: React.FC<LabBotDetailViewProps> = ({
   existingDepthVariant,
   onOpenBot,
 }) => {
+  // Bekreftelse vises på siden (ikke window.confirm, som nettleserpanelet i appen ikke viser).
+  const [confirmingDepthVariant, setConfirmingDepthVariant] = React.useState(false);
+  React.useEffect(() => {
+    setConfirmingDepthVariant(false);
+  }, [bot.id]);
   const handleCreateDepthVariant = () => {
     if (!onCreateDepthVariant) return;
-    const ok = window.confirm(
-      `Lage ${bot.mTag}-D1? Den får samme hjerne (vekter) som ${bot.mTag}-D0, ser ett halvtrekk lenger, og starter uten rating («Ikke målt»). ${bot.mTag}-D0 endres ikke.`
-    );
-    if (ok) onCreateDepthVariant(bot, 1);
+    setConfirmingDepthVariant(false);
+    onCreateDepthVariant(bot, 1);
   };
 
   const analysis = React.useMemo(() => {
@@ -558,10 +561,33 @@ export const LabBotDetailView: React.FC<LabBotDetailViewProps> = ({
                   >
                     Åpne {formatBotDisplayTag(existingDepthVariant)}
                   </button>
+                ) : confirmingDepthVariant ? (
+                  <div className="flex flex-col gap-2 rounded-lg border border-sky-500/40 bg-sky-500/10 p-3">
+                    <p className="text-xs text-sky-100 leading-relaxed">
+                      Lage {bot.mTag}-D1? Den får samme hjerne (vekter) som {bot.mTag}-D0, ser ett
+                      halvtrekk lenger, og starter uten rating («Ikke målt»). {bot.mTag}-D0 endres ikke.
+                    </p>
+                    <div className="flex flex-wrap gap-2">
+                      <button
+                        type="button"
+                        onClick={handleCreateDepthVariant}
+                        className="px-3 py-1.5 rounded-lg bg-sky-500 hover:bg-sky-400 text-xs font-bold text-slate-950 transition-colors cursor-pointer"
+                      >
+                        Ja, lag {bot.mTag}-D1
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setConfirmingDepthVariant(false)}
+                        className="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-xs font-semibold text-slate-200 transition-colors cursor-pointer"
+                      >
+                        Avbryt
+                      </button>
+                    </div>
+                  </div>
                 ) : (
                   <button
                     type="button"
-                    onClick={handleCreateDepthVariant}
+                    onClick={() => setConfirmingDepthVariant(true)}
                     className="px-3 py-1.5 rounded-lg bg-sky-500 hover:bg-sky-400 text-xs font-bold text-slate-950 transition-colors cursor-pointer"
                   >
                     Lag D1-versjon
