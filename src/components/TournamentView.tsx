@@ -3,20 +3,13 @@ import { Chess } from 'chess.js';
 import {
   Trophy,
   Play,
-  Pause,
-  FastForward,
-  RotateCcw,
-  Swords,
+  Square,
   CheckCircle2,
   ChevronLeft,
   ChevronRight,
   SkipBack,
   SkipForward,
-  Eye,
-  EyeOff,
-  Zap,
   Award,
-  Layers,
   TrendingUp,
   Cpu,
   Grid,
@@ -386,8 +379,9 @@ export const TournamentView: React.FC<TournamentViewProps> = ({
     'points_desc' | 'turn_elo_desc' | 'turn_elo_asc' | 'initial_elo_desc' | 'gen_desc' | 'gen_asc'
   >('turn_elo_desc');
 
-  // Multi-tournament series state (for statistical convergence with training disabled)
-  const [seriesCountToRun, setSeriesCountToRun] = useState<number>(3);
+  // Konfigurasjon: antall turneringer (1 som standard) og visning («result» = bare resultat, «watch» = se partiene)
+  const [seriesCountToRun, setSeriesCountToRun] = useState<number>(1);
+  const [viewMode, setViewMode] = useState<'result' | 'watch'>('result');
   const [seriesProgress, setSeriesProgress] = useState<{
     current: number;
     total: number;
@@ -426,6 +420,10 @@ export const TournamentView: React.FC<TournamentViewProps> = ({
   const rngRef = useRef<SeededRandom>(new SeededRandom(1337));
   const tempInputRef = useRef<Float32Array>(new Float32Array(INPUT_DIM));
   const seriesSeedOffsetRef = useRef<number>(0);
+  // Settes true ved Stopp: serien avbrytes før neste parti og ingenting lagres
+  const seriesCancelRef = useRef<boolean>(false);
+  // Settes true ved Start i «Se partiene»: ratingen lagres automatisk når turneringen er ferdig
+  const autoSaveWhenFinishedRef = useRef<boolean>(false);
 
   // Cache instantiated MlpValueNetwork for every GenM bot AND every «Mine botter» participant
   const netById = useMemo(() => {
@@ -860,6 +858,7 @@ export const TournamentView: React.FC<TournamentViewProps> = ({
   const handleRunTournamentSeries = useCallback(
     async (countToRun: number) => {
       if (seriesProgress) return;
+      seriesCancelRef.current = false;
       setIsAutoPlaying(false);
       liveStateRef.current = null;
       liveMatchIdRef.current = null;
@@ -881,12 +880,14 @@ export const TournamentView: React.FC<TournamentViewProps> = ({
         setSeriesProgress({ current: s, total: countToRun, gamesDone: totalSeriesGames, gamesTotal });
         seriesSeedOffsetRef.current = s * 10007;
         await new Promise((r) => setTimeout(r, 15));
+        if (seriesCancelRef.current) break;
 
         const schedule = generateBergerSchedule5x5(pIds, format);
         // Spill i små porsjoner slik at siden svarer og fremdriften vises underveis
         const completedSchedule: TournamentMatch5x5[] = [];
         let sliceStart = performance.now();
         for (let idx = 0; idx < schedule.length; idx++) {
+          if (seriesCancelRef.current) break;
           completedSchedule.push(simulateCompleteMatchSync(schedule[idx], idx));
           if (performance.now() - sliceStart > 60) {
             setSeriesProgress({
@@ -899,6 +900,7 @@ export const TournamentView: React.FC<TournamentViewProps> = ({
             sliceStart = performance.now();
           }
         }
+        if (seriesCancelRef.current) break;
         lastTournamentMatches = completedSchedule;
         totalSeriesGames += completedSchedule.length;
 
@@ -956,6 +958,9 @@ export const TournamentView: React.FC<TournamentViewProps> = ({
 
       seriesSeedOffsetRef.current = 0;
       setSeriesProgress(null);
+
+      // Stoppet underveis: ingenting lagres, og tabellen beholdes som den var
+      if (seriesCancelRef.current) return;
 
       // Når serien er ferdig lagres målt rating for alle treningsbotter som har spilt.
       // Brukerbotter lagres aldri med ny rating her (samme regel som enkeltturnering).
@@ -1027,62 +1032,6 @@ export const TournamentView: React.FC<TournamentViewProps> = ({
     ]
   );
 
-  // Simulate single match
-  const handleSimulateSingleMatch = useCallback(
-    (matchId: string) => {
-      setIsAutoPlaying(false);
-      liveStateRef.current = null;
-      liveMatchIdRef.current = null;
-      setViewingMoveIndex(null);
-
-      setMatches((prev) =>
-        prev.map((m, idx) => {
-          if (m.id !== matchId || m.status === 'completed') return m;
-          return simulateCompleteMatchSync(m, idx);
-        })
-      );
-      setActiveMatchId(matchId);
-      soundEffects.playMove();
-    },
-    [simulateCompleteMatchSync]
-  );
-
-  // Simulate all matches in a round
-  const handleSimulateRound = useCallback(
-    (roundNumber: number) => {
-      setIsAutoPlaying(false);
-      liveStateRef.current = null;
-      liveMatchIdRef.current = null;
-      setViewingMoveIndex(null);
-
-      let lastId: string | null = null;
-      setMatches((prev) =>
-        prev.map((m, idx) => {
-          if (m.round !== roundNumber || m.status === 'completed') return m;
-          lastId = m.id;
-          return simulateCompleteMatchSync(m, idx);
-        })
-      );
-      if (lastId) setActiveMatchId(lastId);
-      soundEffects.playCapture();
-    },
-    [simulateCompleteMatchSync]
-  );
-
-  // Simulate entire remaining tournament
-  const handleSimulateAllRemaining = useCallback(() => {
-    setIsAutoPlaying(false);
-    liveStateRef.current = null;
-    liveMatchIdRef.current = null;
-    setViewingMoveIndex(null);
-
-    setMatches((prev) =>
-      prev.map((m, idx) =>
-        m.status === 'completed' ? m : simulateCompleteMatchSync(m, idx)
-      )
-    );
-    soundEffects.playGameOver(true);
-  }, [simulateCompleteMatchSync]);
 
   // Auto-play tournament:
   // In headless mode (!showVisualBoard) or 'fast'/'instant' speed, executes all 8 games of the current round simultaneously in parallel!
@@ -1317,8 +1266,43 @@ export const TournamentView: React.FC<TournamentViewProps> = ({
   const gamesPerBot = Math.max(1, numBots - 1) * cyclesCount;
   const singleTotalGames = (numBots * (numBots - 1)) / 2;
   const doubleTotalGames = numBots * (numBots - 1);
-  const quadTotalGames = numBots * (numBots - 1) * 2;
   const isTournamentFinished = completedCount === totalCount && totalCount > 0;
+  // Turneringen kjører: enten en serie (uten brett) eller live-avspilling av én turnering med brett
+  const isRunning = Boolean(seriesProgress) || isAutoPlaying;
+  const gamesPerTournamentCfg = format === 'single' ? singleTotalGames : doubleTotalGames;
+
+  // Start: «Bare resultat» kjører serien uten brett. «Se partiene» (bare 1 turnering) spilles live,
+  // og ratingen lagres av effekten under når siste parti er spilt.
+  const handleStart = () => {
+    if (participantBots.length < 2 || isRunning) return;
+    setCalibrationSavedMsg(null);
+    if (viewMode === 'watch' && seriesCountToRun === 1) {
+      handleResetTournament();
+      setShowVisualBoard(true);
+      autoSaveWhenFinishedRef.current = true;
+      setIsAutoPlaying(true);
+    } else {
+      setShowVisualBoard(false);
+      void handleRunTournamentSeries(seriesCountToRun);
+    }
+  };
+
+  // Stopp: ingenting lagres. Serien avbrytes før neste parti.
+  const handleStop = () => {
+    seriesCancelRef.current = true;
+    autoSaveWhenFinishedRef.current = false;
+    setIsAutoPlaying(false);
+    setSeriesProgress(null);
+    setCalibrationSavedMsg('Turneringen ble stoppet. Ingen rating er lagret.');
+  };
+
+  // «Se partiene»: lagre ratingen automatisk når den ene turneringen er ferdig spilt
+  useEffect(() => {
+    if (!isTournamentFinished || !autoSaveWhenFinishedRef.current) return;
+    autoSaveWhenFinishedRef.current = false;
+    setIsAutoPlaying(false);
+    void handleUpdateRatingsFromTournamentResult();
+  }, [isTournamentFinished, handleUpdateRatingsFromTournamentResult]);
   const currentBoardFormatInfo =
     TOURNAMENT_BOARD_FORMATS.find((f) => f.id === boardFormat) || TOURNAMENT_BOARD_FORMATS[0];
 
@@ -1359,7 +1343,7 @@ export const TournamentView: React.FC<TournamentViewProps> = ({
           <div>
             <div className="flex flex-wrap items-center gap-2">
               <h1 className="text-lg sm:text-xl font-bold text-white tracking-tight">
-                {currentBoardFormatInfo.label}: {numBots} Deltakere ({boardsPerRound} partier samtidig · Alle mot alle)
+                {currentBoardFormatInfo.label}: {numBots} Deltakere · Alle mot alle
               </h1>
               <span className="text-xs font-mono text-emerald-300 bg-emerald-500/15 border border-emerald-400/30 px-2 py-0.5 rounded-md">
                 {boardFormat} · Maks {maxPlies} halvtrekk = remis
@@ -1370,118 +1354,24 @@ export const TournamentView: React.FC<TournamentViewProps> = ({
             </p>
           </div>
         </div>
-
-        {/* Action Controls */}
-        <div className="flex flex-wrap items-center gap-2 shrink-0">
-          <button
-            type="button"
-            onClick={() => {
-              if (isTournamentFinished) {
-                handleResetTournament();
-                setIsAutoPlaying(true);
-              } else {
-                setIsAutoPlaying((prev) => !prev);
-              }
-            }}
-            className={`px-4 py-2 rounded-xl text-xs font-bold flex items-center gap-2 transition-all cursor-pointer whitespace-nowrap shrink-0 ${
-              isAutoPlaying
-                ? 'bg-rose-500 hover:bg-rose-400 text-white shadow-lg shadow-rose-500/20'
-                : 'bg-amber-400 hover:bg-amber-300 text-slate-950 shadow-lg shadow-amber-400/20'
-            }`}
-          >
-            {isAutoPlaying ? (
-              <>
-                <Pause className="w-3.5 h-3.5 fill-current" />
-                <span>Pause turnering</span>
-              </>
-            ) : (
-              <>
-                <Play className="w-3.5 h-3.5 fill-current" />
-                <span>
-                  {completedCount === 0
-                    ? `Start (${boardsPerRound} partier samtidig)`
-                    : isTournamentFinished
-                    ? `Start på nytt (${boardsPerRound} samtidig)`
-                    : `Fortsett (${boardsPerRound} samtidig)`}
-                </span>
-              </>
-            )}
-          </button>
-
-          <button
-            type="button"
-            disabled={isTournamentFinished}
-            onClick={() => handleSimulateRound(selectedRoundTab)}
-            className={`px-3.5 py-2 rounded-xl text-xs font-semibold border flex items-center gap-1.5 transition-all whitespace-nowrap shrink-0 ${
-              isTournamentFinished
-                ? 'bg-slate-900 border-slate-800 text-slate-600 cursor-not-allowed'
-                : 'bg-slate-800 hover:bg-slate-700 border-slate-700 text-slate-200 hover:text-white cursor-pointer'
-            }`}
-          >
-            <Swords className="w-3.5 h-3.5 text-amber-400" />
-            <span>Simuler Runde {selectedRoundTab} ({boardsPerRound} kamper)</span>
-          </button>
-
-          <button
-            type="button"
-            disabled={isTournamentFinished}
-            onClick={handleSimulateAllRemaining}
-            className={`px-3.5 py-2 rounded-xl text-xs font-semibold border flex items-center gap-1.5 transition-all whitespace-nowrap shrink-0 ${
-              isTournamentFinished
-                ? 'bg-slate-900 border-slate-800 text-slate-600 cursor-not-allowed'
-                : 'bg-emerald-500/15 hover:bg-emerald-500/25 border-emerald-500/30 text-emerald-300 cursor-pointer'
-            }`}
-          >
-            <FastForward className="w-3.5 h-3.5" />
-            <span>Lyn-simuler alle ({totalCount - completedCount} kamper)</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => setShowVisualBoard((prev) => !prev)}
-            className={`px-3 py-2 rounded-xl text-xs font-semibold border flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
-              showVisualBoard
-                ? 'bg-sky-500/20 border-sky-400/50 text-sky-200'
-                : 'bg-slate-950 hover:bg-slate-800 border-slate-800 text-slate-300'
-            }`}
-            title={`Vis eller skjul visuelt ${boardFormat}-brett`}
-          >
-            {showVisualBoard ? (
-              <>
-                <EyeOff className="w-3.5 h-3.5 text-sky-400" />
-                <span>Skjul visuelt brett (Hurtig)</span>
-              </>
-            ) : (
-              <>
-                <Eye className="w-3.5 h-3.5 text-slate-400" />
-                <span>Vis {boardFormat}-brett</span>
-              </>
-            )}
-          </button>
-
-          <button
-            type="button"
-            onClick={() => handleResetTournament()}
-            className="px-3 py-2 rounded-xl text-xs font-semibold bg-slate-950 hover:bg-slate-800 border border-slate-800 text-slate-300 hover:text-white flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap shrink-0"
-          >
-            <RotateCcw className="w-3.5 h-3.5" />
-            <span>Nullstill</span>
-          </button>
-        </div>
       </div>
 
-      {/* BOARD FORMAT SELECTOR BAR: 5×5 Minisjakk · 6×6 Overføringsbrett · 8×8 Ordinær Sjakk */}
-      <div className="bg-slate-900/90 border border-sky-500/30 rounded-2xl p-4 flex flex-col lg:flex-row lg:items-center justify-between gap-3">
-        <div className="space-y-0.5">
-          <div className="text-xs font-bold text-white flex items-center gap-2">
-            <Layers className="w-4 h-4 text-sky-400" />
-            <span>Velg Brettformat for Turneringen (5×5 → 6×6 Kunnskapsoverføring → 8×8 Ordinær Sjakk)</span>
-          </div>
-          <p className="text-[11px] text-slate-400">
-            GenM-hjernene (trent på 5×5 ruter) bruker 5×5 sub-vindu-projeksjon på 6×6 og 8×8 for å ta med seg sine lærte mønstre videre til større brett.
-          </p>
-        </div>
+      {/* KONFIGURER TURNERINGEN: alt oppsett samlet her, med én startknapp */}
+      <div className="bg-slate-900/90 border border-amber-400/35 rounded-2xl p-4 sm:p-5 flex flex-col gap-5">
+        <h2 className="text-sm font-bold text-white">Konfigurer turneringen</h2>
 
+        <fieldset
+          disabled={isRunning}
+          className={`min-w-0 m-0 p-0 border-0 flex flex-col gap-5 transition-opacity ${isRunning ? 'opacity-60' : ''}`}
+        >
+          {/* 1. Brett */}
+          <section className="space-y-3">
+            <div className="space-y-0.5">
+              <div className="text-xs font-bold text-white">1. Brett</div>
+              <p className="text-[11px] text-slate-400">
+                GenM-hjernene (trent på 5×5 ruter) bruker 5×5 sub-vindu-projeksjon på 6×6 og 8×8 for å ta med seg sine lærte mønstre videre til større brett.
+              </p>
+            </div>
         <div className="flex flex-wrap items-center gap-2">
           {BOARD_SELECTOR_SLOTS.map((slot) => {
             if (!slot.meta) {
@@ -1540,14 +1430,14 @@ export const TournamentView: React.FC<TournamentViewProps> = ({
             );
           })}
         </div>
-      </div>
+          </section>
 
-      {/* LAST INN BOTTER: ett samlet valg av deltakere (GenM-botter og «Mine botter») */}
-      <div className="bg-slate-900/90 border border-amber-400/35 rounded-2xl p-4 space-y-3">
+          {/* 2. Deltakere */}
+          <section className="space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div>
             <h2 className="text-sm font-bold text-white">
-              Last inn botter ({numBots} / {MAX_TOURNAMENT_BOTS})
+              2. Deltakere ({numBots} / {MAX_TOURNAMENT_BOTS})
             </h2>
             <p className="text-[11px] text-slate-400">
               Klikk på en bot for å legge til eller fjerne. Ratingene vises for valgt brettstørrelse ({boardFormat}).
@@ -1655,123 +1545,206 @@ export const TournamentView: React.FC<TournamentViewProps> = ({
         {boardFormat !== '5x5' && allAvailableBots.some((b) => getBotSearchDepth(b) > 0) && (
           <p className="text-[11px] text-slate-500">D1 spiller foreløpig bare 5×5.</p>
         )}
+          </section>
+
+          {/* 3. Møter */}
+          <section className="space-y-2">
+            <div className="space-y-0.5">
+              <div className="text-xs font-bold text-white">3. Møter</div>
+              <p className="text-[11px] text-slate-400">
+                Hvor mange partier hver deltaker spiller mot de andre i én turnering.
+              </p>
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              {(
+                [
+                  { id: 'single', label: 'Én gang', games: singleTotalGames },
+                  { id: 'double', label: 'Hvit og svart (standard)', games: doubleTotalGames },
+                ] as { id: TournamentFormat; label: string; games: number }[]
+              ).map((opt) => {
+                const isSelected = format === opt.id;
+                return (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    onClick={() => {
+                      if (format !== opt.id) {
+                        setFormat(opt.id);
+                        handleResetTournament(
+                          participantBots.map((b) => b.id),
+                          opt.id
+                        );
+                      }
+                    }}
+                    className={`px-3.5 py-2 rounded-xl border text-xs font-bold transition-all cursor-pointer whitespace-nowrap flex flex-col items-start gap-0.5 ${
+                      isSelected
+                        ? 'bg-amber-400 text-slate-950 border-amber-300 shadow-lg shadow-amber-500/20'
+                        : 'bg-slate-950 hover:bg-slate-800 border-slate-800 text-slate-300'
+                    }`}
+                  >
+                    <span>{opt.label}</span>
+                    <span className={`text-[10px] font-mono font-normal ${isSelected ? 'text-slate-800' : 'text-slate-500'}`}>
+                      {opt.games.toLocaleString('nb-NO')} partier per turnering
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+          </section>
+
+          {/* 4. Antall turneringer */}
+          <section className="space-y-2">
+            <div className="space-y-0.5">
+              <div className="text-xs font-bold text-white">4. Antall turneringer</div>
+              <p className="text-[11px] text-slate-400">
+                Turneringene spilles etter hverandre. Botene er fryste i alle.
+              </p>
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              {[1, 3, 5, 10].map((cnt) => {
+                const isSelected = seriesCountToRun === cnt;
+                return (
+                  <button
+                    key={cnt}
+                    type="button"
+                    onClick={() => {
+                      setSeriesCountToRun(cnt);
+                      if (cnt > 1) {
+                        setViewMode('result');
+                        setShowVisualBoard(false);
+                      }
+                    }}
+                    className={`px-3.5 py-2 rounded-xl border text-xs font-bold transition-all cursor-pointer whitespace-nowrap ${
+                      isSelected
+                        ? 'bg-amber-400 text-slate-950 border-amber-300 shadow-lg shadow-amber-500/20'
+                        : 'bg-slate-950 hover:bg-slate-800 border-slate-800 text-slate-300'
+                    }`}
+                  >
+                    {cnt === 1 ? '1 turnering' : `${cnt} turneringer`}
+                  </button>
+                );
+              })}
+            </div>
+          </section>
+
+          {/* 5. Visning */}
+          <section className="space-y-2">
+            <div className="space-y-0.5">
+              <div className="text-xs font-bold text-white">5. Visning</div>
+              <p className="text-[11px] text-slate-400">
+                «Se partiene» viser brettet og kan bare brukes når det er én turnering.
+              </p>
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              {(
+                [
+                  { id: 'result', label: 'Bare resultat (raskt)', disabled: false },
+                  { id: 'watch', label: 'Se partiene', disabled: seriesCountToRun !== 1 },
+                ] as { id: 'result' | 'watch'; label: string; disabled: boolean }[]
+              ).map((opt) => {
+                const isSelected = viewMode === opt.id;
+                return (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    disabled={opt.disabled}
+                    title={opt.disabled ? 'Velg 1 turnering for å se partiene' : undefined}
+                    onClick={() => {
+                      setViewMode(opt.id);
+                      setShowVisualBoard(opt.id === 'watch');
+                    }}
+                    className={`px-3.5 py-2 rounded-xl border text-xs font-bold transition-all whitespace-nowrap cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed ${
+                      isSelected
+                        ? 'bg-amber-400 text-slate-950 border-amber-300 shadow-lg shadow-amber-500/20'
+                        : 'bg-slate-950 hover:bg-slate-800 border-slate-800 text-slate-300'
+                    }`}
+                  >
+                    {opt.label}
+                  </button>
+                );
+              })}
+            </div>
+            {viewMode === 'watch' && seriesCountToRun === 1 && (
+              <div className="flex flex-wrap items-center gap-2 pt-1">
+                <span className="text-xs text-slate-400">Fart:</span>
+                <div className="flex items-center gap-1 bg-slate-950 p-1 rounded-lg border border-slate-800">
+                  {(
+                    [
+                      { id: 'slow', label: 'Rolig' },
+                      { id: 'normal', label: 'Normal' },
+                      { id: 'fast', label: 'Lynrask' },
+                      { id: 'instant', label: 'Maks fart' },
+                    ] as { id: PlaybackSpeed; label: string }[]
+                  ).map((sp) => (
+                    <button
+                      key={sp.id}
+                      type="button"
+                      onClick={() => setPlaybackSpeed(sp.id)}
+                      className={`px-2.5 py-1 rounded-md text-xs font-medium transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
+                        playbackSpeed === sp.id
+                          ? 'bg-amber-400 text-slate-950 font-semibold'
+                          : 'text-slate-400 hover:text-slate-200'
+                      }`}
+                    >
+                      {sp.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
+          </section>
+        </fieldset>
+
+        {/* 6. Oppsummering */}
+        <p className="text-xs text-slate-300 font-mono border-t border-slate-800 pt-3">
+          {numBots} botter · {format === 'single' ? 'én gang' : 'hvit og svart'} · {seriesCountToRun}{' '}
+          {seriesCountToRun === 1 ? 'turnering' : 'turneringer'} = {(gamesPerTournamentCfg * seriesCountToRun).toLocaleString('nb-NO')} partier · {boardFormat.replace('x', '×')} · maks {maxPlies} halvtrekk. Ratingen lagres automatisk når alt er ferdig.
+        </p>
+
+        {/* 7. Start / Stopp */}
+        <div className="flex flex-col sm:flex-row sm:items-center gap-3">
+          {isRunning ? (
+            <button
+              type="button"
+              onClick={handleStop}
+              className="w-full sm:w-auto px-6 py-3 rounded-xl bg-rose-500 hover:bg-rose-400 text-white text-sm font-bold shadow-lg shadow-rose-500/20 flex items-center justify-center gap-2 transition-all cursor-pointer"
+            >
+              <Square className="w-4 h-4 fill-current" />
+              <span>Stopp</span>
+            </button>
+          ) : (
+            <button
+              type="button"
+              onClick={handleStart}
+              disabled={numBots < 2}
+              className={`w-full sm:w-auto px-6 py-3 rounded-xl text-sm font-bold flex items-center justify-center gap-2 transition-all ${
+                numBots < 2
+                  ? 'bg-slate-800 text-slate-500 cursor-not-allowed'
+                  : 'bg-amber-400 hover:bg-amber-300 text-slate-950 shadow-lg shadow-amber-400/20 cursor-pointer'
+              }`}
+            >
+              <Play className="w-4 h-4 fill-current" />
+              <span>Start</span>
+            </button>
+          )}
+          {!isRunning && numBots < 2 && (
+            <p className="text-xs text-amber-300">Velg minst 2 deltakere for å starte.</p>
+          )}
+        </div>
       </div>
 
-      {/* Progress, Speed & Series Format Bar */}
-      <div className="bg-slate-900/70 border border-slate-800/80 rounded-xl px-4 py-2.5 flex flex-wrap items-center justify-between gap-4">
-        <div className="flex items-center gap-3 flex-1 min-w-[240px]">
-          <span className="text-xs font-semibold text-slate-300 whitespace-nowrap">
-            Fremdrift ({boardFormat}): <span className="font-mono text-white tabular-nums">{completedCount} / {totalCount}</span> partier
-          </span>
-          <div className="flex-1 max-w-xs h-2 bg-slate-950 rounded-full overflow-hidden border border-slate-800">
-            <div
-              className="h-full bg-amber-400 transition-all duration-300"
-              style={{
-                width: `${totalCount > 0 ? Math.round((completedCount / totalCount) * 100) : 0}%`,
-              }}
-            />
-          </div>
-          <span className="text-[11px] font-mono text-emerald-300 hidden sm:inline-flex items-center gap-1">
-            <Zap className="w-3 h-3 text-amber-400" />
-            {boardsPerRound} partier/runde · maks {maxPlies} halvtrekk = remis
-          </span>
-        </div>
-
-        <div className="flex flex-wrap items-center gap-4">
-          {/* Speed */}
-          <div className="flex items-center gap-1.5">
-            <span className="text-xs text-slate-400">Hastighet:</span>
-            <div className="flex items-center gap-1 bg-slate-950 p-1 rounded-lg border border-slate-800">
-              {(
-                [
-                  { id: 'slow', label: 'Rolig' },
-                  { id: 'normal', label: 'Normal' },
-                  { id: 'fast', label: `Lynrask (${boardsPerRound}/runde)` },
-                  { id: 'instant', label: `Maks fart (${boardsPerRound}/runde)` },
-                ] as { id: PlaybackSpeed; label: string }[]
-              ).map((sp) => (
-                <button
-                  key={sp.id}
-                  type="button"
-                  onClick={() => setPlaybackSpeed(sp.id)}
-                  className={`px-2.5 py-1 rounded-md text-xs font-medium transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
-                    playbackSpeed === sp.id
-                      ? 'bg-amber-400 text-slate-950 font-semibold'
-                      : 'text-slate-400 hover:text-slate-200'
-                  }`}
-                >
-                  {sp.label}
-                </button>
-              ))}
-            </div>
-          </div>
-
-          {/* Series Format */}
-          <div className="flex items-center gap-1.5">
-            <span className="text-xs text-slate-400">Format:</span>
-            <div className="flex items-center gap-1 bg-slate-950 p-1 rounded-lg border border-slate-800">
-              {(
-                [
-                  { id: 'single', label: `1× Enkel (${singleTotalGames})` },
-                  { id: 'double', label: `2× Hvit & Sort (${doubleTotalGames} - Standard)` },
-                  { id: 'quad', label: `4× Serie (${quadTotalGames})` },
-                ] as { id: TournamentFormat; label: string }[]
-              ).map((fmt) => (
-                <button
-                  key={fmt.id}
-                  type="button"
-                  onClick={() => {
-                    if (format !== fmt.id) {
-                      setFormat(fmt.id);
-                      handleResetTournament(
-                        participantBots.map((b) => b.id),
-                        fmt.id
-                      );
-                    }
-                  }}
-                  className={`px-2.5 py-1 rounded-md text-xs font-medium transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
-                    format === fmt.id
-                      ? 'bg-slate-800 text-white font-semibold'
-                      : 'text-slate-400 hover:text-slate-200'
-                  }`}
-                >
-                  {fmt.label}
-                </button>
-              ))}
-            </div>
-          </div>
-
-          {/* Multi-Tournament Series Runner */}
-          <div className="flex items-center gap-1.5">
-            <span className="text-xs text-slate-400">Flerserie:</span>
-            <div className="flex items-center gap-1 bg-slate-950 p-1 rounded-lg border border-slate-800">
-              {[3, 5, 10].map((cnt) => (
-                <button
-                  key={cnt}
-                  type="button"
-                  onClick={() => setSeriesCountToRun(cnt)}
-                  className={`px-2 py-1 rounded text-xs font-mono cursor-pointer ${
-                    seriesCountToRun === cnt
-                      ? 'bg-sky-400 text-slate-950 font-bold'
-                      : 'text-slate-400 hover:text-white'
-                  }`}
-                >
-                  {cnt}×
-                </button>
-              ))}
-              <button
-                type="button"
-                disabled={Boolean(seriesProgress)}
-                onClick={() => handleRunTournamentSeries(seriesCountToRun)}
-                className="px-2.5 py-1 rounded-md bg-sky-500/20 hover:bg-sky-500/30 border border-sky-400/40 text-sky-200 text-xs font-semibold cursor-pointer whitespace-nowrap"
-                title="Kjører flere turneringer etter hverandre automatisk med trening deaktivert for bedre statistikk"
-              >
-                {seriesProgress
-                  ? `Kjører ${seriesProgress.current}/${seriesProgress.total}…`
-                  : `Kjør ${seriesCountToRun} turneringer`}
-              </button>
-            </div>
-          </div>
+      {/* Fremdrift for gjeldende turnering */}
+      <div className="flex flex-wrap items-center gap-3 px-1">
+        <span className="text-xs font-semibold text-slate-300 whitespace-nowrap">
+          Fremdrift ({boardFormat}): <span className="font-mono text-white tabular-nums">{completedCount} / {totalCount}</span> partier i gjeldende turnering
+        </span>
+        <div className="flex-1 max-w-xs h-2 bg-slate-950 rounded-full overflow-hidden border border-slate-800">
+          <div
+            className="h-full bg-amber-400 transition-all duration-300"
+            style={{
+              width: `${totalCount > 0 ? Math.round((completedCount / totalCount) * 100) : 0}%`,
+            }}
+          />
         </div>
       </div>
 
@@ -1807,7 +1780,7 @@ export const TournamentView: React.FC<TournamentViewProps> = ({
       )}
       {!seriesProgress && seriesResult && (
         <div className="bg-slate-900 border border-emerald-500/40 rounded-2xl p-4 text-sm text-emerald-200">
-          Serien er ferdig ({seriesResult.format}): {seriesResult.tournaments} turneringer ·{' '}
+          Serien er ferdig ({seriesResult.format}): {seriesResult.tournaments} {seriesResult.tournaments === 1 ? 'turnering' : 'turneringer'} ·{' '}
           {seriesResult.games.toLocaleString('nb-NO')} partier · ny rating lagret for{' '}
           {seriesResult.savedBots} treningsbot(er) kl.{' '}
           {new Date(seriesResult.finishedAtIso).toLocaleTimeString('nb-NO', {
@@ -1890,25 +1863,6 @@ export const TournamentView: React.FC<TournamentViewProps> = ({
                     ? `Spiller (${activeMatch.moves.length} / ${maxPlies} halvtrekk)`
                     : 'Ikke startet'}
                 </span>
-              </div>
-
-              <div className="flex items-center gap-1.5">
-                {activeMatch && activeMatch.status !== 'completed' && (
-                  <button
-                    type="button"
-                    onClick={() => handleSimulateSingleMatch(activeMatch.id)}
-                    className="px-2.5 py-1 rounded-lg bg-amber-400/15 hover:bg-amber-400/25 border border-amber-400/30 text-amber-300 text-xs font-semibold transition-colors cursor-pointer"
-                  >
-                    Avgjør nå
-                  </button>
-                )}
-                <button
-                  type="button"
-                  onClick={() => setShowVisualBoard(false)}
-                  className="px-2 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 text-[11px] cursor-pointer"
-                >
-                  Skjul brett
-                </button>
               </div>
             </div>
 
@@ -2542,49 +2496,17 @@ export const TournamentView: React.FC<TournamentViewProps> = ({
                 Turneringen måler bare. Alle botter er fryst og lærer ikke underveis.
               </p>
 
-              {/* POST-TOURNAMENT ELO UPDATE PANEL */}
+              {/* Lagring: ratingen lagres automatisk når alle partiene er spilt. Ingen egen knapp. */}
               <div className="p-4 bg-slate-950/90 border-t border-slate-800 flex flex-col gap-3">
-                <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
-                  <div className="space-y-1.5">
-                    <div className="flex flex-wrap items-center gap-2 text-xs font-bold text-white">
-                      <TrendingUp className="w-4 h-4 text-emerald-400" />
-                      <span>Lagre turneringsresultat</span>
-                    </div>
-                    <p className="text-[11px] text-slate-400 font-mono">
-                      Ratingene lagres slik de er målt. Flere botter kan ha samme rating.
-                    </p>
+                <div className="space-y-1.5">
+                  <div className="flex flex-wrap items-center gap-2 text-xs font-bold text-white">
+                    <TrendingUp className="w-4 h-4 text-emerald-400" />
+                    <span>Lagre turneringsresultat</span>
                   </div>
-
-                  <div className="flex flex-wrap items-center gap-2 shrink-0">
-                    <div className="flex flex-col items-end gap-1">
-                      <button
-                        type="button"
-                        onClick={handleUpdateRatingsFromTournamentResult}
-                        disabled={!isTournamentFinished}
-                        title={
-                          isTournamentFinished
-                            ? 'Lagre godkjente ratinger i hovedtabellen'
-                            : 'Ferdigspill turneringen før ratingen kan oppdateres'
-                        }
-                        className={`px-4 py-2.5 rounded-xl text-xs font-bold shadow-lg transition-all flex items-center gap-1.5 whitespace-nowrap shrink-0 ${
-                          isTournamentFinished
-                            ? 'bg-emerald-400 hover:bg-emerald-300 text-slate-950 shadow-emerald-500/20 cursor-pointer'
-                            : 'bg-slate-800 text-slate-500 cursor-not-allowed'
-                        }`}
-                      >
-                        <CheckCircle2 className="w-4 h-4" />
-                        <span>Oppdater rating i hovedtabellen ({boardFormat.replace('x', '×')})</span>
-                      </button>
-                      <span className="text-[10px] font-mono text-slate-400">
-                        {isTournamentFinished
-                          ? `${standings.filter((r) => r.played > 0 && !r.bot.isUserBot).length} treningsbot(er) med målt rating`
-                          : `Tilgjengelig når turneringen er ferdig (${completedCount} / ${totalCount} partier)`}
-                      </span>
-                    </div>
-
-                  </div>
+                  <p className="text-[11px] text-slate-400 font-mono">
+                    Ratingen lagres automatisk når alle partiene er spilt. Flere botter kan ha samme rating.
+                  </p>
                 </div>
-
                 {calibrationSavedMsg && (
                   <div className="rounded-xl bg-emerald-500/15 border border-emerald-400/40 px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs text-emerald-200">
                     <div className="flex items-center gap-2">
@@ -2609,7 +2531,6 @@ export const TournamentView: React.FC<TournamentViewProps> = ({
                     </div>
                   </div>
                 )}
-
               </div>
             </div>
 
@@ -2620,13 +2541,6 @@ export const TournamentView: React.FC<TournamentViewProps> = ({
                   <h3 className="text-sm font-bold text-white">
                     Kamper i Runde {selectedRoundTab} ({boardsPerRound} partier samtidig)
                   </h3>
-                  <button
-                    type="button"
-                    onClick={() => handleSimulateRound(selectedRoundTab)}
-                    className="px-2.5 py-1 rounded-lg bg-amber-400/15 hover:bg-amber-400/25 border border-amber-400/30 text-amber-300 text-xs font-semibold cursor-pointer"
-                  >
-                    Kjør alle {boardsPerRound} partier i Runde {selectedRoundTab} nå
-                  </button>
                 </div>
                 <div className="flex items-center gap-1 overflow-x-auto max-w-full pb-1">
                   {Array.from({ length: totalRounds }, (_, i) => i + 1).map((rNum) => (
@@ -2704,16 +2618,9 @@ export const TournamentView: React.FC<TournamentViewProps> = ({
                                 </span>
                               </>
                             ) : (
-                              <button
-                                type="button"
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  handleSimulateSingleMatch(match.id);
-                                }}
-                                className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 text-[11px] font-semibold cursor-pointer"
-                              >
-                                Spill nå
-                              </button>
+                              <span className="text-[10px] text-slate-500">
+                                {match.status === 'playing' ? 'Spiller' : 'Venter'}
+                              </span>
                             )}
                           </div>
                         </div>
