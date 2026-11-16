@@ -12,13 +12,9 @@ import {
   TIME_CONTROL_PRESETS,
   TimeControlPreset,
 } from '../types/chess';
-import { RandomOpponent } from '../services/opponent';
+import { selectRandomMoveWithMateInOne } from '../services/avaBots';
 import { soundEffects } from '../audio/soundFx';
 import { BotProfile } from '../types/bot';
-import { MlpValueNetwork } from '../neuralLab/mlpNetwork';
-import { SeededRandom } from '../neuralLab/prng';
-import { STATE_INPUT_DIM } from '../neuralLab/fiveByFiveEngine';
-import { selectMoveWith5x5Transfer8x8 } from '../neuralLab/multiBoardTransferEngine';
 
 // Piece value mapping for material calculation
 const PIECE_VALUES: Record<PieceType, number> = {
@@ -48,14 +44,10 @@ function getPresetById(id: TimeControlId): TimeControlPreset {
   return TIME_CONTROL_PRESETS.find((p) => p.id === id) || TIME_CONTROL_PRESETS[1]; // default 5+5
 }
 
-export function useChessGame(isGameViewActive: boolean = true, activeBot?: BotProfile) {
+export function useChessGame(isGameViewActive: boolean = true, _activeBot?: BotProfile) {
   const gameRef = useRef<Chess>(new Chess());
   const botTimerRef = useRef<number | null>(null);
   const hasRestoredInitialGameRef = useRef<boolean>(false);
-  const activeBotRef = useRef<BotProfile | undefined>(activeBot);
-  activeBotRef.current = activeBot;
-  const tempBrainInputRef = useRef<Float32Array>(new Float32Array(STATE_INPUT_DIM));
-  const brainRngRef = useRef<SeededRandom>(new SeededRandom(2026));
 
   const [board, setBoard] = useState<(BoardSquare | null)[][]>([]);
   const [turn, setTurn] = useState<PieceColor>('w');
@@ -360,43 +352,15 @@ export function useChessGame(isGameViewActive: boolean = true, activeBot?: BotPr
         return;
       }
 
-      let selectedFrom: string | null = null;
-      let selectedTo: string | null = null;
-      let selectedPromotion: string = 'q';
-
-      const attachedBrain = activeBotRef.current?.attachedBrain;
-      if (attachedBrain && attachedBrain.weights?.params?.length > 0) {
-        try {
-          const brainNet = new MlpValueNetwork();
-          brainNet.restoreWeights(attachedBrain.weights);
-          const simChess = new Chess(game.fen());
-          const sel = selectMoveWith5x5Transfer8x8(
-            simChess,
-            brainNet,
-            brainRngRef.current,
-            tempBrainInputRef.current,
-            0.01
-          );
-          selectedFrom = sel.uci.slice(0, 2);
-          selectedTo = sel.uci.slice(2, 4);
-          if (sel.uci.length >= 5) {
-            selectedPromotion = sel.uci[4];
-          }
-        } catch {
-          selectedFrom = null;
-        }
+      // User bots have no brain: mate in one if available, otherwise a random legal move.
+      const botMove = selectRandomMoveWithMateInOne(game);
+      if (!botMove) {
+        setIsBotThinking(false);
+        return;
       }
-
-      if (!selectedFrom || !selectedTo) {
-        const botMove = RandomOpponent.selectMove(game);
-        if (!botMove) {
-          setIsBotThinking(false);
-          return;
-        }
-        selectedFrom = botMove.from;
-        selectedTo = botMove.to;
-        selectedPromotion = botMove.promotion || 'q';
-      }
+      const selectedFrom: string = botMove.from;
+      const selectedTo: string = botMove.to;
+      const selectedPromotion: string = botMove.promotion || 'q';
 
       try {
         const result = game.move({

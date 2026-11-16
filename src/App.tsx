@@ -22,6 +22,7 @@ import {
   Shield,
   Trophy,
   Layers,
+  SlidersHorizontal,
 } from 'lucide-react';
 import { onAuthStateChanged, User as FirebaseUser } from 'firebase/auth';
 import { auth } from './firebase';
@@ -48,6 +49,7 @@ import { ChessClockBar, SingleClockPill } from './components/ChessClockBar';
 import { NeuralTrainingLabView } from './components/NeuralTrainingLabView';
 import { TournamentView } from './components/TournamentView';
 import { LabBotsManagerView } from './components/LabBotsManagerView';
+import { AvaKonfigView } from './components/AvaKonfigView';
 import {
   LabTournamentBot,
   loadOrInitializeEightLabTournamentBots,
@@ -77,6 +79,12 @@ import {
 import { subscribeToPublicPuzzles, uploadPuzzlesToFirestore } from './services/puzzleService';
 import { useBotEmotion } from './hooks/useBotEmotion';
 import { soundEffects } from './audio/soundFx';
+import { AVA_BOT_RATING } from './services/avaBots';
+
+// User bots have no brain: force the fixed rating and drop any old attached brain.
+function normalizeAvaBot(bot: BotProfile): BotProfile {
+  return { ...bot, eloRating: AVA_BOT_RATING, attachedBrain: undefined };
+}
 
 type ActiveView =
   | 'game'
@@ -86,7 +94,8 @@ type ActiveView =
   | 'admin'
   | 'neural-lab'
   | 'lab-bots'
-  | 'tournament';
+  | 'tournament'
+  | 'ava-config';
 
 export default function App() {
   const [currentView, setCurrentView] = useState<ActiveView>(() => {
@@ -101,7 +110,8 @@ export default function App() {
           saved === 'admin' ||
           saved === 'neural-lab' ||
           saved === 'lab-bots' ||
-          saved === 'tournament')
+          saved === 'tournament' ||
+          saved === 'ava-config')
       ) {
         return saved;
       }
@@ -136,7 +146,7 @@ export default function App() {
     try {
       const saved = localStorage.getItem('openzero_user_bots');
       if (saved) {
-        const parsed: BotProfile[] = JSON.parse(saved);
+        const parsed: BotProfile[] = JSON.parse(saved).map(normalizeAvaBot);
         // Merge all 6 standard bots with user's saved bots (preserving user edits)
         const merged: BotProfile[] = [...parsed];
         for (const stdBot of DEFAULT_BOTS) {
@@ -199,9 +209,10 @@ export default function App() {
   }, [bots, activeBotId]);
 
   const handleUpdateUserBots = (nextUserBots: BotProfile[]) => {
-    setBots(nextUserBots);
+    const normalized = nextUserBots.map(normalizeAvaBot);
+    setBots(normalized);
     try {
-      localStorage.setItem('openzero_user_bots', JSON.stringify(nextUserBots));
+      localStorage.setItem('openzero_user_bots', JSON.stringify(normalized));
     } catch {
       // ignore
     }
@@ -644,7 +655,7 @@ export default function App() {
 
   const handleAddNewBot = (newBot: BotProfile) => {
     setBots((prev) => {
-      const next = [...prev, newBot];
+      const next = [...prev, normalizeAvaBot(newBot)];
       try {
         localStorage.setItem('openzero_user_bots', JSON.stringify(next));
       } catch {
@@ -712,7 +723,8 @@ export default function App() {
     setIsCharacterBuilderOpen(true);
   };
 
-  const handleSaveCustomBotFromBuilder = (savedBot: BotProfile, selectImmediately = true) => {
+  const handleSaveCustomBotFromBuilder = (rawSavedBot: BotProfile, selectImmediately = true) => {
+    const savedBot = normalizeAvaBot(rawSavedBot);
     setBots((prev) => {
       const existingIndex = prev.findIndex((b) => b.id === savedBot.id);
       let next: BotProfile[];
@@ -863,6 +875,19 @@ export default function App() {
             >
               <Trophy className="w-3.5 h-3.5" />
               <span>Turnering ({selectedLabBotIds.length} botter)</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setCurrentView('ava-config')}
+              className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold transition-all cursor-pointer ${
+                currentView === 'ava-config'
+                  ? 'bg-amber-400 text-slate-950 shadow-sm font-bold'
+                  : 'text-slate-300 hover:text-white'
+              }`}
+            >
+              <SlidersHorizontal className="w-3.5 h-3.5" />
+              <span>AvaKonfig</span>
             </button>
           </nav>
 
@@ -1022,6 +1047,11 @@ export default function App() {
             onOpenLabBotsManager={() => setCurrentView('lab-bots')}
             onTrainBotInLab={handleSendBotToTrainingLab}
           />
+        )}
+
+        {/* VIEW 4E: AvaKonfig (barnebotter og eksport av hjernebiblioteket) */}
+        {currentView === 'ava-config' && (
+          <AvaKonfigView userBots={bots} labBots={labTournamentBots} />
         )}
 
         {/* VIEW 5: Sjakkbrett & Hovedspill */}

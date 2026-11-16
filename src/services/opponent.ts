@@ -1,6 +1,7 @@
 import { Chess, Move } from 'chess.js';
 import { CandidateSelector } from '../ai/candidateSelector';
 import { activeModel } from '../ai/neuralNetwork';
+import { selectRandomMoveWithMateInOne } from './avaBots';
 
 export interface BotMoveResult {
   from: string;
@@ -50,7 +51,16 @@ export class OpponentService {
   }
 }
 
-// Backward-compatible alias
+// User bots ("Mine botter"): no brain. Mate in one if available, otherwise a random legal move.
 export const RandomOpponent = {
-  selectMove: (game: Chess) => OpponentService.selectMove(game, 'openzero'),
+  selectMove: (game: Chess): BotMoveResult | null => {
+    const chosen = selectRandomMoveWithMateInOne(game);
+    if (!chosen) return null;
+    return {
+      from: chosen.from,
+      to: chosen.to,
+      promotion: chosen.promotion || (chosen.flags.includes('p') ? 'q' : undefined),
+      san: chosen.san,
+    };
+  },
 };

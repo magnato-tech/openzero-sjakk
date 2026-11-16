@@ -50,9 +50,65 @@ export interface LabTournamentBot {
   ratingCalibratedFromTournament?: boolean;
   calibrationFormulaUsed?: 'normalized_100_300' | 'direct_centered_200';
   lastCalibratedAtIso?: string;
+  ratingByFormat?: Partial<Record<RatingBoardFormat, number>>; // Rating per brettstørrelse. 5x5 speiles i initialLabElo
+  gamesByFormat?: Partial<Record<RatingBoardFormat, number>>; // Turneringspartier per brettstørrelse
   colorHex: string;
   createdAtIso: string;
   weights: SerializedMlpWeights;
+}
+
+export type RatingBoardFormat = '5x5' | '6x6' | '7x7' | '8x8';
+export const RATING_BOARD_FORMATS: RatingBoardFormat[] = ['5x5', '6x6', '7x7', '8x8'];
+/** Tilfeldig spill = 100 på alle brettstørrelser. Brukes som provisorisk startrating der en bot ikke er målt ennå. */
+export const UNMEASURED_START_RATING = 100;
+
+/** Rating for en bot i en gitt brettstørrelse. null = ikke målt. 5x5 leses fra initialLabElo. */
+export function getBotFormatRating(bot: LabTournamentBot, fmt: RatingBoardFormat): number | null {
+  if (fmt === '5x5') return typeof bot.initialLabElo === 'number' ? bot.initialLabElo : null;
+  const v = bot.ratingByFormat?.[fmt];
+  return typeof v === 'number' ? v : null;
+}
+
+/** Antall turneringspartier botten har spilt i en gitt brettstørrelse. */
+export function getBotFormatGames(bot: LabTournamentBot, fmt: RatingBoardFormat): number {
+  if (fmt === '5x5') return bot.gamesByFormat?.['5x5'] ?? bot.tournamentGamesPlayed ?? 0;
+  return bot.gamesByFormat?.[fmt] ?? 0;
+}
+
+/**
+ * Returnerer en kopi av botten med ny rating for KUN den gitte brettstørrelsen.
+ * Andre brettstørrelser røres ikke. 5x5 skrives også til initialLabElo.
+ */
+export function withBotFormatRating(
+  bot: LabTournamentBot,
+  fmt: RatingBoardFormat,
+  rating: number,
+  gamesPlayedInFormat: number
+): LabTournamentBot {
+  const ratingByFormat = { ...(bot.ratingByFormat ?? {}), [fmt]: rating };
+  const gamesByFormat = { ...(bot.gamesByFormat ?? {}), [fmt]: gamesPlayedInFormat };
+  const copy: LabTournamentBot = { ...bot, ratingByFormat, gamesByFormat };
+  if (fmt === '5x5') {
+    copy.initialLabElo = rating;
+    copy.tournamentGamesPlayed = gamesPlayedInFormat;
+  }
+  return copy;
+}
+
+/**
+ * Migrering: initialLabElo er 5x5-ratingen og speiles inn i ratingByFormat['5x5'].
+ * 6x6/7x7/8x8 lar vi være som de er (manglende = ikke målt).
+ */
+export function normalizeBotFormatRatings(bot: LabTournamentBot): LabTournamentBot {
+  const ratingByFormat = { ...(bot.ratingByFormat ?? {}) };
+  if (typeof bot.initialLabElo === 'number') {
+    ratingByFormat['5x5'] = bot.initialLabElo;
+  }
+  const gamesByFormat = { ...(bot.gamesByFormat ?? {}) };
+  if (gamesByFormat['5x5'] === undefined) {
+    gamesByFormat['5x5'] = bot.tournamentGamesPlayed ?? 0;
+  }
+  return { ...bot, ratingByFormat, gamesByFormat };
 }
 
 /**
@@ -218,6 +274,7 @@ function openLabDB(): Promise<IDBDatabase> {
 }
 
 export async function saveTournamentBotsToIDB(bots: LabTournamentBot[]): Promise<void> {
+  bots = bots.map(normalizeBotFormatRatings);
   try {
     const idb = await openLabDB();
     await new Promise<void>((resolve, reject) => {
@@ -249,7 +306,7 @@ export async function loadTournamentBotsFromIDB(): Promise<LabTournamentBot[] | 
         idb.close();
         const res = req.result;
         if (Array.isArray(res) && res.length >= 23 && res[0].weights) {
-          resolve(res as LabTournamentBot[]);
+          resolve((res as LabTournamentBot[]).map(normalizeBotFormatRatings));
         } else {
           resolve(null);
         }
@@ -743,6 +800,8 @@ export async function loadOrInitializeEightLabTournamentBots(): Promise<LabTourn
           b.ratingCalibratedFromTournament = prev.ratingCalibratedFromTournament;
           b.calibrationFormulaUsed = prev.calibrationFormulaUsed;
           b.lastCalibratedAtIso = prev.lastCalibratedAtIso;
+          b.ratingByFormat = prev.ratingByFormat;
+          b.gamesByFormat = prev.gamesByFormat;
         }
       }
       // Ta også med alle lagrede turneringsvarianter (M21.1, M21.2 osv.)
@@ -753,12 +812,13 @@ export async function loadOrInitializeEightLabTournamentBots(): Promise<LabTourn
       }
       fromCkpt.sort((a, b) => a.generationIndex - b.generationIndex);
     }
-    await saveTournamentBotsToIDB(fromCkpt);
-    return fromCkpt;
+    const normalized = fromCkpt.map(normalizeBotFormatRatings);
+    await saveTournamentBotsToIDB(normalized);
+    return normalized;
   }
 
   if (savedBots && savedBots.length > TARGET_DEFAULT_MAX_GENERATION) {
-    return savedBots;
+    return savedBots.map(normalizeBotFormatRatings);
   }
 
   // Gjenopprett eller kompletter alle generasjoner fra M0 helt opp til M22 (M0..M22)

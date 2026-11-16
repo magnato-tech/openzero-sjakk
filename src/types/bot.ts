@@ -1,5 +1,6 @@
 import { CustomFigureConfig, DEFAULT_FIGURE_CONFIGS } from './customBot';
 import { TIME_CONTROL_PRESETS, TimeControlId } from './chess';
+import { AVA_BOT_PLAYSTYLE_LABEL, AVA_BOT_RATING } from '../services/avaBots';
 
 export type BotColorVariant = 'sky' | 'amber' | 'emerald' | 'purple' | 'rose' | 'indigo';
 
@@ -261,52 +262,12 @@ export function getSkillRankForElo(elo: number): {
   };
 }
 
-export function getBotDifficultyInfo(bot: BotProfile): BotDifficultyInfo {
-  const baseById: Record<string, { elo: number; label: string }> = {
-    'zero-v0-1': { elo: 450, label: 'Nybegynner (Lett)' },
-    'base-pet-bobby': { elo: 600, label: 'Vennlig (Lett+)' },
-    'base-rabbit-kanon': { elo: 750, label: 'Rask utfordrer (Middels)' },
-    'base-human-mia': { elo: 950, label: 'Klubbspiller (Middels+)' },
-    'base-wild-lovehjerte': { elo: 1150, label: 'Taktisk jeger (Utfordrende)' },
-    'base-dragon-foniks': { elo: 1350, label: 'Dragemester (Vanskelig)' },
-  };
-
-  const preset = baseById[bot.id];
-  const trainingBonus = Math.min(250, Math.floor((bot.selfPlayedGames || 0) * 1.5));
-  const tacticsBonus = Math.min(120, (bot.selectedTactics?.length || 0) * 25);
-  const rawElo =
-    typeof bot.eloRating === 'number'
-      ? bot.eloRating
-      : preset
-      ? preset.elo + trainingBonus
-      : 700 + trainingBonus + tacticsBonus;
-
-  const eloRating = Math.max(250, Math.min(2400, Math.round(rawElo)));
-
-  let difficultyLabel = bot.difficultyLabel || preset?.label || 'Middels';
-  let tierColorClass = 'text-sky-300 border-sky-500/40 bg-sky-500/15';
-
-  if (eloRating < 550) {
-    if (!bot.difficultyLabel && !preset) difficultyLabel = 'Nybegynner (Lett)';
-    tierColorClass = 'text-emerald-300 border-emerald-500/40 bg-emerald-500/15';
-  } else if (eloRating < 850) {
-    if (!bot.difficultyLabel && !preset) difficultyLabel = 'Utfordrer (Middels)';
-    tierColorClass = 'text-sky-300 border-sky-500/40 bg-sky-500/15';
-  } else if (eloRating < 1100) {
-    if (!bot.difficultyLabel && !preset) difficultyLabel = 'Klubbspiller (Middels+)';
-    tierColorClass = 'text-amber-300 border-amber-500/40 bg-amber-500/15';
-  } else if (eloRating < 1300) {
-    if (!bot.difficultyLabel && !preset) difficultyLabel = 'Taktisk (Utfordrende)';
-    tierColorClass = 'text-orange-300 border-orange-500/40 bg-orange-500/15';
-  } else {
-    if (!bot.difficultyLabel && !preset) difficultyLabel = 'Mester (Vanskelig)';
-    tierColorClass = 'text-rose-300 border-rose-500/40 bg-rose-500/15';
-  }
-
+export function getBotDifficultyInfo(_bot: BotProfile): BotDifficultyInfo {
+  // All user bots play the same random-with-mate-in-one rule and have a fixed rating.
   return {
-    eloRating,
-    difficultyLabel,
-    tierColorClass,
+    eloRating: AVA_BOT_RATING,
+    difficultyLabel: AVA_BOT_PLAYSTYLE_LABEL,
+    tierColorClass: 'text-emerald-300 border-emerald-500/40 bg-emerald-500/15',
   };
 }
 
@@ -477,8 +438,8 @@ export const DEFAULT_BOT: BotProfile = {
   selectedTactics: ['Spill et tilfeldig lovlig trekk', 'Unngå ulovlige trekk'],
   selfPlayedGames: 0,
   trainingTarget: 100,
-  eloRating: 450,
-  difficultyLabel: 'Nybegynner (Lett)',
+  eloRating: AVA_BOT_RATING,
+  difficultyLabel: AVA_BOT_PLAYSTYLE_LABEL,
 };
 
 // De 6 standard grunntypene som ligger klare under "Mine botter" fra start (og kan redigeres fritt)
@@ -500,8 +461,8 @@ export const DEFAULT_BOTS: BotProfile[] = [
     selectedTactics: ['Kontroller sentrum (e4/d4)'],
     selfPlayedGames: 0,
     trainingTarget: 100,
-    eloRating: 1350,
-    difficultyLabel: 'Dragemester (Vanskelig)',
+  eloRating: AVA_BOT_RATING,
+  difficultyLabel: AVA_BOT_PLAYSTYLE_LABEL,
   },
   {
     id: 'base-rabbit-kanon',
@@ -519,8 +480,8 @@ export const DEFAULT_BOTS: BotProfile[] = [
     selectedTactics: ['Utvikle springere og løpere tidlig'],
     selfPlayedGames: 0,
     trainingTarget: 100,
-    eloRating: 750,
-    difficultyLabel: 'Rask utfordrer (Middels)',
+  eloRating: AVA_BOT_RATING,
+  difficultyLabel: AVA_BOT_PLAYSTYLE_LABEL,
   },
   {
     id: 'base-pet-bobby',
@@ -538,8 +499,8 @@ export const DEFAULT_BOTS: BotProfile[] = [
     selectedTactics: ['Roker tidlig for å sikre kongen'],
     selfPlayedGames: 0,
     trainingTarget: 100,
-    eloRating: 600,
-    difficultyLabel: 'Vennlig (Lett+)',
+  eloRating: AVA_BOT_RATING,
+  difficultyLabel: AVA_BOT_PLAYSTYLE_LABEL,
   },
   {
     id: 'base-wild-lovehjerte',
@@ -557,8 +518,8 @@ export const DEFAULT_BOTS: BotProfile[] = [
     selectedTactics: ['Se etter åpne linjer for tårnene'],
     selfPlayedGames: 0,
     trainingTarget: 100,
-    eloRating: 1150,
-    difficultyLabel: 'Taktisk jeger (Utfordrende)',
+  eloRating: AVA_BOT_RATING,
+  difficultyLabel: AVA_BOT_PLAYSTYLE_LABEL,
   },
   {
     id: 'base-human-mia',
@@ -576,7 +537,7 @@ export const DEFAULT_BOTS: BotProfile[] = [
     selectedTactics: ['Kontroller sentrum (e4/d4)'],
     selfPlayedGames: 0,
     trainingTarget: 100,
-    eloRating: 950,
-    difficultyLabel: 'Klubbspiller (Middels+)',
+  eloRating: AVA_BOT_RATING,
+  difficultyLabel: AVA_BOT_PLAYSTYLE_LABEL,
   },
 ];
