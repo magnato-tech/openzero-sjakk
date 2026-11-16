@@ -10,6 +10,7 @@ import {
   RatingBoardFormat,
 } from '../neuralLab/labTournamentBots';
 import { loadLatestValidCheckpointFromIDB } from '../neuralLab/checkpointStore';
+import { LabBotDetailView } from './LabBotDetailView';
 
 interface LabBotsManagerViewProps {
   labBots: LabTournamentBot[];
@@ -46,6 +47,7 @@ export const LabBotsManagerView: React.FC<LabBotsManagerViewProps> = ({
 }) => {
   const [sortMode, setSortMode] = useState<SortMode>('rating_5x5');
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
+  const [detailBotId, setDetailBotId] = useState<string | null>(null);
 
   // Sorted bot list. Rating sorts are descending with unmeasured bots last.
   const sortedLabBots = React.useMemo(() => {
@@ -115,6 +117,12 @@ export const LabBotsManagerView: React.FC<LabBotsManagerViewProps> = ({
       `Synkroniserte ${extracted.length} modellversjoner fra 5×5 Treningslab og bevarte eksisterende ratinger (totalt ${merged.length} versjoner M0–M${Math.max(0, merged.length - 1)} klare i listen).`
     );
   };
+
+  // Må ligge etter alle hooks i komponenten
+  const detailBot = detailBotId ? labBots.find((b) => b.id === detailBotId) : undefined;
+  if (detailBot) {
+    return <LabBotDetailView bot={detailBot} onBack={() => setDetailBotId(null)} />;
+  }
 
   return (
     <div className="w-full max-w-7xl mx-auto flex flex-col gap-5 py-2 animate-in fade-in duration-200">
@@ -212,6 +220,10 @@ export const LabBotsManagerView: React.FC<LabBotsManagerViewProps> = ({
         </button>
       </div>
 
+      <p className="text-xs text-slate-400 -mb-2">
+        Klikk på en bot for å se hvordan den er bygd opp.
+      </p>
+
       {/* TABLE VIEW OF ALL BOTS M0 .. M22 */}
       <div className="bg-slate-900/90 border border-slate-800 rounded-2xl overflow-hidden shadow-xl">
         <div className="overflow-x-auto">
@@ -253,7 +265,24 @@ export const LabBotsManagerView: React.FC<LabBotsManagerViewProps> = ({
             </thead>
             <tbody className="divide-y divide-slate-800/70">
               {sortedLabBots.map((bot) => (
-                <tr key={bot.id} className="transition-colors hover:bg-slate-800/50">
+                <tr
+                  key={bot.id}
+                  role="button"
+                  tabIndex={0}
+                  title="Åpne botsiden"
+                  onClick={() => {
+                    setDetailBotId(bot.id);
+                    window.scrollTo({ top: 0 });
+                  }}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' || e.key === ' ') {
+                      e.preventDefault();
+                      setDetailBotId(bot.id);
+                      window.scrollTo({ top: 0 });
+                    }
+                  }}
+                  className="transition-colors hover:bg-slate-800/50 cursor-pointer"
+                >
                   <td className="py-2.5 px-3">
                     <span
                       className="px-2.5 py-1 rounded-lg font-bold text-slate-950 inline-block"
