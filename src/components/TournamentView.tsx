@@ -396,6 +396,12 @@ export const TournamentView: React.FC<TournamentViewProps> = ({
     format: string;
     finishedAtIso: string;
   } | null>(null);
+  // Startrating og antall kamper per bot for turneringen som spilles nå i serien (null når ingen serie kjører).
+  // Brukes av stillingstabellen slik at turnering 2+ starter på ratingen fra forrige turnering, som i Elo-beregningen i serien.
+  const [seriesStartRatings, setSeriesStartRatings] = useState<Map<
+    string,
+    { elo: number; games: number }
+  > | null>(null);
 
   // Advar mot å laste siden på nytt eller lukke den mens en serie kjører
   useEffect(() => {
@@ -538,8 +544,14 @@ export const TournamentView: React.FC<TournamentViewProps> = ({
     const rowsMap = new Map<string, LabBotStandingRow>();
 
     for (const bot of participantBots) {
-      const profileRating = Math.max(10, Math.round(formatStartRating(bot, boardFormat) || 100));
-      const priorFormatGames = Math.max(0, getBotFormatGames(bot, boardFormat));
+      // Under en serie: turnering 2+ starter på ratingen og antall kamper fra forrige turnering (samme som serien regner med)
+      const seriesSeed = seriesStartRatings?.get(bot.id);
+      const profileRating = seriesSeed
+        ? Math.max(10, Math.round(seriesSeed.elo || 100))
+        : Math.max(10, Math.round(formatStartRating(bot, boardFormat) || 100));
+      const priorFormatGames = seriesSeed
+        ? Math.max(0, seriesSeed.games)
+        : Math.max(0, getBotFormatGames(bot, boardFormat));
       rowsMap.set(bot.id, {
         bot,
         initialElo: profileRating,
@@ -688,7 +700,7 @@ export const TournamentView: React.FC<TournamentViewProps> = ({
       completedCount: doneCount,
       totalCount: matches.length,
     };
-  }, [matches, participantBots, boardFormat]);
+  }, [matches, participantBots, boardFormat, seriesStartRatings]);
 
   // Sorted standings according to user's selected column sort (default: Turn-Elo descending)
   const displayedStandings = useMemo(() => {
@@ -883,6 +895,24 @@ export const TournamentView: React.FC<TournamentViewProps> = ({
         if (seriesCancelRef.current) break;
 
         const schedule = generateBergerSchedule5x5(pIds, format);
+
+        // Startrating for denne turneringen: lik det serien bruker i sin egen Elo-beregning (barnebotter er ikke med)
+        const tournamentSeed = new Map<string, { elo: number; games: number }>();
+        for (const id of pIds) {
+          const botObj = workingBotsMap.get(id);
+          const isKid = participantBots.find((p) => p.id === id)?.isUserBot;
+          if (!botObj || isKid) continue;
+          tournamentSeed.set(id, {
+            elo: Math.max(10, Math.round(formatStartRating(botObj, boardFormat) || 100)),
+            games: Math.max(0, getBotFormatGames(botObj, boardFormat)),
+          });
+        }
+        setSeriesStartRatings(tournamentSeed);
+
+        // Vis den nye turneringen i tabellen (alle partier venter) og marker første parti
+        setMatches(schedule);
+        setActiveMatchId(schedule[0]?.id || 'R1-B1');
+
         // Spill i små porsjoner slik at siden svarer og fremdriften vises underveis
         const completedSchedule: TournamentMatch5x5[] = [];
         let sliceStart = performance.now();
@@ -896,11 +926,18 @@ export const TournamentView: React.FC<TournamentViewProps> = ({
               gamesDone: totalSeriesGames + completedSchedule.length,
               gamesTotal,
             });
+            // Ferdige partier vises i tabellen, de som venter står fortsatt som venter
+            setMatches([...completedSchedule, ...schedule.slice(completedSchedule.length)]);
             await new Promise((r) => setTimeout(r, 0));
             sliceStart = performance.now();
           }
         }
-        if (seriesCancelRef.current) break;
+        // Stoppet: vis partiene som rakk å bli spilt (ingenting lagres)
+        if (seriesCancelRef.current) {
+          setMatches([...completedSchedule, ...schedule.slice(completedSchedule.length)]);
+          break;
+        }
+        setMatches(completedSchedule);
         lastTournamentMatches = completedSchedule;
         totalSeriesGames += completedSchedule.length;
 
@@ -958,6 +995,7 @@ export const TournamentView: React.FC<TournamentViewProps> = ({
 
       seriesSeedOffsetRef.current = 0;
       setSeriesProgress(null);
+      setSeriesStartRatings(null);
 
       // Stoppet underveis: ingenting lagres, og tabellen beholdes som den var
       if (seriesCancelRef.current) return;
@@ -2121,6 +2159,16 @@ export const TournamentView: React.FC<TournamentViewProps> = ({
                     <span>
                       Nåværende stilling ({boardFormat}) — Tildelt Rating vs. Faktisk Spillestyrke (Turn-Elo)
                     </span>
+                    {seriesProgress && (
+                      <span className="text-[11px] font-semibold text-sky-300 bg-sky-500/10 border border-sky-500/40 rounded-full px-2 py-0.5 whitespace-nowrap">
+                        Viser turnering {seriesProgress.current} av {seriesProgress.total}
+                      </span>
+                    )}
+                    {!seriesProgress && seriesResult && seriesResult.tournaments > 1 && (
+                      <span className="text-[11px] font-semibold text-sky-300 bg-sky-500/10 border border-sky-500/40 rounded-full px-2 py-0.5 whitespace-nowrap">
+                        Viser siste turnering ({seriesResult.tournaments} av {seriesResult.tournaments})
+                      </span>
+                    )}
                   </h2>
                   <p className="text-[11px] text-slate-400 mt-0.5">
                     Seier = 1,0 poeng · Remis (inkl. {maxPlies} halvtrekk nådd) = 0,5 poeng · Tap = 0,0 poeng ({gamesPerBot} kamper per deltaker)
