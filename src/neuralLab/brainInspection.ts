@@ -146,14 +146,49 @@ export function shelfSlotForRating(rating: number): number {
   return Math.min(500, Math.max(100, 2 * Math.round(rating / 2)));
 }
 
-export type RatingStatus = 'ikke_malt' | 'forelopig' | 'gammel_kalibrering' | 'malt';
+/** Minste antall ratingpartier i et brettformat før ratingen registreres (NSF krever 5; vi bruker 10). */
+export const MIN_RATING_GAMES = 10;
+
+/** Fargetrinn etter antall ratingpartier: oransje fra 10, gul fra 30, grønn fra 50. */
+export type RatingTier = 'none' | 'orange' | 'yellow' | 'green';
+
+export function ratingTierForGames(games: number): RatingTier {
+  if (games >= 50) return 'green';
+  if (games >= 30) return 'yellow';
+  if (games >= MIN_RATING_GAMES) return 'orange';
+  return 'none';
+}
+
+export const RATING_TIER_TEXT_CLASS: Record<RatingTier, string> = {
+  none: 'text-slate-500',
+  orange: 'text-orange-400',
+  yellow: 'text-yellow-300',
+  green: 'text-emerald-400',
+};
+
+/** Registrert rating: null når botten ikke har rating eller har færre enn MIN_RATING_GAMES ratingpartier. */
+export function getRegisteredRating(bot: LabTournamentBot, fmt: RatingBoardFormat): number | null {
+  const rating = getBotFormatRating(bot, fmt);
+  if (rating === null) return null;
+  return getBotFormatGames(bot, fmt) >= MIN_RATING_GAMES ? rating : null;
+}
+
+export type RatingStatus = 'ikke_malt' | 'forelopig' | 'gammel_kalibrering' | 'malt' | 'godt_malt';
 
 export function ratingStatusFor(bot: LabTournamentBot, fmt: RatingBoardFormat): RatingStatus {
   const rating = getBotFormatRating(bot, fmt);
   if (rating === null) return 'ikke_malt';
-  if (fmt === '5x5' && (bot.ratingCalibratedFromTournament || bot.calibrationFormulaUsed)) {
+  const games = getBotFormatGames(bot, fmt);
+  if (games < MIN_RATING_GAMES) return 'ikke_malt';
+  // Gammel kalibrering: 5×5-rating fra før vi begynte å lagre tidspunkt for hver oppdatering.
+  if (
+    fmt === '5x5' &&
+    !bot.ratingUpdatedAtByFormat?.[fmt] &&
+    (bot.ratingCalibratedFromTournament || bot.calibrationFormulaUsed)
+  ) {
     return 'gammel_kalibrering';
   }
-  if (getBotFormatGames(bot, fmt) < 30) return 'forelopig';
-  return 'malt';
+  if (games < 30) return 'forelopig';
+  if (games < 50) return 'malt';
+  return 'godt_malt';
 }

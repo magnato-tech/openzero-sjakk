@@ -24,6 +24,7 @@ import {
   Swords,
   Layers,
   SlidersHorizontal,
+  Lightbulb,
 } from 'lucide-react';
 import { onAuthStateChanged, User as FirebaseUser } from 'firebase/auth';
 import { auth } from './firebase';
@@ -52,9 +53,12 @@ import { TournamentView } from './components/TournamentView';
 import { LabBotsManagerView } from './components/LabBotsManagerView';
 import { AvaKonfigView } from './components/AvaKonfigView';
 import { DuelView } from './components/DuelView';
+import { DepthComparisonView } from './components/DepthComparisonView';
 import {
   LabTournamentBot,
   loadOrInitializeEightLabTournamentBots,
+  loadTournamentBotsFromIDB,
+  normalizeBotFormatRatings,
   DEFAULT_TOURNAMENT_BOT_IDS,
   DEFAULT_16_TOURNAMENT_BOT_IDS,
   loadSavedSelectedTournamentBotIds,
@@ -98,7 +102,8 @@ type ActiveView =
   | 'lab-bots'
   | 'tournament'
   | 'ava-config'
-  | 'duel';
+  | 'duel'
+  | 'depth';
 
 export default function App() {
   const [currentView, setCurrentView] = useState<ActiveView>(() => {
@@ -115,7 +120,8 @@ export default function App() {
           saved === 'lab-bots' ||
           saved === 'tournament' ||
           saved === 'ava-config' ||
-          saved === 'duel')
+          saved === 'duel' ||
+          saved === 'depth')
       ) {
         return saved;
       }
@@ -896,6 +902,19 @@ export default function App() {
 
             <button
               type="button"
+              onClick={() => setCurrentView('depth')}
+              className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold transition-all cursor-pointer ${
+                currentView === 'depth'
+                  ? 'bg-amber-400 text-slate-950 shadow-sm font-bold'
+                  : 'text-slate-300 hover:text-white'
+              }`}
+            >
+              <Lightbulb className="w-3.5 h-3.5" />
+              <span>Dybde</span>
+            </button>
+
+            <button
+              type="button"
               onClick={() => setCurrentView('ava-config')}
               className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold transition-all cursor-pointer ${
                 currentView === 'ava-config'
@@ -1033,6 +1052,7 @@ export default function App() {
         {currentView === 'lab-bots' && (
           <LabBotsManagerView
             labBots={labTournamentBots}
+            userBots={bots}
             selectedTournamentBotIds={selectedLabBotIds}
             onUpdateLabBots={(nextBots, nextSelected) => {
               setLabTournamentBots(nextBots);
@@ -1068,6 +1088,22 @@ export default function App() {
 
         {/* VIEW 4F: Duell (to botter mot hverandre med fryste hjerner, endrer ingen rating) */}
         {currentView === 'duel' && <DuelView labBots={labTournamentBots} userBots={bots} />}
+
+        {/* VIEW 4G: Dybde (hva én ekstra søkedybde er verdt, kun like trente D0/D>0-par) */}
+        {currentView === 'depth' && (
+          <DepthComparisonView
+            labBots={labTournamentBots}
+            onSync={async () => {
+              const saved = await loadTournamentBotsFromIDB();
+              if (saved && saved.length > 0) {
+                const normalized = saved.map(normalizeBotFormatRatings);
+                setLabTournamentBots(normalized);
+                return normalized.length;
+              }
+              return labTournamentBots.length;
+            }}
+          />
+        )}
 
         {/* VIEW 4E: AvaKonfig (barnebotter og eksport av hjernebiblioteket) */}
         {currentView === 'ava-config' && (

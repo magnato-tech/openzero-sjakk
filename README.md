@@ -104,6 +104,8 @@ npm run lint
 - Referansebottene er unntatt fra oppdateringen og beholder alltid rating 100, også inne i beregningen underveis i en turnering.
 
 ### Foreløpig og bekreftet rating
+- En rating registreres først når botten har spilt minst **10 ratingpartier** i brettstørrelsen (Norges Sjakkforbund krever 5 tellende partier). Under 10 partier vises «Ikke målt» med antall partier, for eksempel «6/10».
+- Fargen på ratingen viser hvor mange partier den bygger på: **oransje** fra 10 (foreløpig), **gul** fra 30 (målt) og **grønn** fra 50 (godt målt).
 - Vi tildeler aldri en bot en vilkårlig verdi (for eksempel 800 eller 1000) og behandler den som målt rating.
 - Nye botversjoner har **ukjent rating** («Ikke målt») til de er kalibrert i en ratingturnering.
 - Hvis beregningen trenger en startverdi for en bot uten rating, er dette en **foreløpig startverdi**. Den skal holdes tydelig adskilt fra bekreftet rating og aldri vises eller eksporteres som målt rating.

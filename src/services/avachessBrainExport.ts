@@ -9,6 +9,8 @@ import {
   shelfSlotForRating,
   ratingStatusFor,
   evaluateStartPosition,
+  getRegisteredRating,
+  MIN_RATING_GAMES,
 } from '../neuralLab/brainInspection';
 import type { RatingStatus } from '../neuralLab/brainInspection';
 
@@ -41,9 +43,14 @@ export function planShelf5x5(bots: LabTournamentBot[]): ShelfPlan {
       excluded.push({ bot, reason: 'D1 sendes ikke før AvaChess støtter D1' });
       continue;
     }
-    const rating = getBotFormatRating(bot, '5x5');
-    if (rating === null) {
+    const rawRating = getBotFormatRating(bot, '5x5');
+    if (rawRating === null) {
       excluded.push({ bot, reason: 'Ikke målt på 5×5' });
+      continue;
+    }
+    const rating = getRegisteredRating(bot, '5x5');
+    if (rating === null) {
+      excluded.push({ bot, reason: `Under ${MIN_RATING_GAMES} ratingpartier på 5×5` });
       continue;
     }
     if (bot.weights?.params?.length !== TOTAL_PARAMS) {

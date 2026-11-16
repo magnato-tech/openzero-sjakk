@@ -381,9 +381,6 @@ export const TournamentView: React.FC<TournamentViewProps> = ({
   // Melding etter oppdatering av rating fra turneringen
   const [calibrationSavedMsg, setCalibrationSavedMsg] = useState<string | null>(null);
 
-  // Filter for «Oppdater rating i hovedtabellen»: bare partall-ratinger som er unike i formatet
-  const [onlySaveEvenUniqueRatings, setOnlySaveEvenUniqueRatings] = useState<boolean>(true);
-
   // Standings table sort mode (supports sorting by Turn-Elo, Points, Profile rating, or Generation)
   const [standingsSortMode, setStandingsSortMode] = useState<
     'points_desc' | 'turn_elo_desc' | 'turn_elo_asc' | 'initial_elo_desc' | 'gen_desc' | 'gen_asc'
@@ -712,90 +709,8 @@ export const TournamentView: React.FC<TournamentViewProps> = ({
     })[0];
   }, [standings]);
 
-  // Live eligibility check for each participating bot's new tournamentElo:
-  // Must be an even number (divisible by 2) AND not already exist in the stored bots list (labBots)
-  const ratingSaveEligibilityByBotId = useMemo(() => {
-    const map = new Map<
-      string,
-      {
-        newRating: number;
-        isEven: boolean;
-        occupiedByBot: LabTournamentBot | null;
-        eligible: boolean;
-        reason: string;
-      }
-    >();
-
-    // Track ratings occupied by non-participating bots + already-kept ratings
-    // Note: Check against the full stored bot archive (excluding the bot itself if it hasn't changed, or including all stored bots so no two bots share a rating and no redundant save occurs)
-    const reservedRatings = new Map<number, LabTournamentBot>();
-    for (const b of labBots) {
-      const r = getBotFormatRating(b, boardFormat);
-      if (r !== null) reservedRatings.set(Math.round(r), b);
-    }
-
-    for (const row of standings) {
-      const candidateRating = Math.round(row.tournamentElo);
-      const isEven = candidateRating % 2 === 0;
-      const existingHolder = reservedRatings.get(candidateRating) || null;
-
-      if (row.played === 0) {
-        map.set(row.bot.id, {
-          newRating: candidateRating,
-          isEven,
-          occupiedByBot: existingHolder,
-          eligible: false,
-          reason: 'Ingen kamper spilt ennå',
-        });
-        continue;
-      }
-
-      if (onlySaveEvenUniqueRatings && !isEven) {
-        map.set(row.bot.id, {
-          newRating: candidateRating,
-          isEven: false,
-          occupiedByBot: existingHolder,
-          eligible: false,
-          reason: `Oddetall (${candidateRating}) — kun partall (delelig med 2) godkjennes`,
-        });
-        continue;
-      }
-
-      if (onlySaveEvenUniqueRatings && existingHolder) {
-        map.set(row.bot.id, {
-          newRating: candidateRating,
-          isEven,
-          occupiedByBot: existingHolder,
-          eligible: false,
-          reason:
-            existingHolder.id === row.bot.id
-              ? `Uendret rating (${candidateRating} finnes allerede på ${existingHolder.mTag})`
-              : `Opptatt i arkivet av ${existingHolder.mTag} (${candidateRating})`,
-        });
-        continue;
-      }
-
-      // Reserve this new even rating so another bot in the same tournament batch cannot claim the exact same rating
-      reservedRatings.set(candidateRating, {
-        ...row.bot,
-        initialLabElo: candidateRating,
-      });
-
-      map.set(row.bot.id, {
-        newRating: candidateRating,
-        isEven,
-        occupiedByBot: null,
-        eligible: true,
-        reason: `Godkjent: Ledig partall (${candidateRating}) ✓`,
-      });
-    }
-
-    return map;
-  }, [standings, labBots, onlySaveEvenUniqueRatings, boardFormat]);
-
-  // Primary post-tournament rating update:
-  // Enforces the filter that ONLY approves saving bots whose new rating is an even number (divisible by 2)
-  // AND does not already exist in the list of stored bots (labBots)
+  // Lagrer målt Turn-Elo for alle treningsbotter som har spilt. Ratingene lagres slik de er målt;
+  // flere botter kan ha samme rating, og oddetall er tillatt.
   const handleUpdateRatingsFromTournamentResult = useCallback(async () => {
     const standingByBotId = new Map<string, LabBotStandingRow>();
     for (const row of standings) {
@@ -804,16 +719,7 @@ export const TournamentView: React.FC<TournamentViewProps> = ({
 
     const nowIso = new Date().toISOString();
     const approvedTags: string[] = [];
-    const rejectedTags: string[] = [];
 
-    // Build set of all ratings currently existing in the stored bot list
-    const occupiedRatings = new Map<number, string>();
-    for (const b of labBots) {
-      const r = getBotFormatRating(b, boardFormat);
-      if (r !== null) occupiedRatings.set(Math.round(r), b.mTag);
-    }
-
-    // Evaluate in standings rank order so #1 gets priority if two bots land on the same free even rating
     const approvedUpdatesByBotId = new Map<
       string,
       { newRating: number; previousElo: number; totalGames: number }
@@ -821,27 +727,12 @@ export const TournamentView: React.FC<TournamentViewProps> = ({
 
     for (const row of standings) {
       if (row.played === 0) continue;
+      // Barnebottene står fast på 100 og lagres ikke med ny rating
+      if (row.bot.isUserBot) continue;
       const b = row.bot;
       const candidateRating = Math.round(row.tournamentElo);
-      const isEven = candidateRating % 2 === 0;
-      const alreadyExistsHolder = occupiedRatings.get(candidateRating);
 
-      if (onlySaveEvenUniqueRatings) {
-        if (!isEven) {
-          rejectedTags.push(`${b.mTag} (${candidateRating} er oddetall)`);
-          continue;
-        }
-        if (alreadyExistsHolder !== undefined) {
-          rejectedTags.push(
-            `${b.mTag} (${candidateRating} finnes allerede på ${alreadyExistsHolder})`
-          );
-          continue;
-        }
-      }
-
-      // Reserve this newly approved even rating in the archive map so no other bot in the batch duplicates it
-      occupiedRatings.set(candidateRating, b.mTag);
-      approvedTags.push(`${b.mTag} (${row.initialElo} → ${candidateRating})`);
+      approvedTags.push(`${formatBotDisplayTag(b)} (${row.initialElo} → ${candidateRating})`);
       approvedUpdatesByBotId.set(b.id, {
         newRating: candidateRating,
         previousElo: row.initialElo,
@@ -860,7 +751,8 @@ export const TournamentView: React.FC<TournamentViewProps> = ({
         ...next,
         previousLabElo: boardFormat === '5x5' ? approved.previousElo : b.previousLabElo,
         ratingCalibratedFromTournament: true,
-        calibrationFormulaUsed: 'direct_centered_200' as const,
+        // Ny måling etter de nye reglene: ikke merk som gammel kalibrering
+        calibrationFormulaUsed: undefined,
         lastCalibratedAtIso: nowIso,
       };
     });
@@ -886,9 +778,7 @@ export const TournamentView: React.FC<TournamentViewProps> = ({
     if (approvedTags.length === 0) {
       soundEffects.playMove();
       setCalibrationSavedMsg(
-        `Ingen GenM-botter ble lagret: Kun botter med ny rating som er et partall (delelig med 2) og som ikke allerede eksisterer i bot-arkivet godkjennes. Hoppet over: ${
-          rejectedTags.slice(0, 6).join(', ') || 'ingen kvalifiserte'
-        }${rejectedTags.length > 6 ? ` m.fl. (${rejectedTags.length} totalt)` : ''}.`
+        'Ingen treningsbotter å lagre: ingen av dem har spilt partier i denne turneringen.'
       );
       return;
     }
@@ -934,26 +824,10 @@ export const TournamentView: React.FC<TournamentViewProps> = ({
     }
 
     soundEffects.playCapture();
-    const skippedNote =
-      rejectedTags.length > 0
-        ? ` · Avvist av partalls-/duplikatfilter (${rejectedTags.length} stk): ${rejectedTags
-            .slice(0, 5)
-            .join(', ')}${rejectedTags.length > 5 ? '…' : ''}`
-        : '';
     setCalibrationSavedMsg(
-      `Godkjent og lagret ${approvedTags.length} bot(er) på ledige partalls-ratinger: ${approvedTags.join(
-        ', '
-      )}${skippedNote}.`
+      `Lagret ny ${boardFormat}-rating for ${approvedTags.length} treningsbot(er): ${approvedTags.join(', ')}.`
     );
-  }, [
-    labBots,
-    userBots,
-    standings,
-    onlySaveEvenUniqueRatings,
-    onUpdateLabBots,
-    onUpdateUserBots,
-    boardFormat,
-  ]);
+  }, [labBots, userBots, standings, onUpdateLabBots, onUpdateUserBots, boardFormat]);
 
   // Run multiple tournaments back-to-back (e.g. 3, 5, 10) for statistical precision
   const handleRunTournamentSeries = useCallback(
@@ -1030,46 +904,24 @@ export const TournamentView: React.FC<TournamentViewProps> = ({
       seriesSeedOffsetRef.current = 0;
       setSeriesProgress(null);
 
-      // Når serien er ferdig, filtrerer vi hvilke botter som godkjennes for lagring i arkivet:
-      // Kun botter hvis nye rating er et partall (delelig med 2) og ikke allerede eksisterer i lagrede botter
-      const occupiedArchiveRatings = new Map<number, string>();
-      for (const b of labBots) {
-        const r = getBotFormatRating(b, boardFormat);
-        if (r !== null) occupiedArchiveRatings.set(Math.round(r), b.mTag);
-      }
-
+      // Når serien er ferdig lagres målt rating for alle treningsbotter som har spilt.
+      // Brukerbotter lagres aldri med ny rating her (samme regel som enkeltturnering).
       const approvedSeriesTags: string[] = [];
-      const rejectedSeriesTags: string[] = [];
       const nowIso = new Date().toISOString();
+      const userBotIds = new Set(participantBots.filter((b) => b.isUserBot).map((b) => b.id));
 
       const finalBots = labBots
         .map((originalBot) => {
           if (!pIds.includes(originalBot.id)) {
             return originalBot;
           }
+          if (userBotIds.has(originalBot.id)) return originalBot;
           const simulatedBot = workingBotsMap.get(originalBot.id);
           if (!simulatedBot) return originalBot;
 
           const candidateRating = Math.round(formatStartRating(simulatedBot, boardFormat));
-          const isEven = candidateRating % 2 === 0;
-          const existingHolder = occupiedArchiveRatings.get(candidateRating);
-
-          if (onlySaveEvenUniqueRatings) {
-            if (!isEven) {
-              rejectedSeriesTags.push(`${originalBot.mTag} (${candidateRating} oddetall)`);
-              return originalBot;
-            }
-            if (existingHolder !== undefined) {
-              rejectedSeriesTags.push(
-                `${originalBot.mTag} (${candidateRating} finnes på ${existingHolder})`
-              );
-              return originalBot;
-            }
-          }
-
-          occupiedArchiveRatings.set(candidateRating, originalBot.mTag);
           approvedSeriesTags.push(
-            `${originalBot.mTag} (${formatStartRating(originalBot, boardFormat)} → ${candidateRating})`
+            `${formatBotDisplayTag(originalBot)} (${formatStartRating(originalBot, boardFormat)} → ${candidateRating})`
           );
 
           return {
@@ -1098,16 +950,10 @@ export const TournamentView: React.FC<TournamentViewProps> = ({
       }
 
       soundEffects.playGameOver(true);
-      const rejectedInfo =
-        rejectedSeriesTags.length > 0
-          ? ` · Avvist av partalls-/duplikatfilter (${rejectedSeriesTags.length} stk): ${rejectedSeriesTags
-              .slice(0, 5)
-              .join(', ')}${rejectedSeriesTags.length > 5 ? '…' : ''}`
-          : '';
       setCalibrationSavedMsg(
-        `Fullførte serie på ${countToRun} turneringer (${totalSeriesGames} partier totalt · botter fryst)! Godkjent og lagret ${approvedSeriesTags.length} bot(er) på ledige partalls-ratinger${
+        `Fullførte serie på ${countToRun} turneringer (${totalSeriesGames} partier totalt · botter fryst)! Lagret ny ${boardFormat}-rating for ${approvedSeriesTags.length} treningsbot(er)${
           approvedSeriesTags.length > 0 ? `: ${approvedSeriesTags.join(', ')}` : ''
-        }${rejectedInfo}.`
+        }.`
       );
     },
     [
@@ -1115,7 +961,6 @@ export const TournamentView: React.FC<TournamentViewProps> = ({
       participantBots,
       labBots,
       format,
-      onlySaveEvenUniqueRatings,
       simulateCompleteMatchSync,
       onUpdateLabBots,
       boardFormat,
@@ -2361,9 +2206,6 @@ export const TournamentView: React.FC<TournamentViewProps> = ({
                           ? '↑'
                           : ''}
                       </th>
-                      <th className="py-2.5 px-2.5 text-center font-mono">
-                        Lagringsfilter (Partall & Unik)
-                      </th>
                       <th
                         onClick={() => setStandingsSortMode('points_desc')}
                         className="py-2.5 px-3.5 text-right font-mono text-amber-400 cursor-pointer hover:text-amber-300 select-none"
@@ -2396,7 +2238,6 @@ export const TournamentView: React.FC<TournamentViewProps> = ({
                         (activeMatch.whiteBotId === row.bot.id ||
                           activeMatch.blackBotId === row.bot.id);
 
-                      const saveEligibility = ratingSaveEligibilityByBotId.get(row.bot.id);
                       const scorePct =
                         row.played > 0 ? Math.round((row.points / row.played) * 100) : 0;
 
@@ -2518,30 +2359,6 @@ export const TournamentView: React.FC<TournamentViewProps> = ({
                               </span>
                             )}
                           </td>
-                          <td
-                            className="py-2.5 px-2.5 text-center font-mono text-[11px]"
-                            title={saveEligibility?.reason}
-                          >
-                            {row.bot.isUserBot ? (
-                              <span className="inline-block px-2 py-0.5 rounded bg-purple-500/15 border border-purple-400/30 text-purple-200">
-                                Lagrer målt Turn-Elo
-                              </span>
-                            ) : row.played === 0 ? (
-                              <span className="text-slate-500">Venter</span>
-                            ) : saveEligibility?.eligible ? (
-                              <span className="inline-block px-2 py-0.5 rounded bg-emerald-500/15 border border-emerald-400/40 text-emerald-300 font-bold">
-                                ✓ Partall & Ledig ({row.tournamentElo})
-                              </span>
-                            ) : !saveEligibility?.isEven ? (
-                              <span className="inline-block px-2 py-0.5 rounded bg-rose-500/15 border border-rose-400/30 text-rose-300">
-                                ✕ Oddetall ({row.tournamentElo})
-                              </span>
-                            ) : (
-                              <span className="inline-block px-2 py-0.5 rounded bg-amber-500/15 border border-amber-400/30 text-amber-300">
-                                ✕ Opptatt ({saveEligibility?.occupiedByBot?.mTag || row.tournamentElo})
-                              </span>
-                            )}
-                          </td>
                           <td className="py-2.5 px-3.5 text-right font-mono tabular-nums">
                             <span className="inline-block px-2 py-0.5 rounded-lg bg-amber-400/15 border border-amber-400/30 font-bold text-sm text-amber-300">
                               {row.points.toFixed(1)} p
@@ -2604,14 +2421,6 @@ export const TournamentView: React.FC<TournamentViewProps> = ({
                           ? `Spenn: ${Math.min(...standings.map((r) => r.tournamentElo))}–${Math.max(...standings.map((r) => r.tournamentElo))}`
                           : '—'}
                       </td>
-                      <td className="py-2 px-2.5 text-center text-emerald-400 font-bold">
-                        {
-                          Array.from(ratingSaveEligibilityByBotId.values()).filter(
-                            (e) => e.eligible
-                          ).length
-                        }{' '}
-                        godkjent (partall & unik)
-                      </td>
                       <td className="py-2 px-3.5 text-right text-amber-400 font-bold">
                         {standings.reduce((acc, r) => acc + r.points, 0).toFixed(1)} p
                       </td>
@@ -2630,30 +2439,17 @@ export const TournamentView: React.FC<TournamentViewProps> = ({
                 Turneringen måler bare. Alle botter er fryst og lærer ikke underveis.
               </p>
 
-              {/* POST-TOURNAMENT ELO UPDATE & VARIANT CREATION PANEL WITH EVEN/UNIQUE FILTER */}
+              {/* POST-TOURNAMENT ELO UPDATE PANEL */}
               <div className="p-4 bg-slate-950/90 border-t border-slate-800 flex flex-col gap-3">
                 <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
                   <div className="space-y-1.5">
                     <div className="flex flex-wrap items-center gap-2 text-xs font-bold text-white">
                       <TrendingUp className="w-4 h-4 text-emerald-400" />
-                      <span>
-                        Lagre turneringsresultat (Filter: Kun partalls-rating & ikke allerede i bot-arkivet)
-                      </span>
+                      <span>Lagre turneringsresultat</span>
                     </div>
                     <p className="text-[11px] text-slate-400 font-mono">
-                      Kun botter som ender på et partall (delelig med 2) som ikke allerede er okkupert i listen over lagrede botter blir godkjent for lagring.
+                      Ratingene lagres slik de er målt. Flere botter kan ha samme rating.
                     </p>
-                    <label className="inline-flex items-center gap-2 text-xs text-emerald-300 font-medium cursor-pointer select-none pt-0.5">
-                      <input
-                        type="checkbox"
-                        checked={onlySaveEvenUniqueRatings}
-                        onChange={(e) => setOnlySaveEvenUniqueRatings(e.target.checked)}
-                        className="rounded border-slate-700 bg-slate-900 text-emerald-400 focus:ring-emerald-400"
-                      />
-                      <span>
-                        Krev at ny rating er et partall (delelig med 2) og ikke allerede eksisterer i bot-arkivet
-                      </span>
-                    </label>
                   </div>
 
                   <div className="flex flex-wrap items-center gap-2 shrink-0">
@@ -2678,7 +2474,7 @@ export const TournamentView: React.FC<TournamentViewProps> = ({
                       </button>
                       <span className="text-[10px] font-mono text-slate-400">
                         {isTournamentFinished
-                          ? `${Array.from(ratingSaveEligibilityByBotId.values()).filter((e) => e.eligible).length} godkjente (partall & unik)`
+                          ? `${standings.filter((r) => r.played > 0 && !r.bot.isUserBot).length} treningsbot(er) med målt rating`
                           : `Tilgjengelig når turneringen er ferdig (${completedCount} / ${totalCount} partier)`}
                       </span>
                     </div>

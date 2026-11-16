@@ -14,9 +14,19 @@ import {
 } from '../neuralLab/labTournamentBots';
 import { loadLatestValidCheckpointFromIDB } from '../neuralLab/checkpointStore';
 import { LabBotDetailView } from './LabBotDetailView';
+import type { BotProfile } from '../types/bot';
+import { AVA_BOT_RATING, AVA_BOT_PLAYSTYLE_LABEL } from '../services/avaBots';
+import {
+  getRegisteredRating,
+  ratingTierForGames,
+  RATING_TIER_TEXT_CLASS,
+  MIN_RATING_GAMES,
+} from '../neuralLab/brainInspection';
 
 interface LabBotsManagerViewProps {
   labBots: LabTournamentBot[];
+  /** Barnebottene («Mine botter»): faste referanser på 100, ingen hjerne, D0. */
+  userBots?: BotProfile[];
   selectedTournamentBotIds: string[];
   onUpdateLabBots: (nextBots: LabTournamentBot[], nextSelectedIds?: string[]) => void;
   /** Ubrukt på denne siden etter opprydding. Beholdt valgfri slik at App.tsx fortsatt kompilerer. */
@@ -44,6 +54,7 @@ const FORMAT_LABEL: Record<RatingBoardFormat, string> = {
 
 export const LabBotsManagerView: React.FC<LabBotsManagerViewProps> = ({
   labBots,
+  userBots = [],
   selectedTournamentBotIds,
   onUpdateLabBots,
   onGoToTrainingLab,
@@ -109,6 +120,7 @@ export const LabBotsManagerView: React.FC<LabBotsManagerViewProps> = ({
         // Bevar ratinger for 6x6/7x7/8x8 (og 5x5-speilet) fra eksisterende bot
         b.ratingByFormat = prev.ratingByFormat;
         b.gamesByFormat = prev.gamesByFormat;
+        b.ratingUpdatedAtByFormat = prev.ratingUpdatedAtByFormat;
       }
       byTag.set(formatBotDisplayTag(b), b);
     }
@@ -303,6 +315,39 @@ export const LabBotsManagerView: React.FC<LabBotsManagerViewProps> = ({
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-800/70">
+              {userBots.map((ub) => (
+                <tr
+                  key={`kids-${ub.id}`}
+                  title="Barnebot: fast referanse på 100, ingen hjerne og alltid D0"
+                  className="bg-amber-500/[0.04]"
+                >
+                  <td className="py-2.5 px-3">
+                    <span className="px-2.5 py-1 rounded-lg font-bold text-slate-950 inline-block bg-amber-400">
+                      ★ Barnebot
+                    </span>
+                  </td>
+                  <td className="py-2.5 px-3">
+                    <span className="px-1.5 py-0.5 rounded bg-sky-500/15 border border-sky-500/40 text-sky-300 text-[11px] font-mono font-bold">
+                      D0
+                    </span>
+                  </td>
+                  <td className="py-2.5 px-3">
+                    <div className="font-bold text-white font-sans">{ub.name}</div>
+                    <div className="text-[11px] text-slate-400">{AVA_BOT_PLAYSTYLE_LABEL}</div>
+                  </td>
+                  <td className="py-2.5 px-3 text-slate-400">Ingen hjerne</td>
+                  <td className="py-2.5 px-3 text-slate-500">–</td>
+                  <td className="py-2.5 px-3 text-slate-400">0</td>
+                  <td className="py-2.5 px-3 text-slate-400">0</td>
+                  <td className="py-2.5 px-3 text-slate-500">–</td>
+                  {RATING_BOARD_FORMATS.map((fmt) => (
+                    <td key={fmt} className="py-2.5 px-3">
+                      <div className="font-bold text-amber-300">{AVA_BOT_RATING}</div>
+                      <div className="text-[10px] text-slate-400">fast referanse</div>
+                    </td>
+                  ))}
+                </tr>
+              ))}
               {sortedLabBots.map((bot) => (
                 <tr
                   key={bot.id}
@@ -371,14 +416,24 @@ export const LabBotsManagerView: React.FC<LabBotsManagerViewProps> = ({
                     {Math.round(bot.holdOutProbeScore * 100)} %
                   </td>
                   {RATING_BOARD_FORMATS.map((fmt) => {
-                    const rating = getBotFormatRating(bot, fmt);
+                    const rating = getRegisteredRating(bot, fmt);
+                    const games = getBotFormatGames(bot, fmt);
                     return (
                       <td key={fmt} className="py-2.5 px-3">
                         {rating === null ? (
-                          <span className="text-slate-500">Ikke målt</span>
+                          <>
+                            <span className="text-slate-500">Ikke målt</span>
+                            {games > 0 && (
+                              <div className="text-[10px] text-slate-500">
+                                {games}/{MIN_RATING_GAMES} partier
+                              </div>
+                            )}
+                          </>
                         ) : (
                           <>
-                            <div className="font-bold text-amber-300">{rating}</div>
+                            <div className={`font-bold ${RATING_TIER_TEXT_CLASS[ratingTierForGames(games)]}`}>
+                              {rating}
+                            </div>
                             <div className="text-[10px] text-slate-400">
                               {getBotFormatGames(bot, fmt).toLocaleString('nb-NO')} partier
                             </div>

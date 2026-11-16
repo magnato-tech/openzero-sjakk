@@ -27,16 +27,20 @@ const FORMATS: { id: string; label: string; enabled: boolean }[] = [
 ];
 
 const STATUS_LABEL: Record<RatingStatus, { label: string; cls: string }> = {
-  ikke_malt: { label: 'Ikke målt', cls: 'bg-slate-800 border-slate-600 text-slate-300' },
+  ikke_malt: { label: 'Ikke målt (under 10 partier)', cls: 'bg-slate-800 border-slate-600 text-slate-300' },
   forelopig: {
-    label: 'Foreløpig (under 30 partier)',
-    cls: 'bg-amber-500/15 border-amber-400/40 text-amber-300',
+    label: 'Foreløpig (10–29 partier)',
+    cls: 'bg-orange-500/15 border-orange-400/40 text-orange-300',
   },
   gammel_kalibrering: {
     label: 'Fra gammel kalibrering – ikke bekreftet',
-    cls: 'bg-orange-500/15 border-orange-400/40 text-orange-300',
+    cls: 'bg-slate-800 border-orange-400/40 text-orange-300',
   },
-  malt: { label: 'Målt i turnering', cls: 'bg-emerald-500/15 border-emerald-400/40 text-emerald-300' },
+  malt: { label: 'Målt (30–49 partier)', cls: 'bg-yellow-500/15 border-yellow-400/40 text-yellow-300' },
+  godt_malt: {
+    label: 'Godt målt (50+ partier)',
+    cls: 'bg-emerald-500/15 border-emerald-400/40 text-emerald-300',
+  },
 };
 
 function localDateString(): string {

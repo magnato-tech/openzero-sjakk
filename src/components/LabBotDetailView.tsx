@@ -21,6 +21,10 @@ import {
   shelfSlotForRating,
   ratingStatusFor,
   RatingStatus,
+  getRegisteredRating,
+  ratingTierForGames,
+  RATING_TIER_TEXT_CLASS,
+  MIN_RATING_GAMES,
   LayerStats,
 } from '../neuralLab/brainInspection';
 
@@ -49,16 +53,20 @@ const SOURCE_LABEL: Record<LabTournamentBot['source'], string> = {
 };
 
 const STATUS_BADGE: Record<RatingStatus, { label: string; cls: string }> = {
-  ikke_malt: { label: 'Ikke målt', cls: 'bg-slate-800 border-slate-600 text-slate-300' },
+  ikke_malt: { label: 'Ikke målt (under 10 partier)', cls: 'bg-slate-800 border-slate-600 text-slate-300' },
   forelopig: {
-    label: 'Foreløpig (under 30 partier)',
-    cls: 'bg-amber-500/15 border-amber-400/40 text-amber-300',
+    label: 'Foreløpig (10–29 partier)',
+    cls: 'bg-orange-500/15 border-orange-400/40 text-orange-300',
   },
   gammel_kalibrering: {
     label: 'Fra gammel kalibrering – ikke bekreftet',
-    cls: 'bg-orange-500/15 border-orange-400/40 text-orange-300',
+    cls: 'bg-slate-800 border-orange-400/40 text-orange-300',
   },
-  malt: { label: 'Målt i turnering', cls: 'bg-emerald-500/15 border-emerald-400/40 text-emerald-300' },
+  malt: { label: 'Målt (30–49 partier)', cls: 'bg-yellow-500/15 border-yellow-400/40 text-yellow-300' },
+  godt_malt: {
+    label: 'Godt målt (50+ partier)',
+    cls: 'bg-emerald-500/15 border-emerald-400/40 text-emerald-300',
+  },
 };
 
 // Inndata-grupper i nettverket (0..334)
@@ -145,9 +153,10 @@ const InfoTile: React.FC<{ label: string; value: React.ReactNode; mono?: boolean
 // ---------- Seksjon 2: rating ----------
 
 const RatingCard: React.FC<{ bot: LabTournamentBot; fmt: RatingBoardFormat }> = ({ bot, fmt }) => {
-  const rating = getBotFormatRating(bot, fmt);
+  const rating = getRegisteredRating(bot, fmt);
   const games = getBotFormatGames(bot, fmt);
   const badge = STATUS_BADGE[ratingStatusFor(bot, fmt)];
+  const tierCls = RATING_TIER_TEXT_CLASS[ratingTierForGames(games)];
   return (
     <div className="bg-slate-950/70 border border-slate-800 rounded-xl p-4 flex flex-col gap-2 min-w-0">
       <div className="flex items-center justify-between gap-2">
@@ -158,12 +167,15 @@ const RatingCard: React.FC<{ bot: LabTournamentBot; fmt: RatingBoardFormat }> = 
       </div>
       <div
         className={`font-mono font-bold ${
-          rating === null ? 'text-lg text-slate-500 py-1' : 'text-3xl text-amber-300'
+          rating === null ? 'text-lg text-slate-500 py-1' : `text-3xl ${tierCls}`
         }`}
       >
         {rating === null ? 'Ikke målt' : nb(rating)}
       </div>
-      <div className="text-xs text-slate-400 font-mono">Ratingpartier: {nb(games)}</div>
+      <div className="text-xs text-slate-400 font-mono">
+        Ratingpartier: {nb(games)}
+        {games < MIN_RATING_GAMES && ` (${games}/${MIN_RATING_GAMES} før rating registreres)`}
+      </div>
       <div className="text-xs text-slate-400 font-mono">K-faktor nå: {kFactorForGames(games)}</div>
       <div className="text-xs text-slate-400 font-mono">
         Plass ved eksport: {rating === null ? '–' : nb(shelfSlotForRating(rating))}

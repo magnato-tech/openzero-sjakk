@@ -52,6 +52,7 @@ export interface LabTournamentBot {
   lastCalibratedAtIso?: string;
   ratingByFormat?: Partial<Record<RatingBoardFormat, number>>; // Rating per brettstørrelse. 5x5 speiles i initialLabElo
   gamesByFormat?: Partial<Record<RatingBoardFormat, number>>; // Turneringspartier per brettstørrelse
+  ratingUpdatedAtByFormat?: Partial<Record<RatingBoardFormat, string>>; // Når ratingen sist ble oppdatert per brettstørrelse (ISO)
   searchDepth?: number; // D: antall ekstra halvtrekk botten ser frem. Mangler = 0 (D0)
   colorHex: string;
   createdAtIso: string;
@@ -92,7 +93,11 @@ export function withBotFormatRating(
 ): LabTournamentBot {
   const ratingByFormat = { ...(bot.ratingByFormat ?? {}), [fmt]: rating };
   const gamesByFormat = { ...(bot.gamesByFormat ?? {}), [fmt]: gamesPlayedInFormat };
-  const copy: LabTournamentBot = { ...bot, ratingByFormat, gamesByFormat };
+  const ratingUpdatedAtByFormat = {
+    ...(bot.ratingUpdatedAtByFormat ?? {}),
+    [fmt]: new Date().toISOString(),
+  };
+  const copy: LabTournamentBot = { ...bot, ratingByFormat, gamesByFormat, ratingUpdatedAtByFormat };
   if (fmt === '5x5') {
     copy.initialLabElo = rating;
     copy.tournamentGamesPlayed = gamesPlayedInFormat;
@@ -151,6 +156,7 @@ export function buildDepthVariantBot(source: LabTournamentBot, depth: number): L
     tournamentGamesPlayed: 0,
     ratingByFormat: {},
     gamesByFormat: {},
+    ratingUpdatedAtByFormat: {},
     ratingCalibratedFromTournament: false,
     calibrationFormulaUsed: undefined,
     lastCalibratedAtIso: undefined,
@@ -849,6 +855,7 @@ export async function loadOrInitializeEightLabTournamentBots(): Promise<LabTourn
           b.lastCalibratedAtIso = prev.lastCalibratedAtIso;
           b.ratingByFormat = prev.ratingByFormat;
           b.gamesByFormat = prev.gamesByFormat;
+          b.ratingUpdatedAtByFormat = prev.ratingUpdatedAtByFormat;
         }
       }
       // Ta også med alle lagrede turneringsvarianter (M21.1, M21.2 osv.) og D-versjoner (f.eks. M21-D1)
