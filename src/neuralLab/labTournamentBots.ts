@@ -52,6 +52,7 @@ export interface LabTournamentBot {
   lastCalibratedAtIso?: string;
   ratingByFormat?: Partial<Record<RatingBoardFormat, number>>; // Rating per brettstørrelse. 5x5 speiles i initialLabElo
   gamesByFormat?: Partial<Record<RatingBoardFormat, number>>; // Turneringspartier per brettstørrelse
+  searchDepth?: number; // D: antall ekstra halvtrekk botten ser frem. Mangler = 0 (D0)
   colorHex: string;
   createdAtIso: string;
   weights: SerializedMlpWeights;
@@ -109,6 +110,26 @@ export function normalizeBotFormatRatings(bot: LabTournamentBot): LabTournamentB
     gamesByFormat['5x5'] = bot.tournamentGamesPlayed ?? 0;
   }
   return { ...bot, ratingByFormat, gamesByFormat };
+}
+
+/** Høyeste støttede søkedybde (D). */
+export const MAX_SEARCH_DEPTH = 1;
+
+/** Søkedybde for en bot som heltall i 0..MAX_SEARCH_DEPTH. Mangler = D0. */
+export function getBotSearchDepth(bot: Pick<LabTournamentBot, 'searchDepth'>): number {
+  const raw = Math.trunc(Number(bot.searchDepth ?? 0));
+  if (!Number.isFinite(raw)) return 0;
+  return Math.min(MAX_SEARCH_DEPTH, Math.max(0, raw));
+}
+
+/** Kort dybdemerke, f.eks. 'D0' eller 'D1'. */
+export function formatBotDepthTag(bot: Pick<LabTournamentBot, 'searchDepth'>): string {
+  return 'D' + getBotSearchDepth(bot);
+}
+
+/** Visningsmerke for bot med dybde, f.eks. 'M21-D0'. Kun visning. */
+export function formatBotDisplayTag(bot: Pick<LabTournamentBot, 'mTag' | 'searchDepth'>): string {
+  return `${bot.mTag}-D${getBotSearchDepth(bot)}`;
 }
 
 /**

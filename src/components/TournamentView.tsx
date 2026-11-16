@@ -49,6 +49,7 @@ import {
   getBotFormatRating,
   getBotFormatGames,
   withBotFormatRating,
+  formatBotDisplayTag,
 } from '../neuralLab/labTournamentBots';
 import {
   TournamentBoardFormat,
@@ -2201,7 +2202,7 @@ export const TournamentView: React.FC<TournamentViewProps> = ({
                     backgroundColor: isSelected ? '#0f172a' : bot.colorHex,
                   }}
                 />
-                <span>{bot.isUserBot ? `★ ${bot.name}` : bot.mTag}</span>
+                <span>{bot.isUserBot ? `★ ${bot.name}` : formatBotDisplayTag(bot)}</span>
                 <span
                   className={`text-[10px] ${
                     isSelected ? 'text-slate-900 font-bold' : 'text-slate-500'
@@ -2367,7 +2368,7 @@ export const TournamentView: React.FC<TournamentViewProps> = ({
                       className="w-12 h-12 rounded-xl font-mono font-bold text-base flex items-center justify-center text-slate-950 shrink-0"
                       style={{ backgroundColor: row.bot.colorHex }}
                     >
-                      {row.bot.mTag}
+                      {formatBotDisplayTag(row.bot)}
                     </span>
                   )}
                   <div className="min-w-0 flex-1">
@@ -2375,7 +2376,7 @@ export const TournamentView: React.FC<TournamentViewProps> = ({
                     <div className="text-sm font-bold text-white truncate">
                       {row.bot.isUserBot
                         ? `${row.bot.name} [Hjerne: ${row.bot.attachedBrainMTag || 'M0'}]`
-                        : `${row.bot.mTag} · ${row.bot.optimizerSteps} steg`}
+                        : `${formatBotDisplayTag(row.bot)} · ${row.bot.optimizerSteps} steg`}
                     </div>
                     <div className="text-xs text-slate-400 font-mono tabular-nums mt-0.5">
                       {row.points.toFixed(1)} p · Tildelt {row.initialElo} → Turn-Elo {row.tournamentElo}
@@ -2925,7 +2926,7 @@ export const TournamentView: React.FC<TournamentViewProps> = ({
                                   className="w-7 h-7 rounded-lg font-mono font-bold text-xs flex items-center justify-center text-slate-950 shrink-0"
                                   style={{ backgroundColor: row.bot.colorHex }}
                                 >
-                                  {row.bot.mTag}
+                                  {formatBotDisplayTag(row.bot)}
                                 </span>
                               )}
                               <div className="min-w-0">
@@ -2933,7 +2934,7 @@ export const TournamentView: React.FC<TournamentViewProps> = ({
                                   <span>
                                     {row.bot.isUserBot
                                       ? row.bot.name
-                                      : `Generasjon ${row.bot.mTag}`}
+                                      : `Generasjon ${formatBotDisplayTag(row.bot)}`}
                                   </span>
                                   {row.bot.isUserBot && (
                                     <span className="text-[10px] font-mono px-1.5 py-0.2 rounded bg-purple-500/25 text-purple-200 border border-purple-400/40">

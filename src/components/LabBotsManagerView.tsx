@@ -6,6 +6,8 @@ import {
   extractBotsFromLabCheckpoint,
   getBotFormatRating,
   getBotFormatGames,
+  formatBotDisplayTag,
+  formatBotDepthTag,
   RATING_BOARD_FORMATS,
   RatingBoardFormat,
 } from '../neuralLab/labTournamentBots';
@@ -221,7 +223,7 @@ export const LabBotsManagerView: React.FC<LabBotsManagerViewProps> = ({
       </div>
 
       <p className="text-xs text-slate-400 -mb-2">
-        Klikk på en bot for å se hvordan den er bygd opp.
+        Klikk på en bot for å se hvordan den er bygd opp. D = dybde: hvor mange halvtrekk ekstra botten ser frem (D0 = bare sitt eget trekk).
       </p>
 
       {/* TABLE VIEW OF ALL BOTS M0 .. M22 */}
@@ -236,6 +238,7 @@ export const LabBotsManagerView: React.FC<LabBotsManagerViewProps> = ({
                 >
                   Generasjon {sortMode === 'gen_asc' ? '↑' : sortMode === 'gen_desc' ? '↓' : ''}
                 </th>
+                <th className="py-3 px-3">D</th>
                 <th className="py-3 px-3">Navn & Modell-ID</th>
                 <th className="py-3 px-3">Trent mot</th>
                 <th className="py-3 px-3">Kvalifisering</th>
@@ -288,7 +291,12 @@ export const LabBotsManagerView: React.FC<LabBotsManagerViewProps> = ({
                       className="px-2.5 py-1 rounded-lg font-bold text-slate-950 inline-block"
                       style={{ backgroundColor: bot.colorHex }}
                     >
-                      {bot.mTag}
+                      {formatBotDisplayTag(bot)}
+                    </span>
+                  </td>
+                  <td className="py-2.5 px-3">
+                    <span className="px-1.5 py-0.5 rounded bg-sky-500/15 border border-sky-500/40 text-sky-300 text-[11px] font-mono font-bold">
+                      {formatBotDepthTag(bot)}
                     </span>
                   </td>
                   <td className="py-2.5 px-3">

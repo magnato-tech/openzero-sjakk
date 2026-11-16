@@ -6,6 +6,9 @@ import {
   RatingBoardFormat,
   getBotFormatRating,
   getBotFormatGames,
+  getBotSearchDepth,
+  formatBotDepthTag,
+  formatBotDisplayTag,
 } from '../neuralLab/labTournamentBots';
 import { TOTAL_PARAMS } from '../neuralLab/mlpNetwork';
 import {
@@ -498,7 +501,7 @@ export const LabBotDetailView: React.FC<LabBotDetailViewProps> = ({ bot, onBack 
               className="px-2.5 py-1 rounded-lg font-bold text-slate-950 font-mono"
               style={{ backgroundColor: bot.colorHex }}
             >
-              {bot.mTag}
+              {formatBotDisplayTag(bot)}
             </span>
             <h1 className="text-xl sm:text-2xl font-bold text-white tracking-tight">{bot.name}</h1>
           </div>
@@ -512,6 +515,20 @@ export const LabBotDetailView: React.FC<LabBotDetailViewProps> = ({ bot, onBack 
           <InfoTile label="Bot-ID" value={bot.id} mono />
           <InfoTile label="M-nummer" value={bot.mTag} mono />
           <InfoTile label="Generasjon" value={nb(bot.generationIndex)} mono />
+          <div className="bg-slate-950/70 border border-slate-800 rounded-xl px-3.5 py-3 min-w-0 sm:col-span-2 lg:col-span-3">
+            <div className="text-[11px] uppercase text-slate-500 tracking-wide">Dybde (D)</div>
+            <div className="text-sm font-semibold text-white mt-0.5 break-words font-mono">
+              {getBotSearchDepth(bot) === 0
+                ? 'D0 – ser bare sitt eget trekk'
+                : `${formatBotDepthTag(bot)} – ser også motpartens svar`}
+            </div>
+            <p className="text-xs text-slate-400 mt-2 leading-relaxed">
+              D er som lyset som bestemmer hvor langt botten ser i mørket. D0: prøver hvert av sine egne
+              trekk og vurderer stillingen som oppstår. D1: sjekker i tillegg alle svarene motparten kan
+              gi, og velger trekket der motpartens beste svar gjør minst skade. D-tallet er en del av
+              botten: samme hjerne med en annen D er en egen bot med egen rating.
+            </p>
+          </div>
           <InfoTile label="Modellversjon" value={bot.modelVersionId} mono />
           <InfoTile label="Type" value={typeLabel} />
           <InfoTile label="Laget" value={formatCreated(bot.createdAtIso)} />
@@ -585,18 +602,35 @@ export const LabBotDetailView: React.FC<LabBotDetailViewProps> = ({ bot, onBack 
             </div>
 
             <div className="flex flex-col gap-2">
-              <SubTitle>4c Hvordan den velger trekk</SubTitle>
-              <ul className="list-disc pl-5 text-sm text-slate-300 flex flex-col gap-1.5 leading-relaxed">
-                <li>Prøver hvert lovlige trekk og ser bare ett halvtrekk frem.</li>
-                <li>Sjakk matt i ett får alltid høyest poeng.</li>
-                <li>Remis gir 0.</li>
-                <li>
-                  Ellers brukes hjernens vurdering av stillingen etterpå, sett fra motstanderens side
-                  (−V).
-                </li>
-                <li>Litt tilfeldig støy (±0,015) skiller like gode trekk.</li>
-                <li>Lik verdi avgjøres tilfeldig.</li>
-              </ul>
+              <SubTitle>4c Hvordan den velger trekk ({formatBotDepthTag(bot)})</SubTitle>
+              {getBotSearchDepth(bot) === 0 ? (
+                <ul className="list-disc pl-5 text-sm text-slate-300 flex flex-col gap-1.5 leading-relaxed">
+                  <li>Prøver hvert lovlige trekk og ser bare ett halvtrekk frem.</li>
+                  <li>Sjakk matt i ett får alltid høyest poeng.</li>
+                  <li>Remis gir 0.</li>
+                  <li>
+                    Ellers brukes hjernens vurdering av stillingen etterpå, sett fra motstanderens side
+                    (−V).
+                  </li>
+                  <li>Litt tilfeldig støy (±0,015) skiller like gode trekk.</li>
+                  <li>Lik verdi avgjøres tilfeldig.</li>
+                </ul>
+              ) : (
+                <ul className="list-disc pl-5 text-sm text-slate-300 flex flex-col gap-1.5 leading-relaxed">
+                  <li>Prøver hvert lovlige trekk.</li>
+                  <li>Sjakk matt i ett tas alltid.</li>
+                  <li>
+                    For hvert av sine trekk sjekker den alle svarene motparten kan gi (ett halvtrekk til).
+                  </li>
+                  <li>
+                    Trekket får verdien av motpartens beste svar: matt mot botten gir −1, remis 0, ellers
+                    hjernens vurdering av stillingen.
+                  </li>
+                  <li>Velger trekket der motpartens beste svar gjør minst skade.</li>
+                  <li>Litt tilfeldig støy (±0,015) skiller like gode trekk.</li>
+                  <li>Lik verdi avgjøres tilfeldig.</li>
+                </ul>
+              )}
             </div>
 
             <div className="flex flex-col gap-2">

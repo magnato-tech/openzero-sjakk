@@ -1,7 +1,7 @@
 import React, { useMemo, useState } from 'react';
 import { Download, Info, CheckCircle2 } from 'lucide-react';
 import { BotProfile } from '../types/bot';
-import { LabTournamentBot } from '../neuralLab/labTournamentBots';
+import { LabTournamentBot, formatBotDisplayTag } from '../neuralLab/labTournamentBots';
 import type { RatingStatus } from '../neuralLab/brainInspection';
 import { BotAvatar } from './BotAvatar';
 import { AVA_BOT_RATING, AVA_BOT_PLAYSTYLE_LABEL } from '../services/avaBots';
@@ -233,7 +233,7 @@ export const AvaKonfigView: React.FC<AvaKonfigViewProps> = ({ userBots, labBots 
                                     className="px-1.5 py-0.5 rounded text-[11px] font-mono font-bold text-slate-950"
                                     style={{ backgroundColor: c.bot.colorHex }}
                                   >
-                                    {c.bot.mTag}
+                                    {formatBotDisplayTag(c.bot)}
                                   </span>
                                   <span className="truncate">{c.bot.name}</span>
                                 </label>
@@ -248,7 +248,7 @@ export const AvaKonfigView: React.FC<AvaKonfigViewProps> = ({ userBots, labBots 
                                 className="px-1.5 py-0.5 rounded text-[11px] font-mono font-bold text-slate-950"
                                 style={{ backgroundColor: cand.bot.colorHex }}
                               >
-                                {cand.bot.mTag}
+                                {formatBotDisplayTag(cand.bot)}
                               </span>
                               <span className="truncate">{cand.bot.name}</span>
                             </div>
