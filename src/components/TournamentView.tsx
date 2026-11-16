@@ -605,14 +605,20 @@ export const TournamentView: React.FC<TournamentViewProps> = ({
         const actualWhite = m.result === '1-0' ? 1 : m.result === '0-1' ? 0 : 0.5;
         const actualBlack = 1 - actualWhite;
 
-        wRow.tournamentElo = Math.max(
-          10,
-          Math.min(3000, wRow.tournamentElo + kWhite * (actualWhite - expectedWhite))
-        );
-        bRow.tournamentElo = Math.max(
-          10,
-          Math.min(3000, bRow.tournamentElo + kBlack * (actualBlack - expectedBlack))
-        );
+        // Barnebottene er faste referanser: de står på 100 gjennom hele beregningen og flyttes aldri.
+        // Alle andre ratinger forankres dermed i dem.
+        if (!wRow.bot.isUserBot) {
+          wRow.tournamentElo = Math.max(
+            10,
+            Math.min(3000, wRow.tournamentElo + kWhite * (actualWhite - expectedWhite))
+          );
+        }
+        if (!bRow.bot.isUserBot) {
+          bRow.tournamentElo = Math.max(
+            10,
+            Math.min(3000, bRow.tournamentElo + kBlack * (actualBlack - expectedBlack))
+          );
+        }
       }
     }
 
@@ -861,7 +867,13 @@ export const TournamentView: React.FC<TournamentViewProps> = ({
 
         // Beregn Elo-oppdateringer for denne turneringen i serien
         const eloMap = new Map<string, { elo: number; games: number }>();
+        // Barnebottene er faste referanser på 100 og flyttes aldri i beregningen
+        const anchorIds = new Set(participantBots.filter((b) => b.isUserBot).map((b) => b.id));
+        for (const id of anchorIds) {
+          eloMap.set(id, { elo: AVA_BOT_RATING, games: 0 });
+        }
         for (const id of pIds) {
+          if (anchorIds.has(id)) continue;
           const botObj = workingBotsMap.get(id);
           if (botObj) {
             eloMap.set(id, {
@@ -884,8 +896,12 @@ export const TournamentView: React.FC<TournamentViewProps> = ({
           const actW = m.result === '1-0' ? 1 : m.result === '0-1' ? 0 : 0.5;
           const actB = 1 - actW;
 
-          wState.elo = Math.max(10, Math.min(3000, wState.elo + kW * (actW - expW)));
-          bState.elo = Math.max(10, Math.min(3000, bState.elo + kB * (actB - expB)));
+          if (!anchorIds.has(m.whiteBotId)) {
+            wState.elo = Math.max(10, Math.min(3000, wState.elo + kW * (actW - expW)));
+          }
+          if (!anchorIds.has(m.blackBotId)) {
+            bState.elo = Math.max(10, Math.min(3000, bState.elo + kB * (actB - expB)));
+          }
           wState.games += 1;
           bState.games += 1;
         }

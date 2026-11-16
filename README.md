@@ -131,8 +131,6 @@ npm run lint
 
 ### Status i koden (16.11.2026)
 Dagens kode følger ikke alle reglene over ennå. Kjente avvik:
-- Inne i turneringsberegningen oppdateres også barnebottenes Elo underveis. Den lagrede ratingen deres forblir 100, men beregningen av de andre bottene er derfor ikke forankret i en fast 100.
 - Botter uten rating i en brettstørrelse får 100 som intern startverdi. Grensesnittet viser «Ikke målt», men startverdien er ikke merket som foreløpig i lagrede data.
-- Knappen «Oppdater rating» lagrer som standard bare ratinger som er partall og ikke allerede brukt av en annen bot. Det er ikke en del av reglene over.
 - Treningslaben har ennå ikke noe valg for D. All trening skjer med D0.
 - Dagens 5×5-tall stammer delvis fra en tidligere kalibrering som skalerte ratingene inn i området 100–300, og er derfor ikke bekreftet etter reglene over.
