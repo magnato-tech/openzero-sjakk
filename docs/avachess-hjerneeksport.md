@@ -4,6 +4,8 @@
 
 Dette dokumentet erstatter forslaget `avachess-trained-bot.v1` med conv-nett. Målet er at en hjerne skal spille **nøyaktig likt** i AvaChess som i OpenZero, der ratingen er målt. Da må AvaChess kjøre vårt nettverk med vår brettkoding og vår trekkregel. Vektene våre kan ikke regnes om til et 3×3-conv-nett med 8 filtre.
 
+**Vi eksporterer bare hjernen**, altså nettverket, vektene og trekkregelen. Bottene som figurer følger ikke med. Navn, utseende, farger, persona og annen grafisk konfigurasjon hører til AvaChess og settes der. En pakke er bare en konfigurasjon for **ett brettformat og én rating**. AvaChess kopierer den inn i sin egen bot for samme format og rating.
+
 ---
 
 ## 1. Kort oppsummering
@@ -115,19 +117,6 @@ Base64 og ikke JSON-tall fordi: én hjerne som JSON-tall blir cirka 700 kB, og e
   "schema": "openzero-brain.v1",
   "board": "5x5",
   "rating": 102,
-  "measured": {
-    "elo": 103.4,
-    "games": 140,
-    "status": "bekreftet",
-    "measuredAtIso": "2026-11-20T18:00:00Z"
-  },
-  "source": {
-    "app": "OpenZero",
-    "botId": "lab_M21",
-    "mTag": "M21",
-    "modelVersionId": "kandidat_mot_M20_step2923",
-    "gitCommit": "6a97d8b"
-  },
   "network": {
     "type": "openzero-mlp-value.v1",
     "encoding": "openzero-5x5-state335.v1",
@@ -150,10 +139,12 @@ Base64 og ikke JSON-tall fordi: én hjerne som JSON-tall blir cirka 700 kB, og e
 **Regler for feltene**
 
 - `rating` er hylleplassen: partall fra 100 til 500. Vi regner den ut fra den målte Elo-ratingen ved å runde til nærmeste partall. Hvis to hjerner lander på samme plass, sender vi bare den ene.
-- `measured` viser ratingen bak plassen. Vi sender bare hjerner med status `bekreftet`, det vil si målt i en egen ratingturnering der alle botter er fryst og barnebottene står fast på 100.
-- Plass 100 sendes med nullvekter, `measured.elo = 100` og `source.mTag = "Barnebot"`.
+- `board` er brettformatet: `5x5`, `6x6`, `7x7` eller `8x8`. Hvert format har sin egen ratingskala.
+- `network` og `policy` er hjernen. Det er dette AvaChess kopierer inn i sin bot med samme `board` og `rating`.
+- Vi sender bare hjerner der ratingen er målt i en egen ratingturnering med fryste botter og barnebottene fast på 100. Hvilken bot hjernen kommer fra, og hvordan ratingen ble målt, holder vi rede på hos oss. Det sendes ikke.
+- Plass 100 sendes med nullvekter.
 - Samme `(board, rating)` erstatter forrige import, som dere har beskrevet.
-- Navn, figur og persona sendes ikke.
+- Navn, figur, persona og annen grafisk konfigurasjon sendes ikke. Det er bare hjernen som eksporteres.
 
 ---
 
@@ -167,7 +158,7 @@ OpenZero kjører bare lokalt på én PC og har ingen tjener. Dere kan derfor ikk
 
 | Metode og sti | Hva det gjør | Svar |
 |---|---|---|
-| `GET /brains?board=5x5` | Liste over plassene som finnes | `200` `[{ "rating": 102, "sha256": "…", "importedAtIso": "…", "source": {"mTag": "M21"} }]` |
+| `GET /brains?board=5x5` | Liste over plassene som finnes | `200` `[{ "rating": 102, "sha256": "…", "importedAtIso": "…" }]` |
 | `GET /brains/5x5/102` | Én hel pakke, for kontroll | `200` pakke · `404` hvis tom |
 | `PUT /brains/5x5/102` | Laster opp eller erstatter én plass. Body = pakken. `board` og `rating` i body må være like stien | `200` lagret · `400` valideringsfeil med liste over feil · `401`/`403` nøkkel |
 | `PUT /brains/5x5/102?dryRun=true` | Validerer uten å lagre | `200` ok eller `400` feil |
@@ -203,5 +194,5 @@ OpenZero kjører bare lokalt på én PC og har ingen tjener. Dere kan derfor ikk
 ## 9. Status hos oss
 
 - Hylleplassene fylles først når ratingene er **målt på nytt** etter de nye ratingreglene (fryste botter, barnebotter fast på 100). Dagens tall regnes ikke som bekreftet.
-- Første runde er bare 5×5.
+- Første runde er bare 5×5. 6×6, 7×7 og 8×8 kommer senere med samme pakkeformat, men egen brettkoding (`network.encoding`) per format. 7×7 har ingen motor hos oss ennå.
 - Eksport, referansekode og testvektorer bygges når dere har svart på spørsmålene i kapittel 8.
