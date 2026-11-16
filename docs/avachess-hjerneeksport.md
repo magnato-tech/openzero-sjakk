@@ -1,10 +1,15 @@
 # Hjerneeksport fra OpenZero til AvaChess – kontrakt og endepunkter
 
-**Versjon:** 1-utkast · **Dato:** 16. november 2026 · **Fra:** OpenZero (treningsappen) · **Til:** AvaChess-teamet
+**Versjon:** 2-utkast · **Dato:** 16. november 2026 · **Fra:** OpenZero (treningsappen) · **Til:** AvaChess-teamet
 
 Dette dokumentet erstatter forslaget `avachess-trained-bot.v1` med conv-nett. Målet er at en hjerne skal spille **nøyaktig likt** i AvaChess som i OpenZero, der ratingen er målt. Da må AvaChess kjøre vårt nettverk med vår brettkoding og vår trekkregel. Vektene våre kan ikke regnes om til et 3×3-conv-nett med 8 filtre.
 
 **Vi eksporterer bare hjernen**, altså nettverket, vektene og trekkregelen. Bottene som figurer følger ikke med. Navn, utseende, farger, persona og annen grafisk konfigurasjon hører til AvaChess og settes der. En pakke er bare en konfigurasjon for **ett brettformat og én rating**. AvaChess kopierer den inn i sin egen bot for samme format og rating.
+
+**Endringer i versjon 2**
+- Et parti på 5×5 stoppes nå etter **100 halvtrekk** (var 200) og regnes som remis. Se kapittel 2.
+- Ny remisregel: **for lite materiell** (bare to konger, eller konge og én løper eller springer mot konge). Se kapittel 2.
+- Ny egenskap: **dybde D**, hvor mange ekstra halvtrekk hjernen ser frem. D0 er trekkregelen fra versjon 1. D1 ser også motpartens svar. Se kapittel 3 og 5.
 
 ---
 
@@ -14,7 +19,7 @@ Dette dokumentet erstatter forslaget `avachess-trained-bot.v1` med conv-nett. M�
 |---|---|---|
 | Nettverk | 3×3-conv, 8 filtre, 13 plan, hode 16 | MLP 335 → 128 → 128 → 1 (59 649 parametere) |
 | Inndata | 13 plan × N×N | 335 tall (brikker, tellere, gjentakelser) for 5×5 |
-| Trekkregel | ikke spesifisert | 1 halvtrekk fremover, matt vinner alltid, lik verdi avgjøres tilfeldig |
+| Trekkregel | ikke spesifisert | Dybde D0: 1 halvtrekk fremover. D1: også motpartens svar. Matt i ett tas alltid, lik verdi avgjøres tilfeldig |
 | Brett | 5×5 først | 5×5 først (6×6 og 8×8 senere, egne rekker) |
 | Rating | partall 100–500, én per plass | samme hylleplasser, regnet ut fra målt Elo |
 | Vekter | JSON-tall | float32 som base64 (se 4.3) |
@@ -34,13 +39,22 @@ Nettet er trent og målt med disse reglene. Avviker reglene i AvaChess, spiller 
 - **Kongen kan ikke slås.** Trekk som setter egen konge i sjakk er ulovlige.
 - **Slutt på partiet,** sjekket i denne rekkefølgen etter hvert trekk:
   1. Motstanderen har ingen lovlige trekk: sjakk matt hvis kongen står i sjakk, ellers patt (remis).
-  2. Samme stilling (brett + hvem som er i trekket) for tredje gang siden siste bondetrekk eller slag: remis.
-  3. 100 halvtrekk uten bondetrekk eller slag: remis.
-  4. 200 halvtrekk totalt: remis.
+  2. For lite materiell: bare de to kongene står igjen, eller én konge med én løper eller én springer mot en konge. Ingen bønder, tårn eller dronninger, og ikke mer enn én løper eller springer til sammen: remis.
+  3. Samme stilling (brett + hvem som er i trekket) for tredje gang siden siste bondetrekk eller slag: remis.
+  4. 100 halvtrekk uten bondetrekk eller slag: remis.
+  5. **100 halvtrekk totalt** (50 trekk hver): partiet stoppes og regnes som remis. Ratingene måles med denne grensen.
+
+Brettkodingen (kapittel 4.1, indeks 302) deler fortsatt antall halvtrekk på 200. Det er slik nettet er trent, og det endres ikke av grensen over.
+
+Andre brett får egne grenser når de eksporteres: 150 halvtrekk på 6×6 og 200 på 8×8.
 
 ---
 
 ## 3. Hvordan en hjerne velger trekk
+
+Hver hjerne har en **dybde D**: hvor mange halvtrekk ekstra den ser frem. D står i pakken (kapittel 5). Samme vekter med ulik D er to forskjellige hjerner med hver sin rating, fordi de spiller ulikt sterkt.
+
+### 3.1 D0: ett halvtrekk frem
 
 For hvert lovlige trekk `m` i stillingen `s`:
 
@@ -52,7 +66,25 @@ For hvert lovlige trekk `m` i stillingen `s`:
 
 Hjernen ser bare ett halvtrekk fremover og søker ikke dypere. Matt i ett trekk blir derfor alltid valgt.
 
-**Hylleplass 100** er barnebottene: et nett der alle vekter er 0. Da gir regelen over tilfeldige lovlige trekk, men matt i ett når det finnes. Vi leverer plass 100 som en vanlig pakke med nullvekter, så dere bruker samme kode for alle plasser.
+### 3.2 D1: ser også motpartens svar
+
+Poengene er sett fra spilleren som skal trekke (`meg`).
+
+1. Finnes det trekk som gir sjakk matt med en gang, velg ett av dem tilfeldig (uniformt). Ingen støy.
+2. Ellers, for hvert lovlige trekk `m`: spill `s' = s + m`.
+   - Er `s'` slutt på partiet: poeng = **0,0** (remis; matt er allerede tatt i punkt 1).
+   - Ellers: for hvert lovlige svar `r` fra motparten, spill `s'' = s' + r`:
+     - Er `s''` slutt på partiet: verdi = **−1,0** hvis motparten satte matt, **0,0** ved remis.
+     - Ellers: verdi = **+nett(s'')**. I `s''` er det `meg` som er i trekket igjen, så verdien skal ikke snus.
+   - Poeng for `m` = **den laveste verdien** blant alle svarene (motparten velger det beste svaret for seg).
+3. Legg til samme støy som i D0, bare på trekk der `s'` ikke er slutt på partiet.
+4. Velg trekket med høyest poeng. Er flere like (forskjell ≤ 1e-6), velg ett av dem tilfeldig.
+
+D1 tar altså alltid matt i ett, og unngår trekk som lar motparten sette matt i neste trekk når det finnes et annet trekk. På 5×5 regner D1 omtrent 8 ganger så mye som D0 per trekk.
+
+### 3.3 Hylleplass 100
+
+**Hylleplass 100** er barnebottene, alltid med D0: et nett der alle vekter er 0. Da gir regelen over tilfeldige lovlige trekk, men matt i ett når det finnes. Vi leverer plass 100 som en vanlig pakke med nullvekter, så dere bruker samme kode for alle plasser.
 
 ---
 
@@ -136,6 +168,19 @@ Base64 og ikke JSON-tall fordi: én hjerne som JSON-tall blir cirka 700 kB, og e
 }
 ```
 
+For en hjerne med D1 ser `policy` slik ut:
+
+```json
+"policy": {
+  "type": "openzero-minimax-value.v1",
+  "searchDepth": 1,
+  "tieBreakNoise": 0.015,
+  "mateInOne": "always"
+}
+```
+
+Mangler `searchDepth`, er hjernen D0.
+
 **Regler for feltene**
 
 - `rating` er hylleplassen: partall fra 100 til 500. Vi regner den ut fra den målte Elo-ratingen ved å runde til nærmeste partall. Hvis to hjerner lander på samme plass, sender vi bare den ene.
@@ -145,6 +190,7 @@ Base64 og ikke JSON-tall fordi: én hjerne som JSON-tall blir cirka 700 kB, og e
 - Plass 100 sendes med nullvekter.
 - Samme `(board, rating)` erstatter forrige import, som dere har beskrevet.
 - Navn, figur, persona og annen grafisk konfigurasjon sendes ikke. Det er bare hjernen som eksporteres.
+- Vi sender bare D0-hjerner til dere har bekreftet at dere støtter D1 (spørsmål 7 i kapittel 8).
 
 ---
 
@@ -182,17 +228,19 @@ OpenZero kjører bare lokalt på én PC og har ingen tjener. Dere kan derfor ikk
 
 ## 8. Spørsmål vi trenger svar på fra dere
 
-1. Bruker AvaChess de samme 5×5-reglene som i kapittel 2 (særlig: ingen dobbeltsteg, 3 gjentakelser, 100 og 200 halvtrekk)?
+1. Bruker AvaChess de samme 5×5-reglene som i kapittel 2 (særlig: ingen dobbeltsteg, for lite materiell, 3 gjentakelser, 100 halvtrekk uten bondetrekk eller slag, og at partiet stoppes etter 100 halvtrekk)?
 2. Holder spillet i AvaChess rede på gjentakelser og trekktellere (de trengs i kodingen)?
 3. Kjører hjernen i nettleseren (TypeScript/JavaScript)? Da kan referansekoden brukes direkte.
 4. Base-URL for staging og produksjon, og hvordan vi får en API-nøkkel.
 5. Er dere enige i push med `PUT` per plass, eller ønsker dere noe annet?
 6. Er det greit at plass 100 er nullvekter (tilfeldige trekk og matt i ett)?
+7. Kan dere støtte D1 (kapittel 3.2)? Da kan samme hylle inneholde både D0- og D1-hjerner, hver på plassen ratingen deres gir.
 
 ---
 
 ## 9. Status hos oss
 
 - Hylleplassene fylles først når ratingene er **målt på nytt** etter de nye ratingreglene (fryste botter, barnebotter fast på 100). Dagens tall regnes ikke som bekreftet.
+- Alle hjerner hos oss er D0 i dag. D1-versjoner kan lages og måles, men sendes ikke før dere har svart på spørsmål 7.
 - Første runde er bare 5×5. 6×6, 7×7 og 8×8 kommer senere med samme pakkeformat, men egen brettkoding (`network.encoding`) per format. 7×7 har ingen motor hos oss ennå.
 - Eksport, referansekode og testvektorer bygges når dere har svart på spørsmålene i kapittel 8.

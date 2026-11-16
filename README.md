@@ -36,7 +36,9 @@ npm run lint
   - Bønder går ett felt frem, uten dobbeltsteg, rokade eller en passant.
   - Bondeforvandling på siste rad til dronning (`Q`), tårn (`R`), løper (`B`) eller springer (`N`).
   - Kongen kan ikke slås; sjakk matt avslutter partiet.
-  - Patt, tredje gjentakelse og 100 halvtrekk uten bondetrekk eller slag gir remis. Maksimalt 200 halvtrekk per parti gir remis.
+  - Patt, for lite materiell, tredje gjentakelse og 100 halvtrekk uten bondetrekk eller slag gir remis.
+  - For lite materiell (vanlig sjakkregel): bare to konger, eller konge og én løper eller springer mot konge. Gjelder 5×5 og 6×6; 8×8 har regelen fra sjakkbiblioteket.
+  - I treningen stoppes et parti etter 200 halvtrekk. I turnering og duell er grensen 100 halvtrekk på 5×5, 150 på 6×6 og 200 på 8×8 (se kapittel 3).
 
 ### Bottenes læring
 - Hver bot har sitt eget trenbare verdinettverk (`335 → 128 → 128 → 1` MLP med ReLU og `tanh` i `[-1, +1]`).
@@ -108,6 +110,18 @@ npm run lint
 - En rating skal kunne underbygges av kampresultatene den bygger på.
 - Under tidligere trening fikk de beste bottene beregnet rating over 300. Det tilsvarer omtrent 200 poeng framgang fra utgangspunktet 100, men bare dersom målingene brukte samme kalibrering. Disse tallene regnes ikke som bekreftet før de er målt på nytt etter reglene her.
 
+### Dybde D
+- D er hvor mange halvtrekk ekstra en bot ser frem. D0: botten prøver hvert av sine egne trekk og vurderer stillingen som oppstår. D1: den sjekker i tillegg alle svarene motparten kan gi, og velger trekket der motpartens beste svar gjør minst skade.
+- Alle botter som ikke har D satt, er D0. Navnet vises med D, for eksempel «M21-D0».
+- **D er en del av botten.** Samme hjerne med ulik D er to forskjellige botter med hver sin rating, for eksempel M21-D0 og M21-D1. En D1-versjon lages fra botsiden og starter som «Ikke målt».
+- **I turneringen** spiller hver bot med sin egen D, og D0- og D1-botter kan møtes fritt. Turneringen bare måler, så forskjellen viser hva ett ekstra halvtrekk er verdt i rating.
+- **I trening har alle parter samme D.** En bot som trenes med D1, spiller med D1 mot en referanse som også er D1, og versjonene som fryses blir D1. D0- og D1-trening blandes aldri.
+- D1 finnes foreløpig bare på 5×5. Barnebottene er alltid D0.
+
+### Partilengde i turnering og duell
+- 5×5: maks 100 halvtrekk (50 trekk hver). 6×6: maks 150. 8×8: maks 200. Når grensen nås, er partiet remis.
+- Fanen **Duell** setter to botter mot hverandre med fryste hjerner, like mange partier med hver farge og samme regler som turneringen. Duellen gir et anslag på ratingforskjellen, men endrer ingen rating.
+
 ### Trening og ratingmåling holdes atskilt
 - Trening brukes til å utvikle flere botvarianter i ulike styrkeklasser.
 - I ratingturneringer er alle botversjoner fryst og lærer ikke underveis.
@@ -115,8 +129,8 @@ npm run lint
 
 ### Status i koden (16.11.2026)
 Dagens kode følger ikke alle reglene over ennå. Kjente avvik:
-- Turnering-fanen har en modul for «Trening under turnering», der botter lærer mens de spiller og nye varianter (for eksempel M21.1) lagres. Det bryter med at ratingturneringer skal være fryst.
 - Inne i turneringsberegningen oppdateres også barnebottenes Elo underveis. Den lagrede ratingen deres forblir 100, men beregningen av de andre bottene er derfor ikke forankret i en fast 100.
 - Botter uten rating i en brettstørrelse får 100 som intern startverdi. Grensesnittet viser «Ikke målt», men startverdien er ikke merket som foreløpig i lagrede data.
 - Knappen «Oppdater rating» lagrer som standard bare ratinger som er partall og ikke allerede brukt av en annen bot. Det er ikke en del av reglene over.
+- Treningslaben har ennå ikke noe valg for D. All trening skjer med D0.
 - Dagens 5×5-tall stammer delvis fra en tidligere kalibrering som skalerte ratingene inn i området 100–300, og er derfor ikke bekreftet etter reglene over.

@@ -1,6 +1,6 @@
 # OpenZero – Prosjektplan & Veikart
 
-**Versjon:** 0.3 – Ratingregler og barnebotter som faste referanser (bygger på 0.2, samordnet med GAIS-veikartet)  
+**Versjon:** 0.4 – Dybde D, partilengde og remis ved for lite materiell (bygger på 0.3, samordnet med GAIS-veikartet)  
 **Dato:** 16. november 2026  
 **Status:** Aktiv prosjektplan for videre trinnvis utvikling i Google AI Studio (GAIS)  
 **Produktløfte:** *Lag din egen sjakkbot. Hjelp den å lære. Spill mot den. Se hvor langt dere kan komme sammen – helt til skolemesterskapet.*
@@ -143,6 +143,7 @@ Prosjektet skal alltid overholde følgende etiske og faglige kvalitetsregler:
 9. **Barnebottene er faste referanser.** De spiller tilfeldige lovlige trekk, men velger matt i ett trekk når det finnes. De lærer aldri, heller ikke i turneringer, og ratingen deres er låst til 100.
 10. **Rating beregnes bare fra kampresultater.** Ingen bot får en vilkårlig verdi (for eksempel 800 eller 1000) som behandles som målt rating. Nye versjoner har ukjent rating til de er kalibrert, og en eventuell startverdi i beregningen er foreløpig og holdes adskilt fra bekreftet rating.
 11. **Trening og ratingmåling holdes atskilt.** I ratingturneringer er alle versjoner fryst og lærer ikke underveis.
+12. **Dybde D er en del av botten.** D er hvor mange halvtrekk ekstra botten ser frem (D0, D1). Samme hjerne med ulik D er to botter med hver sin rating. I turnering kan ulike D møtes fritt; i trening har alle parter alltid samme D.
 
 ### Ratingregler
 
@@ -153,6 +154,9 @@ Ratingskalaen er en lokal Elo-skala med 100 som referansepunkt, satt av barnebot
 - Løpende oppdatering: `R_ny = R_gammel + K × (S − E)`, der S er faktisk poengsum og E er forventet poengandel for kampen.
 - K-faktor etter antall ratingpartier i brettstørrelsen: 0–29 → 20, 30–89 → 14, 90–179 → 10, 180+ → 8.
 - Referansebottene er unntatt fra oppdateringen og beholder alltid rating 100.
+- Rating gjelder kombinasjonen av hjerne og dybde D, for eksempel M21-D0 og M21-D1 hver for seg.
+- Partilengde i ratingturneringer: maks 100 halvtrekk på 5×5, 150 på 6×6 og 200 på 8×8. Når grensen nås, er partiet remis.
+- For lite materiell (to konger, eller konge og én løper eller springer mot konge) gir remis.
 - Tidligere trening ga de beste bottene beregnet rating over 300, omtrent 200 poeng framgang fra 100, forutsatt samme kalibrering. Tallene regnes ikke som bekreftet før de er målt på nytt etter disse reglene.
 
 Fullstendig beskrivelse og kjente avvik i dagens kode står i README kapittel 3.

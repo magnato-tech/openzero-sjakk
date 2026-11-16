@@ -1,4 +1,9 @@
-import { LabTournamentBot, getBotFormatRating, getBotFormatGames } from '../neuralLab/labTournamentBots';
+import {
+  LabTournamentBot,
+  getBotFormatRating,
+  getBotFormatGames,
+  getBotSearchDepth,
+} from '../neuralLab/labTournamentBots';
 import { TOTAL_PARAMS } from '../neuralLab/mlpNetwork';
 import {
   shelfSlotForRating,
@@ -31,6 +36,11 @@ export function planShelf5x5(bots: LabTournamentBot[]): ShelfPlan {
   const bySlot = new Map<number, ShelfCandidate[]>();
 
   for (const bot of bots) {
+    if (getBotSearchDepth(bot) > 0) {
+      // Kontrakten v2: D1 sendes først når AvaChess har bekreftet at de støtter D1.
+      excluded.push({ bot, reason: 'D1 sendes ikke før AvaChess støtter D1' });
+      continue;
+    }
     const rating = getBotFormatRating(bot, '5x5');
     if (rating === null) {
       excluded.push({ bot, reason: 'Ikke målt på 5×5' });
