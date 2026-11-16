@@ -391,7 +391,28 @@ export const TournamentView: React.FC<TournamentViewProps> = ({
   const [seriesProgress, setSeriesProgress] = useState<{
     current: number;
     total: number;
+    gamesDone: number;
+    gamesTotal: number;
   } | null>(null);
+  // Oppsummering av siste fullførte serie (vises over tabellen til neste serie startes)
+  const [seriesResult, setSeriesResult] = useState<{
+    tournaments: number;
+    games: number;
+    savedBots: number;
+    format: string;
+    finishedAtIso: string;
+  } | null>(null);
+
+  // Advar mot å laste siden på nytt eller lukke den mens en serie kjører
+  useEffect(() => {
+    if (!seriesProgress) return;
+    const onBeforeUnload = (e: BeforeUnloadEvent) => {
+      e.preventDefault();
+      e.returnValue = '';
+    };
+    window.addEventListener('beforeunload', onBeforeUnload);
+    return () => window.removeEventListener('beforeunload', onBeforeUnload);
+  }, [seriesProgress]);
 
   // Live playback state (default 'fast' for multi-board round execution)
   const [isAutoPlaying, setIsAutoPlaying] = useState<boolean>(false);
@@ -434,7 +455,7 @@ export const TournamentView: React.FC<TournamentViewProps> = ({
 
   // Re-generate schedule if participantBots IDs or boardFormat change
   const participantSignature = `${boardFormat}::` + participantBots
-    .map((b) => `${b.id}:${b.weightsChecksum}:${formatStartRating(b, boardFormat)}`)
+    .map((b) => `${b.id}:${b.weightsChecksum}`)
     .join('|');
   const prevSigRef = useRef<string>(participantSignature);
 
@@ -852,16 +873,32 @@ export const TournamentView: React.FC<TournamentViewProps> = ({
 
       let lastTournamentMatches: TournamentMatch5x5[] = [];
       let totalSeriesGames = 0;
+      setSeriesResult(null);
+      const gamesPerTournament = generateBergerSchedule5x5(pIds, format).length;
+      const gamesTotal = gamesPerTournament * countToRun;
 
       for (let s = 1; s <= countToRun; s++) {
-        setSeriesProgress({ current: s, total: countToRun });
+        setSeriesProgress({ current: s, total: countToRun, gamesDone: totalSeriesGames, gamesTotal });
         seriesSeedOffsetRef.current = s * 10007;
         await new Promise((r) => setTimeout(r, 15));
 
         const schedule = generateBergerSchedule5x5(pIds, format);
-        const completedSchedule = schedule.map((m, idx) =>
-          simulateCompleteMatchSync(m, idx)
-        );
+        // Spill i små porsjoner slik at siden svarer og fremdriften vises underveis
+        const completedSchedule: TournamentMatch5x5[] = [];
+        let sliceStart = performance.now();
+        for (let idx = 0; idx < schedule.length; idx++) {
+          completedSchedule.push(simulateCompleteMatchSync(schedule[idx], idx));
+          if (performance.now() - sliceStart > 60) {
+            setSeriesProgress({
+              current: s,
+              total: countToRun,
+              gamesDone: totalSeriesGames + completedSchedule.length,
+              gamesTotal,
+            });
+            await new Promise((r) => setTimeout(r, 0));
+            sliceStart = performance.now();
+          }
+        }
         lastTournamentMatches = completedSchedule;
         totalSeriesGames += completedSchedule.length;
 
@@ -966,6 +1003,13 @@ export const TournamentView: React.FC<TournamentViewProps> = ({
       }
 
       soundEffects.playGameOver(true);
+      setSeriesResult({
+        tournaments: countToRun,
+        games: totalSeriesGames,
+        savedBots: approvedSeriesTags.length,
+        format: boardFormat,
+        finishedAtIso: new Date().toISOString(),
+      });
       setCalibrationSavedMsg(
         `Fullførte serie på ${countToRun} turneringer (${totalSeriesGames} partier totalt · botter fryst)! Lagret ny ${boardFormat}-rating for ${approvedSeriesTags.length} treningsbot(er)${
           approvedSeriesTags.length > 0 ? `: ${approvedSeriesTags.join(', ')}` : ''
@@ -1730,6 +1774,49 @@ export const TournamentView: React.FC<TournamentViewProps> = ({
           </div>
         </div>
       </div>
+
+      {/* Fremdrift og resultat for flere turneringer etter hverandre */}
+      {seriesProgress && (
+        <div className="bg-slate-900 border border-sky-500/40 rounded-2xl p-4 flex flex-col gap-2">
+          <div className="flex flex-wrap items-center justify-between gap-2 text-sm">
+            <span className="font-bold text-sky-200">
+              Serie: turnering {seriesProgress.current} av {seriesProgress.total}
+            </span>
+            <span className="font-mono text-slate-300">
+              {seriesProgress.gamesDone.toLocaleString('nb-NO')} av{' '}
+              {seriesProgress.gamesTotal.toLocaleString('nb-NO')} partier
+            </span>
+          </div>
+          <div className="h-2 rounded-full bg-slate-800 overflow-hidden">
+            <div
+              className="h-full bg-sky-400 transition-all"
+              style={{
+                width: `${
+                  seriesProgress.gamesTotal > 0
+                    ? Math.round((seriesProgress.gamesDone / seriesProgress.gamesTotal) * 100)
+                    : 0
+                }%`,
+              }}
+            />
+          </div>
+          <p className="text-xs text-amber-300">
+            Ikke bytt fane eller last siden på nytt før serien er ferdig. Ratingene lagres først når alle
+            turneringene er spilt.
+          </p>
+        </div>
+      )}
+      {!seriesProgress && seriesResult && (
+        <div className="bg-slate-900 border border-emerald-500/40 rounded-2xl p-4 text-sm text-emerald-200">
+          Serien er ferdig ({seriesResult.format}): {seriesResult.tournaments} turneringer ·{' '}
+          {seriesResult.games.toLocaleString('nb-NO')} partier · ny rating lagret for{' '}
+          {seriesResult.savedBots} treningsbot(er) kl.{' '}
+          {new Date(seriesResult.finishedAtIso).toLocaleTimeString('nb-NO', {
+            hour: '2-digit',
+            minute: '2-digit',
+          })}
+          . Tabellen under viser bare den siste turneringen i serien.
+        </div>
+      )}
 
       {/* Podium & Strength Verification Summary when Completed */}
       {isTournamentFinished && standings.length >= 3 && (
