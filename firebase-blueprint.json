@@ -1,0 +1,588 @@
+{
+  "entities": {
+    "Puzzle": {
+      "title": "Puzzle",
+      "description": "A chess tactical puzzle imported from Lichess CSV format and assigned to a level (1-25) and theme.",
+      "type": "object",
+      "properties": {
+        "puzzleId": {
+          "type": "string",
+          "description": "Original Lichess PuzzleId",
+          "minLength": 1,
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "level": {
+          "type": "integer",
+          "description": "Level from 1 to 25 (each level spans 100 rating points from 0 to 2500)"
+        },
+        "fen": {
+          "type": "string",
+          "description": "Starting FEN position of the puzzle",
+          "minLength": 10,
+          "maxLength": 140
+        },
+        "moves": {
+          "type": "string",
+          "description": "Space-separated UCI moves for the puzzle solution",
+          "minLength": 4,
+          "maxLength": 300
+        },
+        "rating": {
+          "type": "integer",
+          "description": "Lichess puzzle rating (0-3500)"
+        },
+        "ratingDeviation": {
+          "type": "integer",
+          "description": "Lichess rating deviation"
+        },
+        "popularity": {
+          "type": "integer",
+          "description": "Lichess popularity score (-100 to 100)"
+        },
+        "nbPlays": {
+          "type": "integer",
+          "description": "Number of times played on Lichess"
+        },
+        "themes": {
+          "type": "array",
+          "description": "Array of Lichess theme tags (up to 15 themes)"
+        },
+        "primaryTheme": {
+          "type": "string",
+          "description": "Primary Lichess theme used for grouping sets within a level",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "gameUrl": {
+          "type": "string",
+          "description": "Source game URL from Lichess",
+          "minLength": 0,
+          "maxLength": 200
+        },
+        "openingTags": {
+          "type": "string",
+          "description": "Optional opening tags from Lichess CSV",
+          "minLength": 0,
+          "maxLength": 200
+        },
+        "isPublic": {
+          "type": "boolean",
+          "description": "Whether the puzzle is publicly playable in the Oppgaver module"
+        },
+        "authorId": {
+          "type": "string",
+          "description": "UID of the admin who uploaded the puzzle",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the puzzle was uploaded"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the puzzle was last updated"
+        }
+      },
+      "required": [
+        "puzzleId",
+        "level",
+        "fen",
+        "moves",
+        "rating",
+        "ratingDeviation",
+        "popularity",
+        "nbPlays",
+        "themes",
+        "primaryTheme",
+        "gameUrl",
+        "openingTags",
+        "isPublic",
+        "authorId",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "AdminUser": {
+      "title": "AdminUser",
+      "description": "Trusted administrator record for puzzle management",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "description": "Admin user UID",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "role": {
+          "type": "string",
+          "enum": ["admin"],
+          "description": "Role identifier"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when admin was registered"
+        }
+      },
+      "required": ["uid", "role", "createdAt"]
+    },
+    "UserPuzzleStats": {
+      "title": "UserPuzzleStats",
+      "description": "Tracks user puzzle statistics across timed rounds, including how many puzzles the user solves before time runs out.",
+      "type": "object",
+      "properties": {
+        "playerId": {
+          "type": "string",
+          "description": "Unique player identifier (Firebase UID or persistent player ID)",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "totalSolved": {
+          "type": "integer",
+          "description": "Total number of puzzles solved before time ran out across all rounds"
+        },
+        "roundsCompleted": {
+          "type": "integer",
+          "description": "Total number of timed rounds completed"
+        },
+        "bestSolvedInRound": {
+          "type": "integer",
+          "description": "Highest number of puzzles solved before time ran out in a single round"
+        },
+        "lastSolvedInRound": {
+          "type": "integer",
+          "description": "Number of puzzles solved before time ran out in the latest round"
+        },
+        "lastLevel": {
+          "type": "integer",
+          "description": "Level (1-25) of the latest round"
+        },
+        "lastTheme": {
+          "type": "string",
+          "description": "Theme of the latest round",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "lastTimeUsedSeconds": {
+          "type": "integer",
+          "description": "Seconds used in the latest round (0-180)"
+        },
+        "highestLevelReached": {
+          "type": "integer",
+          "description": "Highest level (1-25) reached by the user"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the stats document was first created"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the stats document was last updated"
+        }
+      },
+      "required": [
+        "playerId",
+        "totalSolved",
+        "roundsCompleted",
+        "bestSolvedInRound",
+        "lastSolvedInRound",
+        "lastLevel",
+        "lastTheme",
+        "lastTimeUsedSeconds",
+        "highestLevelReached",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "UserPuzzleBadge": {
+      "title": "UserPuzzleBadge",
+      "description": "Dynamic badge awarded when a user achieves at least 25 solved puzzles before time runs out on a theme or final level test on a new Elo-derived difficulty level.",
+      "type": "object",
+      "properties": {
+        "badgeKey": {
+          "type": "string",
+          "description": "Unique key for level and theme (e.g., L1_fork or L1___ALL_MIXED__)",
+          "minLength": 1,
+          "maxLength": 96,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "playerId": {
+          "type": "string",
+          "description": "Player identifier who earned the badge",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "level": {
+          "type": "integer",
+          "description": "Difficulty level (1-25) derived from puzzle Elo rating"
+        },
+        "levelName": {
+          "type": "string",
+          "description": "Norwegian title of the difficulty level",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "ratingLabel": {
+          "type": "string",
+          "description": "Elo rating range for the difficulty level (e.g., 0-99)",
+          "minLength": 1,
+          "maxLength": 32
+        },
+        "eloRating": {
+          "type": "integer",
+          "description": "Derived Elo rating of the puzzles solved for this badge (0-3500)"
+        },
+        "theme": {
+          "type": "string",
+          "description": "Tactical theme ID or __ALL_MIXED__ for the level final test",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "themeLabel": {
+          "type": "string",
+          "description": "Display label for the theme or final test",
+          "minLength": 1,
+          "maxLength": 96
+        },
+        "badgeType": {
+          "type": "string",
+          "enum": ["theme", "level_final"],
+          "description": "Whether this badge is for a theme test or the final mixed test of a level"
+        },
+        "tier": {
+          "type": "string",
+          "enum": ["bronze", "silver", "gold", "platinum", "diamond"],
+          "description": "Badge tier derived from Elo rating and difficulty level"
+        },
+        "solvedCount": {
+          "type": "integer",
+          "description": "Number of puzzles solved before time ran out (must be at least 25)"
+        },
+        "timeRemainingSeconds": {
+          "type": "integer",
+          "description": "Seconds remaining on the round timer when the badge was achieved (1-180)"
+        },
+        "isPublic": {
+          "type": "boolean",
+          "description": "Whether this badge record is publicly readable in the app"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the badge was first earned"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the badge record was last updated"
+        }
+      },
+      "required": [
+        "badgeKey",
+        "playerId",
+        "level",
+        "levelName",
+        "ratingLabel",
+        "eloRating",
+        "theme",
+        "themeLabel",
+        "badgeType",
+        "tier",
+        "solvedCount",
+        "timeRemainingSeconds",
+        "isPublic",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "LabBotGeneration": {
+      "title": "LabBotGeneration",
+      "description": "Configuration, identity, Elo metadata, and persistent checkpoint link for a 5x5 neural chess bot or frozen generation (M0, M1, M2..., or active candidate).",
+      "type": "object",
+      "properties": {
+        "botKey": {
+          "type": "string",
+          "description": "Unique bot or generation key (e.g., kandidat, M0, M1)",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "runId": {
+          "type": "string",
+          "description": "Experiment run identifier",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "name": {
+          "type": "string",
+          "description": "Display name of the bot or generation",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "modelVersionId": {
+          "type": "string",
+          "description": "Model or generation version identifier",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "boardFormat": {
+          "type": "string",
+          "description": "Chess board format (e.g., 5x5)",
+          "minLength": 3,
+          "maxLength": 16
+        },
+        "gamesPlayedInFormat": {
+          "type": "integer",
+          "description": "Number of games played by or against this model in the 5x5 format"
+        },
+        "decidedGamesPlayed": {
+          "type": "integer",
+          "description": "Number of decided games (wins + losses) played in the 5x5 format"
+        },
+        "cumulativeTrainingGames": {
+          "type": "integer",
+          "description": "Cumulative training games up to this model version"
+        },
+        "cumulativeOptimizerSteps": {
+          "type": "integer",
+          "description": "Cumulative Adam optimizer steps up to this model version"
+        },
+        "cumulativeTrainingMs": {
+          "type": "integer",
+          "description": "Cumulative training duration in milliseconds up to this model version"
+        },
+        "eloRating": {
+          "type": "integer",
+          "description": "Internal 5x5 Elo rating (-1 when not yet calculated)"
+        },
+        "eloLabel": {
+          "type": "string",
+          "description": "Formatted internal 5x5 Elo label or Ikke beregnet",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "eloExplanation": {
+          "type": "string",
+          "description": "Norwegian explanation of the internal 5x5 Elo calculation basis",
+          "minLength": 1,
+          "maxLength": 400
+        },
+        "statusLabel": {
+          "type": "string",
+          "description": "Model status: Lærende kandidat, Aktiv frossen referanse, or Arkivert",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "weightsChecksum": {
+          "type": "integer",
+          "description": "Deterministic checksum of the neural network weights"
+        },
+        "checkpointKey": {
+          "type": "string",
+          "description": "Persistent IndexedDB checkpoint key linked to this bot and model version",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "lastSavedIso": {
+          "type": "string",
+          "description": "ISO timestamp of the latest checkpoint and metadata save",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "isPublic": {
+          "type": "boolean",
+          "description": "Whether this bot generation record is publicly readable in the app"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the generation record was created"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the generation record was last updated"
+        }
+      },
+      "required": [
+        "botKey",
+        "runId",
+        "name",
+        "modelVersionId",
+        "boardFormat",
+        "gamesPlayedInFormat",
+        "decidedGamesPlayed",
+        "cumulativeTrainingGames",
+        "cumulativeOptimizerSteps",
+        "cumulativeTrainingMs",
+        "eloRating",
+        "eloLabel",
+        "eloExplanation",
+        "statusLabel",
+        "weightsChecksum",
+        "checkpointKey",
+        "lastSavedIso",
+        "isPublic",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "LabTrainingRun": {
+      "title": "LabTrainingRun",
+      "description": "Persistent experiment metadata, configuration, and latest checkpoint pointer for a 5x5 neural training run.",
+      "type": "object",
+      "properties": {
+        "runId": {
+          "type": "string",
+          "description": "Unique training run ID",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "seed": {
+          "type": "integer",
+          "description": "PRNG seed of the experiment"
+        },
+        "boardFormat": {
+          "type": "string",
+          "description": "Board format (5x5)",
+          "minLength": 3,
+          "maxLength": 16
+        },
+        "activeReferenceId": {
+          "type": "string",
+          "description": "Currently active frozen reference ID (M0, M1, ...)",
+          "minLength": 1,
+          "maxLength": 32,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "candidateModelVersion": {
+          "type": "string",
+          "description": "Current learning candidate model version ID",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "candidateWeightsChecksum": {
+          "type": "integer",
+          "description": "Checksum of the learning candidate online network weights"
+        },
+        "totalTrainingGames": {
+          "type": "integer",
+          "description": "Total training games played in the run"
+        },
+        "elapsedTrainingMs": {
+          "type": "integer",
+          "description": "Total active training duration in milliseconds"
+        },
+        "completedBlocksCount": {
+          "type": "integer",
+          "description": "Number of completed measurement blocks"
+        },
+        "generationsCount": {
+          "type": "integer",
+          "description": "Number of frozen reference generations (M0, M1, ...)"
+        },
+        "decidedGamesPerBlock": {
+          "type": "integer",
+          "description": "Configured decided games per measurement block"
+        },
+        "learningRateMicro": {
+          "type": "integer",
+          "description": "Configured Adam learning rate multiplied by 1,000,000"
+        },
+        "checkpointKey": {
+          "type": "string",
+          "description": "Persistent IndexedDB checkpoint key for the latest valid training state",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "lastStopReason": {
+          "type": "string",
+          "description": "Reason for the most recent stop or pause",
+          "minLength": 0,
+          "maxLength": 400
+        },
+        "lastSavedIso": {
+          "type": "string",
+          "description": "ISO timestamp of the latest save",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "isPublic": {
+          "type": "boolean",
+          "description": "Whether this training run metadata is publicly readable in the app"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the run was first saved"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the run was last updated"
+        }
+      },
+      "required": [
+        "runId",
+        "seed",
+        "boardFormat",
+        "activeReferenceId",
+        "candidateModelVersion",
+        "candidateWeightsChecksum",
+        "totalTrainingGames",
+        "elapsedTrainingMs",
+        "completedBlocksCount",
+        "generationsCount",
+        "decidedGamesPerBlock",
+        "learningRateMicro",
+        "checkpointKey",
+        "lastStopReason",
+        "lastSavedIso",
+        "isPublic",
+        "createdAt",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/puzzles/{puzzleDocId}": {
+      "schema": { "$ref": "#/entities/Puzzle" },
+      "description": "Stores Lichess chess puzzles organized by level (1-25) and Lichess themes."
+    },
+    "/admins/{adminId}": {
+      "schema": { "$ref": "#/entities/AdminUser" },
+      "description": "Stores administrator UIDs authorized to upload and manage puzzles."
+    },
+    "/puzzleStats/{statsId}": {
+      "schema": { "$ref": "#/entities/UserPuzzleStats" },
+      "description": "Stores user puzzle statistics including the number of puzzles solved before time runs out per round."
+    },
+    "/puzzleBadges/{badgeDocId}": {
+      "schema": { "$ref": "#/entities/UserPuzzleBadge" },
+      "description": "Stores dynamic badges earned by users for reaching at least 25 solved puzzles before time runs out on each theme and difficulty level."
+    },
+    "/labBotGenerations/{genDocId}": {
+      "schema": { "$ref": "#/entities/LabBotGeneration" },
+      "description": "Stores bot configuration, identity, internal 5x5 Elo rating, and persistent checkpoint link for the learning candidate and all frozen generations."
+    },
+    "/labTrainingRuns/{runDocId}": {
+      "schema": { "$ref": "#/entities/LabTrainingRun" },
+      "description": "Stores persistent training run configuration, state counters, and latest valid checkpoint metadata."
+    }
+  }
+}
+

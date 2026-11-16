@@ -1,0 +1,8 @@
+{
+  "name": "Remix OpenZero – MVP 0 Sjakk",
+  "description": "Visuelt sjakkspill med regelbasert motstander. Fundamentet for en fremtidig, selvlærende sjakk-AI.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

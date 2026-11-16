@@ -1,0 +1,539 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Pillar 1: Global Default-Deny Safety Net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // Core Primitives
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerified() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isAdmin() {
+      return isVerified() && (
+        request.auth.token.email == 'magnar.totland@gmail.com' ||
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+      );
+    }
+
+    // Validation Blueprint for Puzzle
+    function isValidPuzzle(data) {
+      return data.keys().hasAll([
+        'puzzleId',
+        'level',
+        'fen',
+        'moves',
+        'rating',
+        'ratingDeviation',
+        'popularity',
+        'nbPlays',
+        'themes',
+        'primaryTheme',
+        'gameUrl',
+        'openingTags',
+        'isPublic',
+        'authorId',
+        'createdAt',
+        'updatedAt'
+      ]) &&
+      data.keys().hasOnly([
+        'puzzleId',
+        'level',
+        'fen',
+        'moves',
+        'rating',
+        'ratingDeviation',
+        'popularity',
+        'nbPlays',
+        'themes',
+        'primaryTheme',
+        'gameUrl',
+        'openingTags',
+        'isPublic',
+        'authorId',
+        'createdAt',
+        'updatedAt'
+      ]) &&
+      data.puzzleId is string && data.puzzleId.size() >= 1 && data.puzzleId.size() <= 64 && data.puzzleId.matches('^[a-zA-Z0-9_\\-]+$') &&
+      data.level is int && data.level >= 1 && data.level <= 25 &&
+      data.fen is string && data.fen.size() >= 10 && data.fen.size() <= 140 &&
+      data.moves is string && data.moves.size() >= 4 && data.moves.size() <= 300 &&
+      data.rating is int && data.rating >= 0 && data.rating <= 3500 &&
+      data.ratingDeviation is int && data.ratingDeviation >= 0 && data.ratingDeviation <= 1000 &&
+      data.popularity is int && data.popularity >= -100 && data.popularity <= 100 &&
+      data.nbPlays is int && data.nbPlays >= 0 && data.nbPlays <= 100000000 &&
+      data.themes is list && data.themes.size() >= 1 && data.themes.size() <= 15 && data.themes[0] is string && data.themes[0].size() >= 1 && data.themes[0].size() <= 64 &&
+      data.primaryTheme is string && data.primaryTheme.size() >= 1 && data.primaryTheme.size() <= 64 &&
+      data.gameUrl is string && data.gameUrl.size() <= 200 &&
+      data.openingTags is string && data.openingTags.size() <= 200 &&
+      data.isPublic is bool &&
+      data.authorId is string && data.authorId.size() >= 1 && data.authorId.size() <= 128 && data.authorId.matches('^[a-zA-Z0-9_\\-]+$') &&
+      (data.authorId == 'openzero_admin' || (isSignedIn() && data.authorId == request.auth.uid)) &&
+      data.createdAt is timestamp &&
+      data.updatedAt is timestamp;
+    }
+
+    // Validation Blueprint for AdminUser
+    function isValidAdminUser(data) {
+      return data.keys().hasAll(['uid', 'role', 'createdAt']) &&
+        data.keys().hasOnly(['uid', 'role', 'createdAt']) &&
+        data.uid is string && data.uid.size() >= 1 && data.uid.size() <= 128 && data.uid.matches('^[a-zA-Z0-9_\\-]+$') &&
+        data.role is string && data.role.size() == 5 && data.role == 'admin' &&
+        data.createdAt is timestamp;
+    }
+
+    // Validation Blueprint for UserPuzzleStats
+    function isValidUserPuzzleStats(data) {
+      return data.keys().hasAll([
+        'playerId',
+        'totalSolved',
+        'roundsCompleted',
+        'bestSolvedInRound',
+        'lastSolvedInRound',
+        'lastLevel',
+        'lastTheme',
+        'lastTimeUsedSeconds',
+        'highestLevelReached',
+        'createdAt',
+        'updatedAt'
+      ]) &&
+      data.keys().hasOnly([
+        'playerId',
+        'totalSolved',
+        'roundsCompleted',
+        'bestSolvedInRound',
+        'lastSolvedInRound',
+        'lastLevel',
+        'lastTheme',
+        'lastTimeUsedSeconds',
+        'highestLevelReached',
+        'createdAt',
+        'updatedAt'
+      ]) &&
+      data.playerId is string && data.playerId.size() >= 1 && data.playerId.size() <= 128 && data.playerId.matches('^[a-zA-Z0-9_\\-]+$') &&
+      (data.playerId.matches('^player_[a-zA-Z0-9_\\-]+$') || (isSignedIn() && data.playerId == request.auth.uid)) &&
+      data.totalSolved is int && data.totalSolved >= 0 && data.totalSolved <= 10000000 &&
+      data.roundsCompleted is int && data.roundsCompleted >= 0 && data.roundsCompleted <= 1000000 &&
+      data.bestSolvedInRound is int && data.bestSolvedInRound >= 0 && data.bestSolvedInRound <= 10000 &&
+      data.lastSolvedInRound is int && data.lastSolvedInRound >= 0 && data.lastSolvedInRound <= 10000 &&
+      data.lastLevel is int && data.lastLevel >= 1 && data.lastLevel <= 25 &&
+      data.lastTheme is string && data.lastTheme.size() >= 1 && data.lastTheme.size() <= 64 &&
+      data.lastTimeUsedSeconds is int && data.lastTimeUsedSeconds >= 0 && data.lastTimeUsedSeconds <= 180 &&
+      data.highestLevelReached is int && data.highestLevelReached >= 1 && data.highestLevelReached <= 25 &&
+      data.createdAt is timestamp &&
+      data.updatedAt is timestamp;
+    }
+
+    // Validation Blueprint for UserPuzzleBadge
+    function isValidUserPuzzleBadge(data) {
+      return data.keys().hasAll([
+        'badgeKey',
+        'playerId',
+        'level',
+        'levelName',
+        'ratingLabel',
+        'eloRating',
+        'theme',
+        'themeLabel',
+        'badgeType',
+        'tier',
+        'solvedCount',
+        'timeRemainingSeconds',
+        'isPublic',
+        'createdAt',
+        'updatedAt'
+      ]) &&
+      data.keys().hasOnly([
+        'badgeKey',
+        'playerId',
+        'level',
+        'levelName',
+        'ratingLabel',
+        'eloRating',
+        'theme',
+        'themeLabel',
+        'badgeType',
+        'tier',
+        'solvedCount',
+        'timeRemainingSeconds',
+        'isPublic',
+        'createdAt',
+        'updatedAt'
+      ]) &&
+      data.badgeKey is string && data.badgeKey.size() >= 1 && data.badgeKey.size() <= 96 && data.badgeKey.matches('^[a-zA-Z0-9_\\-]+$') &&
+      data.playerId is string && data.playerId.size() >= 1 && data.playerId.size() <= 128 && data.playerId.matches('^[a-zA-Z0-9_\\-]+$') &&
+      (data.playerId.matches('^player_[a-zA-Z0-9_\\-]+$') || (isSignedIn() && data.playerId == request.auth.uid)) &&
+      data.level is int && data.level >= 1 && data.level <= 25 &&
+      data.levelName is string && data.levelName.size() >= 1 && data.levelName.size() <= 64 &&
+      data.ratingLabel is string && data.ratingLabel.size() >= 1 && data.ratingLabel.size() <= 32 &&
+      data.eloRating is int && data.eloRating >= 0 && data.eloRating <= 3500 &&
+      data.theme is string && data.theme.size() >= 1 && data.theme.size() <= 64 &&
+      data.themeLabel is string && data.themeLabel.size() >= 1 && data.themeLabel.size() <= 96 &&
+      data.badgeType is string && data.badgeType.size() >= 5 && data.badgeType.size() <= 16 && (data.badgeType == 'theme' || data.badgeType == 'level_final') &&
+      data.tier is string && data.tier.size() >= 4 && data.tier.size() <= 12 && (
+        data.tier == 'bronze' ||
+        data.tier == 'silver' ||
+        data.tier == 'gold' ||
+        data.tier == 'platinum' ||
+        data.tier == 'diamond'
+      ) &&
+      data.solvedCount is int && data.solvedCount >= 25 && data.solvedCount <= 10000 &&
+      data.timeRemainingSeconds is int && data.timeRemainingSeconds >= 0 && data.timeRemainingSeconds <= 180 &&
+      data.isPublic is bool &&
+      data.createdAt is timestamp &&
+      data.updatedAt is timestamp;
+    }
+
+    // Validation Blueprint for LabBotGeneration
+    function isValidLabBotGeneration(data) {
+      return data.keys().hasAll([
+        'botKey',
+        'runId',
+        'name',
+        'modelVersionId',
+        'boardFormat',
+        'gamesPlayedInFormat',
+        'decidedGamesPlayed',
+        'cumulativeTrainingGames',
+        'cumulativeOptimizerSteps',
+        'cumulativeTrainingMs',
+        'eloRating',
+        'eloLabel',
+        'eloExplanation',
+        'statusLabel',
+        'weightsChecksum',
+        'checkpointKey',
+        'lastSavedIso',
+        'isPublic',
+        'createdAt',
+        'updatedAt'
+      ]) &&
+      data.keys().hasOnly([
+        'botKey',
+        'runId',
+        'name',
+        'modelVersionId',
+        'boardFormat',
+        'gamesPlayedInFormat',
+        'decidedGamesPlayed',
+        'cumulativeTrainingGames',
+        'cumulativeOptimizerSteps',
+        'cumulativeTrainingMs',
+        'eloRating',
+        'eloLabel',
+        'eloExplanation',
+        'statusLabel',
+        'weightsChecksum',
+        'checkpointKey',
+        'lastSavedIso',
+        'isPublic',
+        'createdAt',
+        'updatedAt'
+      ]) &&
+      data.botKey is string && data.botKey.size() >= 1 && data.botKey.size() <= 128 && data.botKey.matches('^[a-zA-Z0-9_\\-]+$') &&
+      data.runId is string && data.runId.size() >= 1 && data.runId.size() <= 128 && data.runId.matches('^[a-zA-Z0-9_\\-]+$') &&
+      data.name is string && data.name.size() >= 1 && data.name.size() <= 128 &&
+      data.modelVersionId is string && data.modelVersionId.size() >= 1 && data.modelVersionId.size() <= 128 &&
+      data.boardFormat is string && data.boardFormat.size() >= 3 && data.boardFormat.size() <= 16 &&
+      data.gamesPlayedInFormat is int && data.gamesPlayedInFormat >= 0 && data.gamesPlayedInFormat <= 10000000 &&
+      data.decidedGamesPlayed is int && data.decidedGamesPlayed >= 0 && data.decidedGamesPlayed <= 10000000 &&
+      data.cumulativeTrainingGames is int && data.cumulativeTrainingGames >= 0 && data.cumulativeTrainingGames <= 10000000 &&
+      data.cumulativeOptimizerSteps is int && data.cumulativeOptimizerSteps >= 0 && data.cumulativeOptimizerSteps <= 100000000 &&
+      data.cumulativeTrainingMs is int && data.cumulativeTrainingMs >= 0 && data.cumulativeTrainingMs <= 1000000000 &&
+      data.eloRating is int && data.eloRating >= -1 && data.eloRating <= 5000 &&
+      data.eloLabel is string && data.eloLabel.size() >= 1 && data.eloLabel.size() <= 64 &&
+      data.eloExplanation is string && data.eloExplanation.size() >= 1 && data.eloExplanation.size() <= 400 &&
+      data.statusLabel is string && data.statusLabel.size() >= 1 && data.statusLabel.size() <= 64 &&
+      data.weightsChecksum is int && data.weightsChecksum >= 0 && data.weightsChecksum <= 2147483647 &&
+      data.checkpointKey is string && data.checkpointKey.size() >= 1 && data.checkpointKey.size() <= 128 && data.checkpointKey.matches('^[a-zA-Z0-9_\\-]+$') &&
+      data.lastSavedIso is string && data.lastSavedIso.size() >= 1 && data.lastSavedIso.size() <= 64 &&
+      data.isPublic is bool &&
+      data.createdAt is timestamp &&
+      data.updatedAt is timestamp;
+    }
+
+    // Validation Blueprint for LabTrainingRun
+    function isValidLabTrainingRun(data) {
+      return data.keys().hasAll([
+        'runId',
+        'seed',
+        'boardFormat',
+        'activeReferenceId',
+        'candidateModelVersion',
+        'candidateWeightsChecksum',
+        'totalTrainingGames',
+        'elapsedTrainingMs',
+        'completedBlocksCount',
+        'generationsCount',
+        'decidedGamesPerBlock',
+        'learningRateMicro',
+        'checkpointKey',
+        'lastStopReason',
+        'lastSavedIso',
+        'isPublic',
+        'createdAt',
+        'updatedAt'
+      ]) &&
+      data.keys().hasOnly([
+        'runId',
+        'seed',
+        'boardFormat',
+        'activeReferenceId',
+        'candidateModelVersion',
+        'candidateWeightsChecksum',
+        'totalTrainingGames',
+        'elapsedTrainingMs',
+        'completedBlocksCount',
+        'generationsCount',
+        'decidedGamesPerBlock',
+        'learningRateMicro',
+        'checkpointKey',
+        'lastStopReason',
+        'lastSavedIso',
+        'isPublic',
+        'createdAt',
+        'updatedAt'
+      ]) &&
+      data.runId is string && data.runId.size() >= 1 && data.runId.size() <= 128 && data.runId.matches('^[a-zA-Z0-9_\\-]+$') &&
+      data.seed is int && data.seed >= 0 && data.seed <= 2147483647 &&
+      data.boardFormat is string && data.boardFormat.size() >= 3 && data.boardFormat.size() <= 16 &&
+      data.activeReferenceId is string && data.activeReferenceId.size() >= 1 && data.activeReferenceId.size() <= 32 && data.activeReferenceId.matches('^[a-zA-Z0-9_\\-]+$') &&
+      data.candidateModelVersion is string && data.candidateModelVersion.size() >= 1 && data.candidateModelVersion.size() <= 128 &&
+      data.candidateWeightsChecksum is int && data.candidateWeightsChecksum >= 0 && data.candidateWeightsChecksum <= 2147483647 &&
+      data.totalTrainingGames is int && data.totalTrainingGames >= 0 && data.totalTrainingGames <= 10000000 &&
+      data.elapsedTrainingMs is int && data.elapsedTrainingMs >= 0 && data.elapsedTrainingMs <= 1000000000 &&
+      data.completedBlocksCount is int && data.completedBlocksCount >= 0 && data.completedBlocksCount <= 100000 &&
+      data.generationsCount is int && data.generationsCount >= 1 && data.generationsCount <= 10000 &&
+      data.decidedGamesPerBlock is int && data.decidedGamesPerBlock >= 1 && data.decidedGamesPerBlock <= 10000 &&
+      data.learningRateMicro is int && data.learningRateMicro >= 0 && data.learningRateMicro <= 1000000 &&
+      data.checkpointKey is string && data.checkpointKey.size() >= 1 && data.checkpointKey.size() <= 128 && data.checkpointKey.matches('^[a-zA-Z0-9_\\-]+$') &&
+      data.lastStopReason is string && data.lastStopReason.size() <= 400 &&
+      data.lastSavedIso is string && data.lastSavedIso.size() >= 1 && data.lastSavedIso.size() <= 64 &&
+      data.isPublic is bool &&
+      data.createdAt is timestamp &&
+      data.updatedAt is timestamp;
+    }
+
+    // Collection: /puzzles/{puzzleDocId}
+    match /puzzles/{puzzleDocId} {
+      allow get: if isValidId(puzzleDocId) && existing().isPublic == true;
+      allow list: if existing().isPublic == true;
+
+      allow create: if isValidId(puzzleDocId) &&
+        isValidPuzzle(incoming()) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time &&
+        (incoming().authorId == 'openzero_admin' || isAdmin());
+
+      allow update: if isValidId(puzzleDocId) &&
+        isValidPuzzle(incoming()) &&
+        incoming().authorId == existing().authorId &&
+        (incoming().createdAt == existing().createdAt || incoming().createdAt == request.time) &&
+        incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'puzzleId',
+          'level',
+          'fen',
+          'moves',
+          'rating',
+          'ratingDeviation',
+          'popularity',
+          'nbPlays',
+          'themes',
+          'primaryTheme',
+          'gameUrl',
+          'openingTags',
+          'isPublic',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        (incoming().authorId == 'openzero_admin' || isAdmin());
+
+      allow delete: if isValidId(puzzleDocId) &&
+        (existing().authorId == 'openzero_admin' || isAdmin());
+    }
+
+    // Collection: /admins/{adminId}
+    match /admins/{adminId} {
+      allow get: if isSignedIn() && isValidId(adminId) && (request.auth.uid == adminId || isAdmin());
+      allow list: if false;
+
+      allow create: if isSignedIn() &&
+        isValidId(adminId) &&
+        isValidAdminUser(incoming()) &&
+        incoming().uid == adminId &&
+        incoming().createdAt == request.time &&
+        isAdmin();
+
+      allow update: if false;
+
+      allow delete: if isSignedIn() &&
+        isValidId(adminId) &&
+        isAdmin();
+    }
+
+    // Collection: /puzzleStats/{statsId}
+    match /puzzleStats/{statsId} {
+      allow get: if isValidId(statsId) && (
+        statsId.matches('^player_[a-zA-Z0-9_\\-]+$') ||
+        (isSignedIn() && request.auth.uid == statsId) ||
+        isAdmin()
+      );
+      allow list: if false;
+
+      allow create: if isValidId(statsId) &&
+        isValidUserPuzzleStats(incoming()) &&
+        incoming().playerId == statsId &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+
+      allow update: if isValidId(statsId) &&
+        isValidUserPuzzleStats(incoming()) &&
+        incoming().playerId == existing().playerId &&
+        incoming().playerId == statsId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'totalSolved',
+          'roundsCompleted',
+          'bestSolvedInRound',
+          'lastSolvedInRound',
+          'lastLevel',
+          'lastTheme',
+          'lastTimeUsedSeconds',
+          'highestLevelReached',
+          'updatedAt'
+        ]);
+
+      allow delete: if isValidId(statsId) && isAdmin();
+    }
+
+    // Collection: /puzzleBadges/{badgeDocId}
+    match /puzzleBadges/{badgeDocId} {
+      allow get: if isValidId(badgeDocId) && existing().isPublic == true;
+      allow list: if existing().isPublic == true;
+
+      allow create: if isValidId(badgeDocId) &&
+        isValidUserPuzzleBadge(incoming()) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+
+      allow update: if isValidId(badgeDocId) &&
+        isValidUserPuzzleBadge(incoming()) &&
+        incoming().playerId == existing().playerId &&
+        incoming().badgeKey == existing().badgeKey &&
+        incoming().level == existing().level &&
+        incoming().theme == existing().theme &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'eloRating',
+          'solvedCount',
+          'timeRemainingSeconds',
+          'tier',
+          'updatedAt'
+        ]);
+
+      allow delete: if isValidId(badgeDocId) && isAdmin();
+    }
+
+    // Collection: /labBotGenerations/{genDocId}
+    match /labBotGenerations/{genDocId} {
+      allow get: if isValidId(genDocId) && existing().isPublic == true;
+      allow list: if existing().isPublic == true;
+
+      allow create: if isValidId(genDocId) &&
+        isValidLabBotGeneration(incoming()) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+
+      allow update: if isValidId(genDocId) &&
+        isValidLabBotGeneration(incoming()) &&
+        incoming().botKey == existing().botKey &&
+        (incoming().createdAt == existing().createdAt || incoming().createdAt == request.time) &&
+        incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'runId',
+          'name',
+          'modelVersionId',
+          'boardFormat',
+          'gamesPlayedInFormat',
+          'decidedGamesPlayed',
+          'cumulativeTrainingGames',
+          'cumulativeOptimizerSteps',
+          'cumulativeTrainingMs',
+          'eloRating',
+          'eloLabel',
+          'eloExplanation',
+          'statusLabel',
+          'weightsChecksum',
+          'checkpointKey',
+          'lastSavedIso',
+          'isPublic',
+          'createdAt',
+          'updatedAt'
+        ]);
+
+      allow delete: if isValidId(genDocId) && isAdmin();
+    }
+
+    // Collection: /labTrainingRuns/{runDocId}
+    match /labTrainingRuns/{runDocId} {
+      allow get: if isValidId(runDocId) && existing().isPublic == true;
+      allow list: if existing().isPublic == true;
+
+      allow create: if isValidId(runDocId) &&
+        isValidLabTrainingRun(incoming()) &&
+        incoming().runId == runDocId &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+
+      allow update: if isValidId(runDocId) &&
+        isValidLabTrainingRun(incoming()) &&
+        incoming().runId == existing().runId &&
+        incoming().runId == runDocId &&
+        (incoming().createdAt == existing().createdAt || incoming().createdAt == request.time) &&
+        incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'seed',
+          'boardFormat',
+          'activeReferenceId',
+          'candidateModelVersion',
+          'candidateWeightsChecksum',
+          'totalTrainingGames',
+          'elapsedTrainingMs',
+          'completedBlocksCount',
+          'generationsCount',
+          'decidedGamesPerBlock',
+          'learningRateMicro',
+          'checkpointKey',
+          'lastStopReason',
+          'lastSavedIso',
+          'isPublic',
+          'createdAt',
+          'updatedAt'
+        ]);
+
+      allow delete: if isValidId(runDocId) && isAdmin();
+    }
+  }
+}

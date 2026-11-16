@@ -1,0 +1,4924 @@
+import React, { useState, useEffect, useRef, useMemo, useCallback } from 'react';
+import {
+  Play,
+  Square,
+  RotateCcw,
+  Download,
+  Upload,
+  CheckCircle2,
+  AlertTriangle,
+  Activity,
+  Cpu,
+  ShieldCheck,
+  Database,
+  FileSpreadsheet,
+  Sliders,
+  Sparkles,
+  Trophy,
+  Eye,
+  Swords,
+  Clock,
+  FileText,
+  Table2,
+  Info,
+  ArrowRight,
+  Lock,
+  Calculator,
+} from 'lucide-react';
+import {
+  FiveByFiveTrainingLab,
+  DEFAULT_HYPERPARAMETERS,
+  DEFAULT_STOP_CONDITIONS,
+  TrainingHyperparameters,
+  RunStopConditions,
+  BlockMeasurementRow,
+  SerializedLabCheckpoint,
+  FrozenGenerationModel,
+  StoredEvalGameRecord,
+  StopPointTriggerType,
+  SavedBotGenerationEntry,
+  GenerationSummaryTableRow,
+  CustomSimulationEloConfig,
+  DEFAULT_CUSTOM_SIMULATION_ELO_CONFIG,
+  calculateCustomSimulationElo,
+  selectMoveForFrozenModel,
+} from '../neuralLab/trainerCore';
+import {
+  State5x5,
+  Move5x5,
+  PieceType,
+  createInitial5x5State,
+  generateLegalMoves,
+  applyMove5x5,
+  formatMove5x5,
+  encodeStateToTensor,
+  INPUT_DIM,
+} from '../neuralLab/fiveByFiveEngine';
+import { MlpValueNetwork } from '../neuralLab/mlpNetwork';
+import { SeededRandom } from '../neuralLab/prng';
+import {
+  saveAtomicCheckpointToIDB,
+  saveStopPointCheckpointToIDB,
+  loadCheckpointFromIDB,
+  loadLatestValidCheckpointFromIDB,
+  loadStopPointCheckpointFromIDB,
+  getCheckpointMetadataFromIDB,
+  saveCompleteLabStateAndSyncFirestore,
+  syncLabMetadataToFirestore,
+  fetchSavedBotGenerationsFromFirestore,
+  downloadCheckpointFile,
+  downloadEvaluationsCsv,
+  downloadTrainingEffort50To60Csv,
+  downloadReferenceHistoryCsv,
+  downloadSavedBotGenerationsCsv,
+  downloadStopPointsCsv,
+  downloadFullRunReportMarkdown,
+} from '../neuralLab/checkpointStore';
+import {
+  runAllVerificationTests,
+  VerificationTestResult,
+} from '../neuralLab/verificationSuite';
+import {
+  LabTournamentBot,
+  loadOrInitializeEightLabTournamentBots,
+  extractBotsFromLabCheckpoint,
+  saveTournamentBotsToIDB,
+  DEFAULT_TOURNAMENT_BOT_IDS,
+  DEFAULT_16_TOURNAMENT_BOT_IDS,
+  MAX_TOURNAMENT_BOTS,
+  loadSavedSelectedTournamentBotIds,
+  saveSelectedTournamentBotIds,
+} from '../neuralLab/labTournamentBots';
+import { LiveMetricDashboard } from './LiveMetricDashboard';
+
+export interface NeuralTrainingLabViewProps {
+  labTournamentBots?: LabTournamentBot[];
+  selectedTournamentBotIds?: string[];
+  pendingTrainingSetup?: {
+    candidateBotId: string;
+    frozenOpponentBotId: string;
+    timestamp: number;
+  } | null;
+  onConsumePendingTrainingSetup?: () => void;
+  onUpdateTournamentBots?: (nextBots: LabTournamentBot[], nextSelectedIds?: string[]) => void;
+  onOpenTournament?: () => void;
+}
+
+const PIECE_UNICODE: Record<number, string> = {
+  [PieceType.King]: '♔',
+  [PieceType.Queen]: '♕',
+  [PieceType.Rook]: '♖',
+  [PieceType.Bishop]: '♗',
+  [PieceType.Knight]: '♘',
+  [PieceType.Pawn]: '♙',
+  [-PieceType.King]: '♚',
+  [-PieceType.Queen]: '♛',
+  [-PieceType.Rook]: '♜',
+  [-PieceType.Bishop]: '♝',
+  [-PieceType.Knight]: '♞',
+  [-PieceType.Pawn]: '♟',
+};
+
+const GENERATION_SEGMENT_COLORS = [
+  '#38bdf8', // M0 (Sky)
+  '#34d399', // M1 (Emerald)
+  '#fbbf24', // M2 (Amber)
+  '#c084fc', // M3 (Purple)
+  '#fb7185', // M4 (Rose)
+  '#2dd4bf', // M5 (Teal)
+  '#f472b6', // M6 (Pink)
+];
+
+function getColorForRefId(refId: string): string {
+  const num = Number(refId.replace('M', '')) || 0;
+  return GENERATION_SEGMENT_COLORS[num % GENERATION_SEGMENT_COLORS.length];
+}
+
+function formatDurationMs(ms: number): string {
+  if (ms < 1000) return `${Math.round(ms)} ms`;
+  const totalSec = ms / 1000;
+  if (totalSec < 60) return `${totalSec.toFixed(1)}s`;
+  const mins = Math.floor(totalSec / 60);
+  const secs = Math.floor(totalSec % 60);
+  return `${mins}m ${secs}s`;
+}
+
+function formatIsoTimestamp(iso: string | null): string {
+  if (!iso) return '—';
+  try {
+    const d = new Date(iso);
+    return d.toLocaleTimeString('nb-NO', {
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit',
+    });
+  } catch {
+    return iso;
+  }
+}
+
+function formatFullDateTime(iso: string | null): string {
+  if (!iso) return 'Ikke lagret ennå';
+  try {
+    const d = new Date(iso);
+    return d.toLocaleString('nb-NO', {
+      day: '2-digit',
+      month: '2-digit',
+      year: 'numeric',
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit',
+    });
+  } catch {
+    return iso;
+  }
+}
+
+export const NeuralTrainingLabView: React.FC<NeuralTrainingLabViewProps> = ({
+  labTournamentBots = [],
+  selectedTournamentBotIds = DEFAULT_TOURNAMENT_BOT_IDS,
+  pendingTrainingSetup = null,
+  onConsumePendingTrainingSetup,
+  onUpdateTournamentBots,
+  onOpenTournament,
+}) => {
+  const labRef = useRef<FiveByFiveTrainingLab>(
+    new FiveByFiveTrainingLab(42, DEFAULT_HYPERPARAMETERS, DEFAULT_STOP_CONDITIONS)
+  );
+
+  const [status, setStatus] = useState<'stopped' | 'running' | 'completing_block'>('stopped');
+  const [uiTick, setUiTick] = useState<number>(0);
+  const [deviceInfo, setDeviceInfo] = useState<string>('Lokal CPU Float32 SIMD (100 % Offline)');
+  const [gamesPerBatchFrame, setGamesPerBatchFrame] = useState<number>(8);
+  const [curveXAxisMode, setCurveXAxisMode] = useState<'games' | 'time'>('games');
+  const [labMainWorkspaceTab, setLabMainWorkspaceTab] = useState<
+    'active_workflow' | 'complete_table_and_history'
+  >('active_workflow');
+  const [activeSubTab, setActiveSubTab] = useState<
+    'tournament_roster' | 'effort_and_chart' | 'report' | 'blocks' | 'references' | 'verification'
+  >('tournament_roster');
+  const [rosterSortMode, setRosterSortMode] = useState<
+    'rating_desc' | 'rating_asc' | 'gen_asc' | 'gen_desc'
+  >('rating_desc');
+  const [completeTableFilterMode, setCompleteTableFilterMode] = useState<
+    'committed_only' | 'all_versions'
+  >('committed_only');
+  const [committedRefIds, setCommittedRefIds] = useState<string[]>(() => {
+    try {
+      const raw = localStorage.getItem('avachess_neural_lab_committed_ref_ids_v1');
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed) && parsed.length > 0) return parsed;
+      }
+    } catch {
+      // ignore
+    }
+    return Array.from({ length: 23 }, (_, i) => `M${i}`);
+  });
+  const [sessionStagedRefIds, setSessionStagedRefIds] = useState<string[]>([]);
+  const [selectedStagingRefIds, setSelectedStagingRefIds] = useState<string[]>([]);
+  const [recentlyCommittedInfo, setRecentlyCommittedInfo] = useState<{
+    savedRefIds: string[];
+    savedAtIso: string;
+  } | null>(null);
+  const [selectedCandidateSourceBotId, setSelectedCandidateSourceBotId] = useState<string>('');
+  const [selectedFrozenOpponentBotId, setSelectedFrozenOpponentBotId] = useState<string>('');
+  const [activeCandidateSourceMTag, setActiveCandidateSourceMTag] = useState<string | null>(null);
+  const [localSelectedBotIds, setLocalSelectedBotIds] = useState<string[]>(() =>
+    selectedTournamentBotIds && selectedTournamentBotIds.length === 8
+      ? selectedTournamentBotIds
+      : loadSavedSelectedTournamentBotIds()
+  );
+
+  useEffect(() => {
+    if (selectedTournamentBotIds && selectedTournamentBotIds.length > 0) {
+      setLocalSelectedBotIds(selectedTournamentBotIds);
+    }
+  }, [selectedTournamentBotIds]);
+
+  // Filter state for block table (per reference generation M0, M1, M2...)
+  const [filterRefId, setFilterRefId] = useState<string>('ALL');
+  const [inspectedBlockId, setInspectedBlockId] = useState<string | null>(null);
+  const [inspectedChartPoint, setInspectedChartPoint] = useState<BlockMeasurementRow | null>(null);
+
+  // Live Metric Dashboard state (V(s) distribution over last 1000 positions)
+  const [metricPerspective, setMetricPerspective] = useState<'candidate' | 'mover'>('candidate');
+  const [metricPhaseFilter, setMetricPhaseFilter] = useState<
+    'all' | 'opening' | 'middlegame' | 'endgame'
+  >('all');
+
+  // Hyperparameter and Stop Conditions form state (collapsed by default for clean workflow)
+  const [showParamsPanel, setShowParamsPanel] = useState<boolean>(false);
+  const [paramDraft, setParamDraft] = useState<TrainingHyperparameters>({
+    ...DEFAULT_HYPERPARAMETERS,
+  });
+  const [stopDraft, setStopDraft] = useState<RunStopConditions>({
+    ...DEFAULT_STOP_CONDITIONS,
+  });
+  const [seedDraft, setSeedDraft] = useState<number>(42);
+  const [confirmReset, setConfirmReset] = useState<boolean>(false);
+
+  // Checkpoint status
+  const [checkpointMeta, setCheckpointMeta] = useState<{
+    hasCurrent: boolean;
+    currentSavedAt: string | null;
+    currentGames: number;
+    currentStopReason: string | null;
+    hasPrevious: boolean;
+    previousSavedAt: string | null;
+    previousGames: number;
+  }>({
+    hasCurrent: false,
+    currentSavedAt: null,
+    currentGames: 0,
+    currentStopReason: null,
+    hasPrevious: false,
+    previousSavedAt: null,
+    previousGames: 0,
+  });
+  const [statusToast, setStatusToast] = useState<string | null>(null);
+  const [saveConfirmationBanner, setSaveConfirmationBanner] = useState<{
+    title: string;
+    detail: string;
+    savedAtIso: string;
+    firestoreSynced: boolean;
+  } | null>(null);
+  const [firestoreSyncedCount, setFirestoreSyncedCount] = useState<number>(0);
+
+  // Verification Suite state
+  const [verificationResults, setVerificationResults] = useState<VerificationTestResult[] | null>(
+    null
+  );
+  const [isRunningTests, setIsRunningTests] = useState<boolean>(false);
+
+  // Generation inspection & Head-to-Head Verification Match state
+  const [inspectedGenId, setInspectedGenId] = useState<string | null>(null);
+  const [expandedEloRowKey, setExpandedEloRowKey] = useState<string | null>(null);
+  const [matchModelAId, setMatchModelAId] = useState<string>('M0');
+  const [matchModelBId, setMatchModelBId] = useState<string>('M0');
+  const [headToHeadResult, setHeadToHeadResult] = useState<{
+    modelAId: string;
+    modelBId: string;
+    decidedGames: number;
+    totalGames: number;
+    winsA: number;
+    lossesA: number;
+    draws: number;
+    winRateA: number;
+    ciLowerA: number;
+    ciUpperA: number;
+    sampleGames: StoredEvalGameRecord[];
+  } | null>(null);
+
+  // Tilpasset 5×5 Simulering Elo-kalkulator & M-versjonsliste state
+  const [customEloConfig, setCustomEloConfig] = useState<CustomSimulationEloConfig>({
+    ...DEFAULT_CUSTOM_SIMULATION_ELO_CONFIG,
+  });
+  const [mVersionSortOrder, setMVersionSortOrder] = useState<'m_asc' | 'elo_desc'>('m_asc');
+  const [calcRefBotKey, setCalcRefBotKey] = useState<string>('M0');
+  const [calcWins, setCalcWins] = useState<number>(60);
+  const [calcLosses, setCalcLosses] = useState<number>(40);
+  const [calcDraws, setCalcDraws] = useState<number>(12);
+
+  // Interactive 5x5 board mode: 'live_selfplay' vs 'human_vs_model'
+  const [boardMode, setBoardMode] = useState<'live_selfplay' | 'human_vs_model'>('live_selfplay');
+  const [selectedOpponentId, setSelectedOpponentId] = useState<string>('kandidat');
+  const [humanColor, setHumanColor] = useState<1 | -1>(1);
+  const [interactiveState, setInteractiveState] = useState<State5x5>(() =>
+    createInitial5x5State()
+  );
+  const [selectedSquare, setSelectedSquare] = useState<number | null>(null);
+  const [pendingPromotionMoves, setPendingPromotionMoves] = useState<Move5x5[] | null>(null);
+  const [interactiveMoveHistory, setInteractiveMoveHistory] = useState<string[]>([]);
+  const [botLastThinkingMoves, setBotLastThinkingMoves] = useState<
+    { notation: string; score: number; isSelected: boolean }[]
+  >([]);
+
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const botListSectionRef = useRef<HTMLDivElement | null>(null);
+  const boardSectionRef = useRef<HTMLDivElement | null>(null);
+
+  const showTemporaryToast = useCallback((msg: string) => {
+    setStatusToast(msg);
+    setTimeout(() => {
+      setStatusToast((prev) => (prev === msg ? null : prev));
+    }, 6500);
+  }, []);
+
+  // Automatisk innlasting av siste gyldige treningstilstand når appen åpnes
+  useEffect(() => {
+    let mounted = true;
+    const nav = navigator as Navigator & { gpu?: { requestAdapter?: () => Promise<unknown> } };
+    if (nav.gpu && typeof nav.gpu.requestAdapter === 'function') {
+      nav.gpu
+        .requestAdapter()
+        .then((adapter) => {
+          if (adapter && mounted) {
+            setDeviceInfo('WebGPU Tilgjengelig + Lokal Float32 SIMD (Ingen nettverkskall)');
+          }
+        })
+        .catch(() => {});
+    }
+
+    (async () => {
+      try {
+        // Sikre at alle treningsgenerasjoner M0..M22 er gjenopprettet/initialisert i IndexedDB
+        const initializedBots = await loadOrInitializeEightLabTournamentBots();
+        const latest = await loadLatestValidCheckpointFromIDB();
+        if (!mounted) return;
+        if (onUpdateTournamentBots && initializedBots.length > 0) {
+          onUpdateTournamentBots(initializedBots);
+        }
+        if (latest.checkpoint) {
+          const ckpt = latest.checkpoint;
+          labRef.current.restoreCheckpoint(ckpt);
+          setParamDraft({ ...labRef.current.params });
+          setStopDraft({ ...labRef.current.stopConditions });
+          setSeedDraft(ckpt.seed);
+          const meta = await getCheckpointMetadataFromIDB();
+          if (mounted) {
+            setCheckpointMeta(meta);
+            setUiTick((t) => t + 1);
+            const activeRefId = labRef.current.getActiveReference().refId;
+            setSaveConfirmationBanner({
+              title: 'Siste gyldige treningstilstand ble lastet inn automatisk',
+              detail: `Kjøring ${ckpt.runId}: ${ckpt.totalTrainingGames} spilte partier (${
+                labRef.current.candidate.optimizerSteps
+              } optimizer-steg), aktiv frossen referanse ${activeRefId} (${
+                labRef.current.references.length
+              } lagrede generasjoner: ${labRef.current.references
+                .map((r) => r.refId)
+                .join(', ')}). Klikk «Fortsett trening» for å fortsette uten å starte fra null.`,
+              savedAtIso: ckpt.savedAt,
+              firestoreSynced: true,
+            });
+          }
+          // Synkroniser også metadata til Firestore i bakgrunnen
+          const fsRes = await syncLabMetadataToFirestore(labRef.current);
+          if (mounted && fsRes.synced) {
+            setFirestoreSyncedCount(fsRes.syncedCount);
+          }
+        } else {
+          // Ingen tidligere checkpoint i IndexedDB: lagre starttilstand (M0 + kandidat) med det samme
+          const initRes = await saveCompleteLabStateAndSyncFirestore(labRef.current, 10000);
+          const meta = await getCheckpointMetadataFromIDB();
+          if (mounted) {
+            setCheckpointMeta(meta);
+            if (initRes.firestoreSynced) {
+              setFirestoreSyncedCount(initRes.syncedGenerationsCount);
+            }
+            setUiTick((t) => t + 1);
+          }
+        }
+
+        // Hent eventuelle Firestore-registrerte generasjoner
+        const fsItems = await fetchSavedBotGenerationsFromFirestore();
+        if (mounted && fsItems.length > 0) {
+          setFirestoreSyncedCount((prev) => Math.max(prev, fsItems.length));
+        }
+      } catch {
+        // Fallback ved privat nettlesermodus
+      }
+    })();
+
+    return () => {
+      mounted = false;
+    };
+  }, []);
+
+  const persistStopState = useCallback(
+    async (triggerType: StopPointTriggerType, reason: string) => {
+      const lab = labRef.current;
+      const stopMeta = lab.recordStopPoint(triggerType, reason);
+      setStatus('stopped');
+      const ckpt = lab.serializeCheckpoint(30000);
+      let fsSynced = false;
+      try {
+        await saveStopPointCheckpointToIDB(stopMeta.stopPointId, ckpt);
+        const fsRes = await syncLabMetadataToFirestore(lab);
+        fsSynced = fsRes.synced;
+        if (fsRes.synced) {
+          setFirestoreSyncedCount(fsRes.syncedCount);
+        }
+        const meta = await getCheckpointMetadataFromIDB();
+        setCheckpointMeta(meta);
+      } catch {
+        // Ignore IDB quota errors in private browsing
+      }
+      const incBlk = lab.candidate.currentBlock;
+      const incTotal = incBlk.wins + incBlk.losses + incBlk.draws;
+      setSaveConfirmationBanner({
+        title: `Trening stoppet kontrollert — lagring bekreftet kl. ${formatIsoTimestamp(
+          ckpt.savedAt
+        )}`,
+        detail: `${reason} Kandidatens vekter (sjekksum ${lab.candidate.onlineNet.getWeightsChecksum()}), målnettverk, Adam-optimizer, erfaringsbuffer (${
+          lab.candidate.replayBuffer.size
+        } overganger), PRNG, ${lab.references.length} generasjoner (${lab.references
+          .map((r) => r.refId)
+          .join(', ')}) og ${
+          incTotal > 0
+            ? `pågående ufullført måleblokk (${incBlk.decidedGames}/${lab.params.decidedGamesPerBlock} avgjorte mot ${incBlk.referenceId})`
+            : 'måleblokker'
+        } er lagret i IndexedDB${fsSynced ? ' og synkronisert til Firestore' : ''}.`,
+        savedAtIso: ckpt.savedAt,
+        firestoreSynced: fsSynced,
+      });
+      setUiTick((t) => t + 1);
+      showTemporaryToast(
+        `Lagring bekreftet (${formatIsoTimestamp(ckpt.savedAt)}): Stopp-punkt #${
+          stopMeta.stopPointNumber
+        } lagret uten å nullstille botten.`
+      );
+    },
+    [showTemporaryToast]
+  );
+
+  // Continuous single-lineage training & block measurement loop
+  useEffect(() => {
+    if (status !== 'running') return;
+
+    let cancelled = false;
+    let lastTime = performance.now();
+    let gamesInWindow = 0;
+
+    const stepLoop = () => {
+      if (cancelled) return;
+      const lab = labRef.current;
+      lab.params = { ...paramDraft };
+      lab.stopConditions = { ...stopDraft };
+      const cond = lab.stopConditions;
+      const tStart = performance.now();
+
+      for (let i = 0; i < gamesPerBatchFrame; i++) {
+        const captureSnap = i === gamesPerBatchFrame - 1;
+        const res = lab.runSingleTrainingGame(captureSnap);
+        gamesInWindow++;
+
+        if (res.blockCompleted && res.completedBlockRow) {
+          const row = res.completedBlockRow;
+          setInspectedChartPoint(row);
+
+          if (res.promotedNewReference) {
+            const gen = res.promotedNewReference;
+            setSessionStagedRefIds((prev) =>
+              prev.includes(gen.refId) ? prev : [gen.refId, ...prev]
+            );
+            setSelectedStagingRefIds((prev) =>
+              prev.includes(gen.refId) ? prev : [gen.refId, ...prev]
+            );
+            // Sjekk stoppbetingelse 3: Stopp når kandidaten oppnår minst 60 % seire i en fullført måleblokk
+            if (cond.stopOnThresholdPassed) {
+              cancelled = true;
+              persistStopState(
+                'win_rate_60',
+                `Terskel nådd (>= ${Math.round(
+                  lab.params.promotionWinRateThreshold * 100
+                )} % i fullført måleblokk): Kandidaten oppnådde ${(gen.winRate * 100).toFixed(
+                  1
+                )} % (${gen.wins}/${gen.decidedGames} avgjorte, +${gen.draws} remiser) mot ${
+                  gen.defeatedRefId
+                } i blokk #${row.blockNumber}. Kandidatens modell er frosset som ${gen.refId} og lagt i «Nye frosne versjoner i denne økten».`
+              );
+              return;
+            } else {
+              // Fortsett å trene kandidaten fra opparbeidet treningstilstand mot den nye frosne referansen M_{k+1}
+              saveCompleteLabStateAndSyncFirestore(lab, 25000)
+                .then((resSync) => {
+                  if (resSync.firestoreSynced) {
+                    setFirestoreSyncedCount(resSync.syncedGenerationsCount);
+                  }
+                  return getCheckpointMetadataFromIDB();
+                })
+                .then(setCheckpointMeta)
+                .catch(() => {});
+              showTemporaryToast(
+                `Terskel nådd i blokk #${row.blockNumber}! Kandidaten oppnådde ${(
+                  gen.winRate * 100
+                ).toFixed(1)} % (${gen.wins}/${gen.decidedGames} avgjorte) mot ${
+                  gen.defeatedRefId
+                } → Frosset som ${gen.refId} og lagt til øverst i «Nye frosne versjoner»!`
+              );
+            }
+          } else {
+            // Lagre checkpoint ved hver fullførte blokk
+            saveCompleteLabStateAndSyncFirestore(lab, 25000)
+              .then((resSync) => {
+                if (resSync.firestoreSynced) {
+                  setFirestoreSyncedCount(resSync.syncedGenerationsCount);
+                }
+                return getCheckpointMetadataFromIDB();
+              })
+              .then(setCheckpointMeta)
+              .catch(() => {});
+          }
+        } else if (lab.totalTrainingGames % 20 === 0) {
+          // Periodisk bakgrunnslagring hvert 20. parti slik at lukking av fanen aldri taper fremgang
+          const ckpt = lab.serializeCheckpoint(20000);
+          saveAtomicCheckpointToIDB(ckpt)
+            .then(() => getCheckpointMetadataFromIDB())
+            .then(setCheckpointMeta)
+            .catch(() => {});
+        }
+
+        // Sjekk stoppbetingelse 2: Etter angitt antall treningspartier
+        if (cond.stopByGamesEnabled && lab.totalTrainingGames >= cond.maxTrainingGames) {
+          cancelled = true;
+          const incCount = lab.getIncompleteBlockSnapshots().length;
+          persistStopState(
+            'games_limit',
+            `Antall treningspartier nådd (${lab.totalTrainingGames} / ${
+              cond.maxTrainingGames
+            } partier). ${
+              incCount > 0
+                ? 'Pågående ufullført måleblokk er merket som ufullført og gir ikke opprykk.'
+                : ''
+            }`
+          );
+          return;
+        }
+
+        // Sjekk stoppbetingelse 1: Etter angitt treningstid
+        if (
+          cond.stopByTimeEnabled &&
+          lab.elapsedTrainingMs >= cond.maxTrainingTimeSec * 1000
+        ) {
+          cancelled = true;
+          const incCount = lab.getIncompleteBlockSnapshots().length;
+          persistStopState(
+            'time_limit',
+            `Treningstid nådd (${(lab.elapsedTrainingMs / 1000).toFixed(1)} s / ${
+              cond.maxTrainingTimeSec
+            } s). ${
+              incCount > 0
+                ? 'Pågående ufullført måleblokk er merket som ufullført og gir ikke opprykk.'
+                : ''
+            }`
+          );
+          return;
+        }
+
+        if (performance.now() - tStart > 28) {
+          break;
+        }
+      }
+
+      const now = performance.now();
+      const elapsedSec = (now - lastTime) / 1000;
+      if (elapsedSec >= 0.4) {
+        lab.gamesPerSecond = gamesInWindow / elapsedSec;
+        gamesInWindow = 0;
+        lastTime = now;
+      }
+
+      setUiTick((t) => t + 1);
+      if (!cancelled) {
+        setTimeout(stepLoop, 8);
+      }
+    };
+
+    const timerId = setTimeout(stepLoop, 8);
+    return () => {
+      cancelled = true;
+      clearTimeout(timerId);
+    };
+  }, [status, gamesPerBatchFrame, paramDraft, stopDraft, persistStopState, showTemporaryToast]);
+
+  const handleStartOrContinueRun = () => {
+    const lab = labRef.current;
+    lab.params = { ...paramDraft };
+    lab.stopConditions = { ...stopDraft };
+    lab.markRunStarted();
+    setStatus('running');
+    setUiTick((t) => t + 1);
+  };
+
+  const handleManualStopRun = () => {
+    const lab = labRef.current;
+    const incBlk = lab.candidate.currentBlock;
+    const incDecided = incBlk.wins + incBlk.losses;
+    const incTotal = incDecided + incBlk.draws;
+    persistStopState(
+      'manual_stop',
+      `Stoppet kontrollert med «Stopp trening» ved ${lab.totalTrainingGames} partier (${(
+        lab.elapsedTrainingMs / 1000
+      ).toFixed(1)} s). ${
+        incTotal > 0
+          ? `Ufullført måleblokk mot ${incBlk.referenceId} (${incDecided}/${lab.params.decidedGamesPerBlock} avgjorte, +${incBlk.draws} remiser) er beholdt.`
+          : ''
+      }`
+    );
+  };
+
+  const handleOpenFullGenerationHistory = () => {
+    setLabMainWorkspaceTab('complete_table_and_history');
+    setActiveSubTab('references');
+    setTimeout(() => {
+      botListSectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    }, 40);
+  };
+
+  const handleStartNewExperiment = async () => {
+    setStatus('stopped');
+    const freshLab = new FiveByFiveTrainingLab(seedDraft, paramDraft, stopDraft);
+    labRef.current = freshLab;
+    setConfirmReset(false);
+    setInspectedGenId(null);
+    setInspectedBlockId(null);
+    setInspectedChartPoint(null);
+    setHeadToHeadResult(null);
+    setSessionStagedRefIds([]);
+    setSelectedStagingRefIds([]);
+    try {
+      const syncRes = await saveCompleteLabStateAndSyncFirestore(freshLab, 15000);
+      if (syncRes.firestoreSynced) {
+        setFirestoreSyncedCount(syncRes.syncedGenerationsCount);
+      }
+      const meta = await getCheckpointMetadataFromIDB();
+      setCheckpointMeta(meta);
+    } catch {
+      // Ignore IDB errors
+    }
+    setUiTick((t) => t + 1);
+    showTemporaryToast(
+      `Uttrykkelig nytt eksperiment (${freshLab.runId}) opprettet med nye tilfeldige vekter (seed=${seedDraft}): Startmodellen er frosset som M0.`
+    );
+  };
+
+  const handleCompleteNextBlockNow = () => {
+    const prevStatus = status;
+    setStatus('completing_block');
+    setTimeout(() => {
+      const lab = labRef.current;
+      lab.params = { ...paramDraft };
+      lab.stopConditions = { ...stopDraft };
+      lab.markRunStarted();
+      const completedRow = lab.runUntilNextBlockCompletes(3500);
+      if (completedRow) {
+        setInspectedChartPoint(completedRow);
+      }
+
+      if (completedRow && completedRow.promotedAfterBlock && completedRow.newReferenceId) {
+        const newRefId = completedRow.newReferenceId;
+        setSessionStagedRefIds((prev) =>
+          prev.includes(newRefId) ? prev : [newRefId, ...prev]
+        );
+        setSelectedStagingRefIds((prev) =>
+          prev.includes(newRefId) ? prev : [newRefId, ...prev]
+        );
+      }
+
+      if (
+        completedRow &&
+        completedRow.promotedAfterBlock &&
+        completedRow.newReferenceId &&
+        lab.stopConditions.stopOnThresholdPassed
+      ) {
+        persistStopState(
+          'win_rate_60',
+          `Terskel nådd (>= 60 % i fullført måleblokk): Kandidaten oppnådde ${(
+            completedRow.winRate * 100
+          ).toFixed(1)} % (${completedRow.wins}/${completedRow.decidedGames} avgjorte, +${
+            completedRow.draws
+          } remiser) mot ${completedRow.referenceId} i blokk #${
+            completedRow.blockNumber
+          }. Kandidatens modell er frosset som ${completedRow.newReferenceId} og lagt i «Nye frosne versjoner i denne økten».`
+        );
+        return;
+      }
+
+      const ckpt = lab.serializeCheckpoint(25000);
+      saveAtomicCheckpointToIDB(ckpt)
+        .then(() => getCheckpointMetadataFromIDB())
+        .then(setCheckpointMeta)
+        .catch(() => {});
+
+      setUiTick((t) => t + 1);
+      setStatus(prevStatus === 'running' ? 'running' : 'stopped');
+      if (completedRow) {
+        showTemporaryToast(
+          completedRow.promotedAfterBlock && completedRow.newReferenceId
+            ? `Blokk #${completedRow.blockNumber} fullført: ${(completedRow.winRate * 100).toFixed(
+                1
+              )} % (${completedRow.wins}S/${completedRow.losses}T/+${
+                completedRow.draws
+              }R) mot ${completedRow.referenceId} → Frosset som ${
+                completedRow.newReferenceId
+              } og lagt øverst i «Nye frosne versjoner»!`
+            : `Fullført måleblokk #${completedRow.blockNumber} (Kandidat mot ${
+                completedRow.referenceId
+              }): ${completedRow.wins}S - ${completedRow.losses}T (+${
+                completedRow.draws
+              }R) = ${(completedRow.winRate * 100).toFixed(1)} %.`
+        );
+      }
+    }, 20);
+  };
+
+  const handleApplyHyperparameters = (preset?: 'default' | 'fast_demo') => {
+    const lab = labRef.current;
+    let nextParams = { ...paramDraft };
+    if (preset === 'default') {
+      nextParams = { ...DEFAULT_HYPERPARAMETERS };
+      setParamDraft(nextParams);
+    } else if (preset === 'fast_demo') {
+      nextParams = {
+        ...DEFAULT_HYPERPARAMETERS,
+        minReplayBeforeTrain: 120,
+        decidedGamesPerBlock: 25,
+      };
+      setParamDraft(nextParams);
+    }
+    lab.params = nextParams;
+    lab.stopConditions = { ...stopDraft };
+    setUiTick((t) => t + 1);
+    showTemporaryToast(
+      `Konfigurasjon lagret (Blokkstørrelse = ${nextParams.decidedGamesPerBlock} avgjorte partier).`
+    );
+  };
+
+  const handleSaveCheckpoint = async (downloadJson: boolean) => {
+    const lab = labRef.current;
+    const resSync = await saveCompleteLabStateAndSyncFirestore(
+      lab,
+      downloadJson ? 15000 : 35000
+    );
+    if (resSync.firestoreSynced) {
+      setFirestoreSyncedCount(resSync.syncedGenerationsCount);
+    }
+    const meta = await getCheckpointMetadataFromIDB();
+    setCheckpointMeta(meta);
+    setSaveConfirmationBanner({
+      title: `Lagring bekreftet kl. ${formatIsoTimestamp(resSync.savedAt)}`,
+      detail: `Komplett treningstilstand (${lab.totalTrainingGames} partier, ${
+        lab.candidate.optimizerSteps
+      } optimizer-steg, pågående måleblokk mot ${
+        lab.candidate.currentBlock.referenceId
+      }) er lagret i IndexedDB${
+        resSync.firestoreSynced ? ' og synkronisert til Firestore' : ''
+      }.`,
+      savedAtIso: resSync.savedAt,
+      firestoreSynced: resSync.firestoreSynced,
+    });
+    setUiTick((t) => t + 1);
+    if (downloadJson) {
+      const ckpt = lab.serializeCheckpoint(15000);
+      downloadCheckpointFile(ckpt);
+      showTemporaryToast(
+        'Checkpoint lagret i IndexedDB, synkronisert til Firestore og lastet ned som .json-fil.'
+      );
+    } else {
+      showTemporaryToast('Checkpoint lagret i IndexedDB og metadata synkronisert til Firestore.');
+    }
+  };
+
+  const handleRestoreFromIDB = async (slot: 'current' | 'previous') => {
+    setStatus('stopped');
+    const ckpt = await loadCheckpointFromIDB(slot);
+    if (!ckpt) {
+      showTemporaryToast('Fant ingen gyldig checkpoint i valgt spor.');
+      return;
+    }
+    labRef.current.restoreCheckpoint(ckpt);
+    setParamDraft({ ...labRef.current.params });
+    setStopDraft({ ...labRef.current.stopConditions });
+    setSeedDraft(ckpt.seed);
+    setUiTick((t) => t + 1);
+    showTemporaryToast(
+      `Lastet inn checkpoint (${ckpt.runId || 'kjøring'}, ${
+        ckpt.totalTrainingGames
+      } partier, aktiv frossen referanse ${labRef.current.getActiveReference().refId}). Klikk «Fortsett kjøring» for å trene videre.`
+    );
+  };
+
+  const handleRestoreFromStopPoint = async (stopPointId: string) => {
+    setStatus('stopped');
+    const ckpt = await loadStopPointCheckpointFromIDB(stopPointId);
+    if (!ckpt) {
+      showTemporaryToast('Fant ingen lagret treningstilstand for dette stopp-punktet i IndexedDB.');
+      return;
+    }
+    labRef.current.restoreCheckpoint(ckpt);
+    setParamDraft({ ...labRef.current.params });
+    setStopDraft({ ...labRef.current.stopConditions });
+    setSeedDraft(ckpt.seed);
+    setUiTick((t) => t + 1);
+    showTemporaryToast(
+      `Gjenopprettet modell og treningstilstand fra stopp-punkt ${stopPointId} (${ckpt.totalTrainingGames} partier, aktiv referanse ${labRef.current.getActiveReference().refId}).`
+    );
+  };
+
+  const handleDownloadStopPointJson = async (stopPointId: string) => {
+    const ckpt = await loadStopPointCheckpointFromIDB(stopPointId);
+    if (!ckpt) {
+      showTemporaryToast('Fant ingen lagret checkpoint for dette stopp-punktet.');
+      return;
+    }
+    downloadCheckpointFile(ckpt);
+    showTemporaryToast(`Lastet ned modell- og treningstilstand (.json) for ${stopPointId}.`);
+  };
+
+  const handleFileUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = (ev) => {
+      try {
+        const parsed = JSON.parse(String(ev.target?.result)) as SerializedLabCheckpoint;
+        if (!parsed || !parsed.candidate || !Array.isArray(parsed.references)) {
+          showTemporaryToast('Ugyldig checkpoint-filformat.');
+          return;
+        }
+        setStatus('stopped');
+        labRef.current.restoreCheckpoint(parsed);
+        setParamDraft({ ...labRef.current.params });
+        setStopDraft({ ...labRef.current.stopConditions });
+        setSeedDraft(parsed.seed);
+        setUiTick((t) => t + 1);
+        showTemporaryToast(
+          `Checkpoint importert fra fil (${parsed.totalTrainingGames} treningspartier).`
+        );
+      } catch {
+        showTemporaryToast('Kunne ikke lese checkpoint-filen.');
+      }
+    };
+    reader.readAsText(file);
+    e.target.value = '';
+  };
+
+  const handleRunVerificationSuite = async () => {
+    setIsRunningTests(true);
+    setActiveSubTab('verification');
+    setTimeout(async () => {
+      const results = await runAllVerificationTests();
+      setVerificationResults(results);
+      setIsRunningTests(false);
+    }, 30);
+  };
+
+  const handleRunHeadToHeadMatch = () => {
+    const lab = labRef.current;
+    const modelA = lab.references.find((r) => r.refId === matchModelAId) || lab.references[0];
+    const modelB = lab.references.find((r) => r.refId === matchModelBId) || lab.references[0];
+    const res = lab.playGenerationVsGenerationMatch(modelA, modelB, lab.params.decidedGamesPerBlock);
+    setHeadToHeadResult({
+      modelAId: modelA.refId,
+      modelBId: modelB.refId,
+      ...res,
+    });
+  };
+
+  const computeOpponentMove = useCallback(
+    (
+      opponentId: string,
+      state: State5x5
+    ): {
+      move: Move5x5;
+      nextState: State5x5;
+      candidates: { notation: string; score: number; isSelected: boolean }[];
+    } => {
+      const lab = labRef.current;
+      const rng = new SeededRandom(Date.now());
+
+      if (opponentId === 'kandidat') {
+        const sel = lab.candidate.selectMoveOnePly(state, 0.0, rng, true);
+        return {
+          move: sel.move,
+          nextState: sel.nextState,
+          candidates: sel.candidates.map((c) => ({
+            notation: c.moveNotation,
+            score: c.valueFromMoverPerspective,
+            isSelected: c.isSelected,
+          })),
+        };
+      }
+
+      const genModel =
+        lab.references.find((r) => r.refId === opponentId) || lab.references[0];
+      const net = new MlpValueNetwork(rng);
+      net.restoreWeights(genModel.weights);
+      const temp = new Float32Array(INPUT_DIM);
+      const sel = selectMoveForFrozenModel(state, genModel, net, rng, temp);
+
+      const legal = generateLegalMoves(state);
+      const cands = legal
+        .map((m) => {
+          const next = applyMove5x5(state, m);
+          const sVal = next.isTerminal
+            ? next.terminalWinner === state.turn
+              ? 1.0
+              : 0.0
+            : -net.forward(encodeStateToTensor(next, temp));
+          return {
+            notation: formatMove5x5(m),
+            score: sVal,
+            isSelected:
+              m.from === sel.move.from &&
+              m.to === sel.move.to &&
+              m.promotion === sel.move.promotion,
+          };
+        })
+        .sort((a, b) => b.score - a.score);
+
+      return {
+        move: sel.move,
+        nextState: sel.nextState,
+        candidates: cands,
+      };
+    },
+    []
+  );
+
+  const startNewInteractiveGame = useCallback(
+    (opponentId: string, playerColor: 1 | -1, scrollToBoard: boolean = false) => {
+      setLabMainWorkspaceTab('active_workflow');
+      setBoardMode('human_vs_model');
+      setSelectedOpponentId(opponentId);
+      setHumanColor(playerColor);
+      const init = createInitial5x5State();
+      setInteractiveState(init);
+      setSelectedSquare(null);
+      setPendingPromotionMoves(null);
+      setInteractiveMoveHistory([]);
+      setBotLastThinkingMoves([]);
+
+      if (playerColor === -1) {
+        const reply = computeOpponentMove(opponentId, init);
+        setInteractiveState(reply.nextState);
+        setInteractiveMoveHistory([formatMove5x5(reply.move)]);
+        setBotLastThinkingMoves(reply.candidates);
+      }
+
+      if (scrollToBoard) {
+        setTimeout(() => {
+          boardSectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+        }, 40);
+      }
+    },
+    [computeOpponentMove]
+  );
+
+  const executeHumanMoveOn5x5 = (move: Move5x5) => {
+    const afterHuman = applyMove5x5(interactiveState, move);
+    const updatedHist = [...interactiveMoveHistory, formatMove5x5(move)];
+    setSelectedSquare(null);
+    setPendingPromotionMoves(null);
+
+    if (afterHuman.isTerminal) {
+      labRef.current.recordHumanGamePlayedAgainst(selectedOpponentId);
+      setInteractiveState(afterHuman);
+      setInteractiveMoveHistory(updatedHist);
+      setUiTick((t) => t + 1);
+      return;
+    }
+
+    const reply = computeOpponentMove(selectedOpponentId, afterHuman);
+    if (reply.nextState.isTerminal) {
+      labRef.current.recordHumanGamePlayedAgainst(selectedOpponentId);
+      setUiTick((t) => t + 1);
+    }
+    setInteractiveState(reply.nextState);
+    setInteractiveMoveHistory([...updatedHist, formatMove5x5(reply.move)]);
+    setBotLastThinkingMoves(reply.candidates);
+  };
+
+  const handleSquareClick5x5 = (sqIdx: number) => {
+    if (boardMode !== 'human_vs_model') return;
+    if (interactiveState.isTerminal || interactiveState.turn !== humanColor) return;
+
+    const legalMoves = generateLegalMoves(interactiveState);
+
+    if (selectedSquare !== null) {
+      const matchingMoves = legalMoves.filter(
+        (m) => m.from === selectedSquare && m.to === sqIdx
+      );
+      if (matchingMoves.length === 1) {
+        executeHumanMoveOn5x5(matchingMoves[0]);
+        return;
+      } else if (matchingMoves.length > 1) {
+        setPendingPromotionMoves(matchingMoves);
+        return;
+      }
+    }
+
+    const piece = interactiveState.board[sqIdx];
+    if (piece * humanColor > 0) {
+      setSelectedSquare(sqIdx);
+      setPendingPromotionMoves(null);
+    } else {
+      setSelectedSquare(null);
+      setPendingPromotionMoves(null);
+    }
+  };
+
+  const lab = labRef.current;
+  void uiTick;
+  const candidate = lab.candidate;
+  const activeRef = lab.getActiveReference();
+  const memStats = lab.getEstimatedMemoryUsageMB();
+  const isRunning = status === 'running';
+
+  // Bots sorted by calibrated tournament/profile rating (highest first) for selecting Candidate & Frozen Reference
+  const botsSortedByRatingDesc = useMemo(() => {
+    const ckptPool = extractBotsFromLabCheckpoint(lab.serializeCheckpoint(5000));
+    const mapById = new Map<string, LabTournamentBot>();
+    for (const b of ckptPool) mapById.set(b.id, b);
+    for (const b of labTournamentBots) mapById.set(b.id, b);
+    const pool = Array.from(mapById.values());
+    return [...pool].sort((a, b) => {
+      if (b.initialLabElo !== a.initialLabElo) return b.initialLabElo - a.initialLabElo;
+      return b.generationIndex - a.generationIndex;
+    });
+  }, [labTournamentBots, lab, uiTick]);
+
+  const highestRatedLabBot = botsSortedByRatingDesc[0] || null;
+
+  useEffect(() => {
+    if (highestRatedLabBot) {
+      setSelectedCandidateSourceBotId((prev) => prev || highestRatedLabBot.id);
+      setSelectedFrozenOpponentBotId((prev) => prev || highestRatedLabBot.id);
+    }
+  }, [highestRatedLabBot]);
+
+  const handleConfigureCandidateAndFrozenFromBots = useCallback(
+    async (candBotId: string, oppBotId: string) => {
+      const candBot =
+        botsSortedByRatingDesc.find((b) => b.id === candBotId) || highestRatedLabBot;
+      const oppBot =
+        botsSortedByRatingDesc.find((b) => b.id === oppBotId) || candBot || highestRatedLabBot;
+      if (!candBot || !oppBot) return;
+
+      setStatus('stopped');
+      setLabMainWorkspaceTab('active_workflow');
+      labRef.current.configureCandidateAndFrozenOpponentFromBots(candBot, oppBot);
+      setActiveCandidateSourceMTag(`${candBot.mTag} (${candBot.initialLabElo} Elo)`);
+      setSelectedCandidateSourceBotId(candBot.id);
+      setSelectedFrozenOpponentBotId(oppBot.id);
+
+      try {
+        const ckpt = labRef.current.serializeCheckpoint(25000);
+        await saveAtomicCheckpointToIDB(ckpt);
+        const meta = await getCheckpointMetadataFromIDB();
+        setCheckpointMeta(meta);
+      } catch {
+        // ignore
+      }
+
+      setUiTick((t) => t + 1);
+      showTemporaryToast(
+        `Satt opp for videre trening: Kandidat = ${candBot.mTag} (${candBot.initialLabElo} Elo) · Frossen motstander = ${oppBot.mTag} (${oppBot.initialLabElo} Elo). Klikk «Start / Fortsett trening» for å trene!`
+      );
+    },
+    [botsSortedByRatingDesc, highestRatedLabBot, showTemporaryToast]
+  );
+
+  const handleSetBotAsCandidateOnly = useCallback(
+    async (candBotId: string) => {
+      const candBot =
+        botsSortedByRatingDesc.find((b) => b.id === candBotId) || highestRatedLabBot;
+      if (!candBot) return;
+      setStatus('stopped');
+      labRef.current.setCandidateFromBotModel(candBot);
+      setActiveCandidateSourceMTag(`${candBot.mTag} (${candBot.initialLabElo} Elo)`);
+      setSelectedCandidateSourceBotId(candBot.id);
+      try {
+        await saveAtomicCheckpointToIDB(labRef.current.serializeCheckpoint(25000));
+      } catch {
+        // ignore
+      }
+      setUiTick((t) => t + 1);
+      showTemporaryToast(
+        `Kandidat-modellen er nå lastet fra ${candBot.mTag} (Rating ${candBot.initialLabElo} Elo · ${candBot.optimizerSteps} Adam-steg).`
+      );
+    },
+    [botsSortedByRatingDesc, highestRatedLabBot, showTemporaryToast]
+  );
+
+  const handleSetBotAsFrozenOnly = useCallback(
+    async (oppBotId: string) => {
+      const oppBot =
+        botsSortedByRatingDesc.find((b) => b.id === oppBotId) || highestRatedLabBot;
+      if (!oppBot) return;
+      setStatus('stopped');
+      labRef.current.setFrozenReferenceFromBotModel(oppBot);
+      setSelectedFrozenOpponentBotId(oppBot.id);
+      try {
+        await saveAtomicCheckpointToIDB(labRef.current.serializeCheckpoint(25000));
+      } catch {
+        // ignore
+      }
+      setUiTick((t) => t + 1);
+      showTemporaryToast(
+        `Aktiv frossen motstander satt til ${oppBot.mTag} (Rating ${oppBot.initialLabElo} Elo).`
+      );
+    },
+    [botsSortedByRatingDesc, highestRatedLabBot, showTemporaryToast]
+  );
+
+  // Consume incoming pendingTrainingSetup from TournamentView or LabBotsManagerView
+  useEffect(() => {
+    if (!pendingTrainingSetup || botsSortedByRatingDesc.length === 0) return;
+    handleConfigureCandidateAndFrozenFromBots(
+      pendingTrainingSetup.candidateBotId,
+      pendingTrainingSetup.frozenOpponentBotId
+    );
+    if (onConsumePendingTrainingSetup) {
+      onConsumePendingTrainingSetup();
+    }
+  }, [
+    pendingTrainingSetup,
+    botsSortedByRatingDesc.length,
+    handleConfigureCandidateAndFrozenFromBots,
+    onConsumePendingTrainingSetup,
+  ]);
+
+  // Tabell 3: Treningsmengde fra 50 % til 60 % per referansegenerasjon (M0, M1, M2...)
+  const effort50To60Rows = useMemo(() => {
+    return lab.computeTrainingEffort50To60Table(isRunning);
+  }, [lab, isRunning, uiTick]);
+
+  // Fullstendig liste over lagrede AI-versjoner og generasjoner (Lærende kandidat + M0, M1, M2 ...)
+  const savedBotGenerationsList: SavedBotGenerationEntry[] = useMemo(() => {
+    return lab.getSavedBotsAndGenerationsList(customEloConfig);
+  }, [lab, customEloConfig, uiTick]);
+
+  // Sortert liste etter M-nummer (M0 -> M1 -> M2 ... -> M{N}-Kandidat) eller etter estimert Elo
+  const sortedMVersionList: SavedBotGenerationEntry[] = useMemo(() => {
+    const copy = [...savedBotGenerationsList];
+    if (mVersionSortOrder === 'elo_desc') {
+      return copy.sort((a, b) => {
+        if (b.estimatedSimElo !== a.estimatedSimElo) {
+          return b.estimatedSimElo - a.estimatedSimElo;
+        }
+        return b.mIndex - a.mIndex;
+      });
+    }
+    return copy.sort((a, b) => a.mIndex - b.mIndex);
+  }, [savedBotGenerationsList, mVersionSortOrder]);
+
+  // Tabell over M0, M1, M2 ... med dato passert, totalt antall spilte partier per generasjon, gjennomsnittlig seiersandel og oppnådd rating
+  const generationSummaryRows: GenerationSummaryTableRow[] = useMemo(() => {
+    const rows = lab.computeGenerationSummaryTable(customEloConfig);
+    if (mVersionSortOrder === 'elo_desc') {
+      return [...rows].sort((a, b) => {
+        if (b.achievedRating !== a.achievedRating) {
+          return b.achievedRating - a.achievedRating;
+        }
+        return b.mIndex - a.mIndex;
+      });
+    }
+    return rows;
+  }, [lab, customEloConfig, mVersionSortOrder, uiTick]);
+
+  // Interaktiv simulerings-kalkulator resultat mot valgt referanse-M-versjon
+  const selectedCalcRefEntry: SavedBotGenerationEntry = useMemo(() => {
+    return (
+      savedBotGenerationsList.find((e) => e.botKey === calcRefBotKey) ||
+      savedBotGenerationsList.find((e) => e.botKey === 'M0') ||
+      savedBotGenerationsList[0]
+    );
+  }, [savedBotGenerationsList, calcRefBotKey]);
+
+  const interactiveCalcResult = useMemo(() => {
+    return calculateCustomSimulationElo(
+      selectedCalcRefEntry ? selectedCalcRefEntry.estimatedSimElo : customEloConfig.m0AnchorElo,
+      calcWins,
+      calcLosses,
+      calcDraws,
+      customEloConfig,
+      lab.params.promotionWinRateThreshold
+    );
+  }, [
+    selectedCalcRefEntry,
+    customEloConfig,
+    calcWins,
+    calcLosses,
+    calcDraws,
+    lab.params.promotionWinRateThreshold,
+  ]);
+
+  // Sanntids V(s)-distribusjon for de siste 1000 stillingene (Live Metric Dashboard)
+  const liveValueDistSnapshot = useMemo(() => {
+    return lab.getLiveValueDistributionSnapshot(metricPerspective, metricPhaseFilter);
+  }, [lab, metricPerspective, metricPhaseFilter, uiTick]);
+
+  const handleRefreshValueDistributionSample = useCallback(() => {
+    labRef.current.refreshValueDistributionSample();
+    setUiTick((t) => t + 1);
+    showTemporaryToast(
+      'Re-evaluerte 1000 representative 5×5-stillinger med kandidatens nåværende verdinettverk V(s).'
+    );
+  }, [showTemporaryToast]);
+
+  const selectedOpponentEntry: SavedBotGenerationEntry = useMemo(() => {
+    return (
+      savedBotGenerationsList.find((e) => e.botKey === selectedOpponentId) ||
+      savedBotGenerationsList[0]
+    );
+  }, [savedBotGenerationsList, selectedOpponentId]);
+
+  // Ufullførte måleblokker (merkes som ufullført og gir ikke opprykk)
+  const incompleteBlockSnapshots = useMemo(() => {
+    return lab.getIncompleteBlockSnapshots();
+  }, [lab, uiTick]);
+
+  // Kombinert blokkliste (inkludert ufullført blokk ved stopp)
+  const allBlockRowsIncludingIncomplete = useMemo(() => {
+    const combined = [...lab.blockLog, ...(status === 'stopped' ? incompleteBlockSnapshots : [])];
+    return combined
+      .filter((r) => (filterRefId === 'ALL' ? true : r.referenceId === filterRefId))
+      .slice()
+      .reverse();
+  }, [lab.blockLog, incompleteBlockSnapshots, status, filterRefId, uiTick]);
+
+  const inspectedBlockRow: BlockMeasurementRow | null = useMemo(() => {
+    if (!inspectedBlockId) return null;
+    return (
+      lab.blockLog.find((r) => r.id === inspectedBlockId) ||
+      incompleteBlockSnapshots.find((r) => r.id === inspectedBlockId) ||
+      null
+    );
+  }, [inspectedBlockId, lab.blockLog, incompleteBlockSnapshots, uiTick]);
+
+  const displayedState: State5x5 =
+    boardMode === 'human_vs_model'
+      ? interactiveState
+      : lab.latestLiveSnapshot?.state || createInitial5x5State();
+
+  const displayedCandidates = useMemo(() => {
+    if (boardMode === 'human_vs_model') {
+      return botLastThinkingMoves;
+    }
+    if (lab.latestLiveSnapshot?.topCandidates && lab.latestLiveSnapshot.topCandidates.length > 0) {
+      return lab.latestLiveSnapshot.topCandidates.map((c) => ({
+        notation: c.moveNotation,
+        score: c.valueFromMoverPerspective,
+        isSelected: c.isSelected,
+      }));
+    }
+    const legal = generateLegalMoves(displayedState);
+    const temp = new Float32Array(INPUT_DIM);
+    return legal
+      .map((m) => {
+        const next = applyMove5x5(displayedState, m);
+        const s = next.isTerminal
+          ? next.terminalWinner === displayedState.turn
+            ? 1.0
+            : 0.0
+          : -candidate.onlineNet.forward(encodeStateToTensor(next, temp));
+        return {
+          notation: formatMove5x5(m),
+          score: s,
+          isSelected: false,
+        };
+      })
+      .sort((a, b) => b.score - a.score)
+      .slice(0, 6);
+  }, [boardMode, botLastThinkingMoves, lab, candidate, displayedState, uiTick]);
+
+  const legalTargetsFromSelected = useMemo(() => {
+    if (boardMode !== 'human_vs_model' || selectedSquare === null) return new Set<number>();
+    const moves = generateLegalMoves(interactiveState).filter((m) => m.from === selectedSquare);
+    return new Set(moves.map((m) => m.to));
+  }, [boardMode, selectedSquare, interactiveState]);
+
+  const inspectedGeneration: FrozenGenerationModel | null = useMemo(() => {
+    if (!inspectedGenId) return null;
+    return lab.references.find((r) => r.refId === inspectedGenId) || null;
+  }, [inspectedGenId, lab.references, uiTick]);
+
+  const blk = candidate.currentBlock;
+  const liveDecided = blk.wins + blk.losses;
+  const liveTotal = blk.wins + blk.losses + blk.draws;
+  const liveWinRate = liveDecided > 0 ? blk.wins / liveDecided : 0;
+  const blockProgressPct = Math.min(
+    100,
+    (liveDecided / Math.max(1, lab.params.decidedGamesPerBlock)) * 100
+  );
+  const latestBlock = lab.blockLog.length > 0 ? lab.blockLog[lab.blockLog.length - 1] : null;
+
+  // Nye frosne versjoner i denne økten (Staging-liste ved >= 60 % seier), sortert med nyeste frosne øverst
+  const stagedFrozenGenerations = useMemo(() => {
+    const uncommittedOrSession = lab.references.filter(
+      (r) => !r.isStartModel && (!committedRefIds.includes(r.refId) || sessionStagedRefIds.includes(r.refId))
+    );
+    return [...uncommittedOrSession].sort((a, b) => b.generationNumber - a.generationNumber);
+  }, [lab.references, committedRefIds, sessionStagedRefIds, uiTick]);
+
+  const handleToggleStagingRefId = useCallback((refId: string) => {
+    setSelectedStagingRefIds((prev) =>
+      prev.includes(refId) ? prev.filter((id) => id !== refId) : [...prev, refId]
+    );
+  }, []);
+
+  const handleSelectAllStagingRefs = useCallback(() => {
+    const allIds = stagedFrozenGenerations.map((g) => g.refId);
+    const allSelected = allIds.length > 0 && allIds.every((id) => selectedStagingRefIds.includes(id));
+    setSelectedStagingRefIds(allSelected ? [] : allIds);
+  }, [stagedFrozenGenerations, selectedStagingRefIds]);
+
+  const handleCommitStagedVersionsToCompleteTable = useCallback(
+    async (refIdsToCommit: string[]) => {
+      if (refIdsToCommit.length === 0) return;
+      const nextCommitted = Array.from(new Set([...committedRefIds, ...refIdsToCommit]));
+      setCommittedRefIds(nextCommitted);
+      try {
+        localStorage.setItem(
+          'avachess_neural_lab_committed_ref_ids_v1',
+          JSON.stringify(nextCommitted)
+        );
+      } catch {
+        // ignore
+      }
+
+      setSessionStagedRefIds((prev) => prev.filter((id) => !refIdsToCommit.includes(id)));
+      setSelectedStagingRefIds((prev) => prev.filter((id) => !refIdsToCommit.includes(id)));
+      const nowIso = new Date().toISOString();
+      setRecentlyCommittedInfo({
+        savedRefIds: refIdsToCommit,
+        savedAtIso: nowIso,
+      });
+
+      const updatedPool = botsSortedByRatingDesc;
+      try {
+        await saveTournamentBotsToIDB(updatedPool);
+        await saveCompleteLabStateAndSyncFirestore(labRef.current, 25000);
+      } catch {
+        // ignore
+      }
+      if (onUpdateTournamentBots) {
+        onUpdateTournamentBots(updatedPool, localSelectedBotIds);
+      }
+      setUiTick((t) => t + 1);
+      showTemporaryToast(
+        `Lagret ${refIdsToCommit.length} versjon${
+          refIdsToCommit.length === 1 ? '' : 'er'
+        } (${refIdsToCommit.join(', ')}) i Den Komplette Tabellen!`
+      );
+    },
+    [
+      committedRefIds,
+      botsSortedByRatingDesc,
+      onUpdateTournamentBots,
+      localSelectedBotIds,
+      showTemporaryToast,
+    ]
+  );
+
+  const handleStageLatestVersionsForReview = useCallback(() => {
+    const latestRefs = [...lab.references]
+      .filter((r) => !r.isStartModel)
+      .sort((a, b) => b.generationNumber - a.generationNumber)
+      .slice(0, 3)
+      .map((r) => r.refId);
+    if (latestRefs.length === 0) return;
+    setSessionStagedRefIds((prev) => Array.from(new Set([...latestRefs, ...prev])));
+    setSelectedStagingRefIds((prev) => Array.from(new Set([...latestRefs, ...prev])));
+    showTemporaryToast(
+      `Hentet siste ${latestRefs.length} frosne versjoner (${latestRefs.join(
+        ', '
+      )}) inn i økt-listen slik at du kan velge og lagre dem til Komplett Tabell.`
+    );
+  }, [lab.references, showTemporaryToast]);
+
+  return (
+    <div className="w-full max-w-[1600px] mx-auto px-3 sm:px-6 py-4 space-y-5 text-slate-100">
+      {/* Status Toast */}
+      {statusToast && (
+        <div className="bg-sky-500/15 border border-sky-400/40 text-sky-200 px-4 py-2.5 rounded-xl flex items-center justify-between text-xs font-medium shadow-lg">
+          <div className="flex items-center gap-2">
+            <Sparkles className="w-4 h-4 text-sky-400 shrink-0" />
+            <span>{statusToast}</span>
+          </div>
+          <button
+            onClick={() => setStatusToast(null)}
+            className="text-sky-300 hover:text-white text-[11px] ml-4"
+          >
+            Lukk
+          </button>
+        </div>
+      )}
+
+      {/* Save Confirmation & Auto-Restored Training State Banner */}
+      {saveConfirmationBanner && (
+        <div className="bg-emerald-500/15 border border-emerald-400/40 text-emerald-100 px-4 py-3 rounded-xl flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 text-xs shadow-lg">
+          <div className="space-y-0.5">
+            <div className="flex items-center gap-2 font-bold text-emerald-300">
+              <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
+              <span>{saveConfirmationBanner.title}</span>
+              <span className="px-2 py-0.5 rounded bg-emerald-500/20 border border-emerald-400/30 text-[10px] font-mono text-emerald-200">
+                {saveConfirmationBanner.firestoreSynced
+                  ? `Firestore + IndexedDB (${firestoreSyncedCount || savedBotGenerationsList.length} modeller)`
+                  : 'IndexedDB lagret'}
+              </span>
+            </div>
+            <p className="text-[11px] text-slate-200 leading-relaxed">
+              {saveConfirmationBanner.detail}
+            </p>
+          </div>
+          <div className="flex items-center gap-2 shrink-0">
+            <span className="font-mono text-[10px] text-emerald-300">
+              Lagret: {formatFullDateTime(saveConfirmationBanner.savedAtIso)}
+            </span>
+            <button
+              onClick={() => setSaveConfirmationBanner(null)}
+              className="px-2 py-1 rounded bg-white/10 hover:bg-white/20 text-slate-200 text-[11px] cursor-pointer"
+            >
+              Skjul
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* TOP WORKSPACE BAR (MONDAY.COM 2-FANE ARKITEKTUR) */}
+      <div className="bg-[#111726]/95 border border-white/15 rounded-2xl p-3 sm:p-4 shadow-xl flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={() => setLabMainWorkspaceTab('active_workflow')}
+            className={`flex items-center gap-2 px-4 py-2.5 rounded-xl text-xs sm:text-sm font-bold transition cursor-pointer ${
+              labMainWorkspaceTab === 'active_workflow'
+                ? 'bg-emerald-500 text-slate-950 shadow-lg shadow-emerald-500/25'
+                : 'bg-slate-900 hover:bg-slate-800 text-slate-200 border border-white/10'
+            }`}
+          >
+            <Play className="w-4 h-4 fill-current" />
+            <span>1. Aktiv Trening (60 %-motor & Nye Frosne Versjoner)</span>
+            {stagedFrozenGenerations.length > 0 && (
+              <span
+                className={`px-2 py-0.5 rounded-full text-[11px] font-mono font-bold ${
+                  labMainWorkspaceTab === 'active_workflow'
+                    ? 'bg-slate-950 text-emerald-300'
+                    : 'bg-emerald-500 text-slate-950'
+                }`}
+              >
+                {stagedFrozenGenerations.length} ny
+                {stagedFrozenGenerations.length === 1 ? '' : 'e'}
+              </span>
+            )}
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setLabMainWorkspaceTab('complete_table_and_history')}
+            className={`flex items-center gap-2 px-4 py-2.5 rounded-xl text-xs sm:text-sm font-bold transition cursor-pointer ${
+              labMainWorkspaceTab === 'complete_table_and_history'
+                ? 'bg-amber-400 text-slate-950 shadow-lg shadow-amber-400/25'
+                : 'bg-slate-900 hover:bg-slate-800 text-slate-200 border border-white/10'
+            }`}
+          >
+            <Trophy className="w-4 h-4" />
+            <span>
+              2. Komplett Tabell & Gamle Lister ({committedRefIds.length} lagrede · V(s) & Grafer)
+            </span>
+          </button>
+        </div>
+
+        {/* Status-indikatorer til høyre i toppbaren */}
+        <div className="flex flex-wrap items-center gap-2 text-xs font-mono">
+          <span
+            className={`px-2.5 py-1 rounded-lg border font-bold flex items-center gap-1.5 ${
+              status === 'running'
+                ? 'bg-emerald-500/20 border-emerald-400/40 text-emerald-300'
+                : 'bg-slate-900 border-white/10 text-slate-300'
+            }`}
+          >
+            <span
+              className={`w-2 h-2 rounded-full ${
+                status === 'running' ? 'bg-emerald-400 animate-pulse' : 'bg-amber-400'
+              }`}
+            />
+            {status === 'running' ? 'TRENER NÅ' : 'KLAR / STOPPET'}
+          </span>
+          <span className="px-2.5 py-1 rounded-lg bg-slate-900 border border-white/10 text-sky-300">
+            Motstander: <strong>{activeRef.refId}</strong>
+          </span>
+          <span className="px-2.5 py-1 rounded-lg bg-slate-900 border border-white/10 text-amber-300">
+            Mål: <strong>&ge; {Math.round(lab.params.promotionWinRateThreshold * 100)} % seier</strong>
+          </span>
+        </div>
+      </div>
+
+      {/* =====================================================================
+          HOVEDFANE 1: AKTIV TRENING (3-STEGS MONDAY.COM ARBEIDSFLYT)
+         ===================================================================== */}
+      {labMainWorkspaceTab === 'active_workflow' && (
+        <div className="space-y-5">
+          {/* STEG 1: VELG KANDIDAT & FROSSEN MOTSTANDER (SORTERT PÅ HØYEST RATING) */}
+          {highestRatedLabBot && (
+            <div className="bg-[#111726]/95 border border-emerald-500/30 rounded-2xl p-4 sm:p-5 shadow-xl space-y-3.5">
+              <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+                <div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="px-2.5 py-0.5 rounded-md bg-emerald-500 text-slate-950 text-xs font-mono font-bold">
+                      STEG 1 · UTGANGSPUNKT
+                    </span>
+                    <span className="px-2.5 py-0.5 rounded-md bg-amber-400/20 border border-amber-400/40 text-amber-300 text-xs font-mono font-bold">
+                      🏆 Høyest rangert nå: {highestRatedLabBot.mTag} ({highestRatedLabBot.initialLabElo} Elo)
+                    </span>
+                    {activeCandidateSourceMTag && (
+                      <span className="px-2.5 py-0.5 rounded-md bg-emerald-500/20 border border-emerald-400/40 text-emerald-300 text-xs font-mono">
+                        Aktiv Kandidat-base: {activeCandidateSourceMTag}
+                      </span>
+                    )}
+                    <span className="px-2.5 py-0.5 rounded-md bg-sky-500/20 border border-sky-400/40 text-sky-300 text-xs font-mono">
+                      Aktiv Frossen Motstander: {activeRef.refId}
+                    </span>
+                  </div>
+                  <h2 className="text-sm sm:text-base font-bold text-white mt-1.5">
+                    Velg hvilken bot som skal trenes videre (Kandidat) og hvilken frossen modell den skal slå med &ge; 60 %
+                  </h2>
+                </div>
+
+                <button
+                  type="button"
+                  onClick={() =>
+                    handleConfigureCandidateAndFrozenFromBots(
+                      highestRatedLabBot.id,
+                      highestRatedLabBot.id
+                    )
+                  }
+                  className="px-4 py-2.5 rounded-xl bg-amber-400 hover:bg-amber-300 text-slate-950 font-bold text-xs flex items-center gap-2 shadow-lg shadow-amber-400/25 cursor-pointer shrink-0"
+                >
+                  <Trophy className="w-4 h-4" />
+                  <span>
+                    Sett høyest rangerte ({highestRatedLabBot.mTag} · {highestRatedLabBot.initialLabElo} Elo) som Kandidat & Frossen
+                  </span>
+                </button>
+              </div>
+
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-3 pt-2 border-t border-white/10 text-xs">
+                {/* 1. Velg Kandidat */}
+                <div className="bg-slate-950/85 border border-emerald-500/30 rounded-xl p-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                  <div className="space-y-1 flex-1 min-w-0">
+                    <label className="text-[11px] font-bold text-emerald-300 block">
+                      1. Lærende Kandidat (sortert med høyest rating øverst):
+                    </label>
+                    <select
+                      value={selectedCandidateSourceBotId}
+                      onChange={(e) => setSelectedCandidateSourceBotId(e.target.value)}
+                      className="w-full bg-slate-900 border border-white/15 rounded-lg px-2.5 py-1.5 font-mono text-xs text-white"
+                    >
+                      {botsSortedByRatingDesc.map((b, idx) => (
+                        <option key={b.id} value={b.id}>
+                          {idx === 0 ? '★ #1 Høyest rating: ' : `#${idx + 1}: `}
+                          {b.mTag} — {b.initialLabElo} Elo ({b.optimizerSteps} steg)
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => handleSetBotAsCandidateOnly(selectedCandidateSourceBotId)}
+                    className="px-3 py-2 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-bold text-xs cursor-pointer shrink-0"
+                  >
+                    Bruk som Kandidat
+                  </button>
+                </div>
+
+                {/* 2. Velg Frossen Modell */}
+                <div className="bg-slate-950/85 border border-sky-500/30 rounded-xl p-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                  <div className="space-y-1 flex-1 min-w-0">
+                    <label className="text-[11px] font-bold text-sky-300 block">
+                      2. Frossen Motstander (sortert med høyest rating øverst):
+                    </label>
+                    <select
+                      value={selectedFrozenOpponentBotId}
+                      onChange={(e) => setSelectedFrozenOpponentBotId(e.target.value)}
+                      className="w-full bg-slate-900 border border-white/15 rounded-lg px-2.5 py-1.5 font-mono text-xs text-white"
+                    >
+                      {botsSortedByRatingDesc.map((b, idx) => (
+                        <option key={b.id} value={b.id}>
+                          {idx === 0 ? '★ #1 Høyest rating: ' : `#${idx + 1}: `}
+                          {b.mTag} — {b.initialLabElo} Elo ({b.optimizerSteps} steg)
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => handleSetBotAsFrozenOnly(selectedFrozenOpponentBotId)}
+                    className="px-3 py-2 rounded-xl bg-sky-500 hover:bg-sky-400 text-slate-950 font-bold text-xs cursor-pointer shrink-0"
+                  >
+                    Bruk som Frossen modell
+                  </button>
+                </div>
+              </div>
+            </div>
+          )}
+
+          {/* STEG 2: 5×5 BRETT (VENSTRE) + 60 %-MOTOR & PÅGÅENDE MÅLEBLOKK (HØYRE) */}
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
+            {/* Venstre kolonne (5 kol): 5x5 Sjakkbrett & Spill mot bot */}
+            <div ref={boardSectionRef} className="lg:col-span-5 space-y-4">
+              <div className="bg-[#111726]/95 border border-white/10 rounded-2xl p-4 shadow-xl space-y-3.5">
+                <div className="flex items-center justify-between">
+                  <div className="flex items-center gap-2">
+                    <Eye className="w-4 h-4 text-sky-400" />
+                    <h2 className="text-sm font-bold text-white">
+                      {boardMode === 'live_selfplay'
+                        ? `Kandidat mot Frossen ${activeRef.refId} (5×5)`
+                        : `Spill mot: ${selectedOpponentEntry.generationId} (5×5)`}
+                    </h2>
+                  </div>
+
+                  <div className="flex items-center gap-1 bg-slate-900 p-1 rounded-lg border border-white/10 text-[11px]">
+                    <button
+                      onClick={() => setBoardMode('live_selfplay')}
+                      className={`px-2.5 py-1 rounded-md font-medium cursor-pointer ${
+                        boardMode === 'live_selfplay'
+                          ? 'bg-sky-500 text-slate-950 font-bold'
+                          : 'text-slate-400 hover:text-white'
+                      }`}
+                    >
+                      Live Trening
+                    </button>
+                    <button
+                      onClick={() => startNewInteractiveGame(selectedOpponentId, humanColor)}
+                      className={`px-2.5 py-1 rounded-md font-medium cursor-pointer ${
+                        boardMode === 'human_vs_model'
+                          ? 'bg-emerald-500 text-slate-950 font-bold'
+                          : 'text-slate-400 hover:text-white'
+                      }`}
+                    >
+                      Spill selv
+                    </button>
+                  </div>
+                </div>
+
+                {boardMode === 'human_vs_model' && (
+                  <div className="bg-slate-900/95 p-3 rounded-xl border border-emerald-500/40 space-y-2 text-xs">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex items-center gap-2">
+                        <span className="text-slate-400 font-semibold">Motstander:</span>
+                        <select
+                          value={selectedOpponentId}
+                          onChange={(e) => startNewInteractiveGame(e.target.value, humanColor)}
+                          className="bg-slate-950 border border-white/15 rounded-lg px-2 py-1 font-mono text-xs text-white"
+                        >
+                          {savedBotGenerationsList.map((entry) => (
+                            <option key={entry.botKey} value={entry.botKey}>
+                              {entry.generationId} — {entry.modelVersionId} ({entry.eloLabel})
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                      <div className="flex items-center gap-1.5">
+                        <button
+                          onClick={() => startNewInteractiveGame(selectedOpponentId, 1)}
+                          className={`px-2 py-1 rounded text-[11px] font-mono cursor-pointer ${
+                            humanColor === 1
+                              ? 'bg-white text-slate-950 font-bold'
+                              : 'bg-white/10 text-slate-300'
+                          }`}
+                        >
+                          Hvit
+                        </button>
+                        <button
+                          onClick={() => startNewInteractiveGame(selectedOpponentId, -1)}
+                          className={`px-2 py-1 rounded text-[11px] font-mono cursor-pointer ${
+                            humanColor === -1
+                              ? 'bg-white text-slate-950 font-bold'
+                              : 'bg-white/10 text-slate-300'
+                          }`}
+                        >
+                          Svart
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                )}
+
+                {/* 5x5 Chessboard Grid */}
+                <div className="relative aspect-square w-full max-w-[320px] mx-auto border-2 border-slate-700 rounded-xl overflow-hidden shadow-inner">
+                  <div className="grid grid-cols-5 grid-rows-5 w-full h-full">
+                    {[4, 3, 2, 1, 0].map((rank) =>
+                      [0, 1, 2, 3, 4].map((file) => {
+                        const sqIdx = rank * 5 + file;
+                        const isLight = (rank + file) % 2 === 1;
+                        const piece = displayedState.board[sqIdx];
+                        const isSelected = selectedSquare === sqIdx;
+                        const isLegalDest = legalTargetsFromSelected.has(sqIdx);
+                        const lastMove =
+                          boardMode === 'live_selfplay' ? lab.latestLiveSnapshot?.lastMove : null;
+                        const isLastMoveSq =
+                          lastMove && (lastMove.from === sqIdx || lastMove.to === sqIdx);
+
+                        return (
+                          <div
+                            key={sqIdx}
+                            onClick={() => handleSquareClick5x5(sqIdx)}
+                            className={`relative flex items-center justify-center select-none transition-colors ${
+                              boardMode === 'human_vs_model' ? 'cursor-pointer' : ''
+                            } ${
+                              isSelected
+                                ? 'bg-sky-500/60'
+                                : isLastMoveSq
+                                ? 'bg-amber-400/35'
+                                : isLight
+                                ? 'bg-[#cbd5e1] text-slate-900'
+                                : 'bg-[#475569] text-slate-100'
+                            }`}
+                          >
+                            {file === 0 && (
+                              <span
+                                className={`absolute top-0.5 left-1 text-[9px] font-mono font-bold ${
+                                  isLight ? 'text-slate-700' : 'text-slate-300'
+                                }`}
+                              >
+                                {rank + 1}
+                              </span>
+                            )}
+                            {rank === 0 && (
+                              <span
+                                className={`absolute bottom-0.5 right-1 text-[9px] font-mono font-bold ${
+                                  isLight ? 'text-slate-700' : 'text-slate-300'
+                                }`}
+                              >
+                                {['a', 'b', 'c', 'd', 'e'][file]}
+                              </span>
+                            )}
+
+                            {isLegalDest && (
+                              <span className="absolute w-3.5 h-3.5 rounded-full bg-emerald-400/80 ring-2 ring-slate-950/50 z-10" />
+                            )}
+
+                            {piece !== 0 && (
+                              <span
+                                className={`text-3xl sm:text-4xl leading-none drop-shadow ${
+                                  piece > 0
+                                    ? 'text-white drop-shadow-[0_1px_2px_rgba(0,0,0,0.9)]'
+                                    : 'text-slate-950 drop-shadow-[0_1px_1px_rgba(255,255,255,0.4)]'
+                                }`}
+                              >
+                                {PIECE_UNICODE[piece]}
+                              </span>
+                            )}
+                          </div>
+                        );
+                      })
+                    )}
+                  </div>
+
+                  {pendingPromotionMoves && (
+                    <div className="absolute inset-0 bg-slate-950/85 flex flex-col items-center justify-center p-4 z-20 space-y-3">
+                      <div className="text-xs font-bold text-white">Velg bondeforvandling:</div>
+                      <div className="flex items-center gap-2">
+                        {pendingPromotionMoves.map((pm) => (
+                          <button
+                            key={pm.promotion}
+                            onClick={() => executeHumanMoveOn5x5(pm)}
+                            className="px-3 py-2 rounded-xl bg-sky-500/20 hover:bg-sky-500/40 border border-sky-400/50 text-2xl cursor-pointer"
+                          >
+                            {PIECE_UNICODE[(pm.promotion || PieceType.Queen) * humanColor]}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+                </div>
+
+                <div className="bg-slate-900/90 rounded-xl p-2.5 border border-white/5 text-xs font-mono flex items-center justify-between">
+                  <span className="text-slate-400">
+                    Halvtrekk: <strong className="text-white">{displayedState.gamePly}/200</strong>
+                  </span>
+                  <span className="text-sky-300 font-bold">
+                    {displayedState.isTerminal
+                      ? displayedState.terminalWinner === 1
+                        ? 'Hvit vant'
+                        : displayedState.terminalWinner === -1
+                        ? 'Svart vant'
+                        : 'Remis'
+                      : displayedState.turn === 1
+                      ? 'Hvit i trekket'
+                      : 'Svart i trekket'}
+                  </span>
+                </div>
+              </div>
+            </div>
+
+            {/* Høyre kolonne (7 kol): STEG 2 — 60 %-MOTOR & PÅGÅENDE MÅLEBLOKK */}
+            <div className="lg:col-span-7 space-y-4">
+              <div className="bg-[#111726]/95 border border-sky-500/30 rounded-2xl p-4 sm:p-5 shadow-xl space-y-4">
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-3 border-b border-white/10">
+                  <div>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="px-2.5 py-0.5 rounded-md bg-sky-400 text-slate-950 text-xs font-mono font-bold">
+                        STEG 2 · 60 %-MOTOREN
+                      </span>
+                      <span className="text-xs font-mono text-slate-300">
+                        Kandidat (<strong>{candidate.getModelVersionLabel()}</strong>) trener mot frossen{' '}
+                        <strong className="text-sky-300">{activeRef.refId}</strong>
+                      </span>
+                    </div>
+                    <h3 className="text-base sm:text-lg font-bold text-white mt-1">
+                      Kjør til kandidaten oppnår &ge; {Math.round(lab.params.promotionWinRateThreshold * 100)} % seier over {activeRef.refId}
+                    </h3>
+                  </div>
+
+                  {/* Primære treningsknapper */}
+                  <div className="flex flex-wrap items-center gap-2 shrink-0">
+                    {status !== 'running' ? (
+                      <button
+                        onClick={handleStartOrContinueRun}
+                        className="flex items-center gap-2 px-4 py-2.5 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-bold text-xs transition shadow-lg shadow-emerald-500/25 cursor-pointer"
+                      >
+                        <Play className="w-4 h-4 fill-current" />
+                        <span>
+                          {lab.totalTrainingGames > 0 ? 'Fortsett trening' : 'Start trening'}
+                        </span>
+                      </button>
+                    ) : (
+                      <button
+                        onClick={handleManualStopRun}
+                        className="flex items-center gap-2 px-4 py-2.5 rounded-xl bg-rose-500 hover:bg-rose-400 text-white font-bold text-xs transition shadow-lg shadow-rose-500/30 cursor-pointer"
+                      >
+                        <Square className="w-4 h-4 fill-current" />
+                        <span>Pause / Stopp trening</span>
+                      </button>
+                    )}
+
+                    <button
+                      onClick={handleCompleteNextBlockNow}
+                      disabled={status === 'completing_block'}
+                      className="flex items-center gap-1.5 px-3.5 py-2.5 rounded-xl bg-sky-500/20 hover:bg-sky-500/30 border border-sky-400/40 text-sky-200 font-bold text-xs transition cursor-pointer disabled:opacity-50"
+                      title="Fullfører pågående måleblokk i full fart. Hvis kandidaten ender på >= 60 % seier, fryses ny versjon automatisk."
+                    >
+                      <Trophy className="w-3.5 h-3.5 text-sky-400" />
+                      <span>Fullfør måleblokk nå</span>
+                    </button>
+                  </div>
+                </div>
+
+                {/* Hoved-fremdriftskort for pågående måleblokk og 60 %-kravet */}
+                <div className="bg-slate-950/90 border border-white/10 rounded-2xl p-4 space-y-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="text-xs font-mono text-slate-300">
+                      Pågående måleblokk <strong>#{lab.blockCounter + 1}</strong> mot{' '}
+                      <strong className="text-sky-300">{blk.referenceId}</strong>:
+                    </div>
+                    <div className="text-xs font-mono font-bold text-sky-300">
+                      {liveDecided} / {lab.params.decidedGamesPerBlock} avgjorte partier ({Math.round(blockProgressPct)} %)
+                    </div>
+                  </div>
+
+                  {/* Fremdriftslinje for antall avgjorte partier i blokken */}
+                  <div className="w-full h-2.5 bg-slate-900 rounded-full overflow-hidden border border-white/5">
+                    <div
+                      className="h-full bg-sky-400 transition-all duration-200"
+                      style={{ width: `${blockProgressPct}%` }}
+                    />
+                  </div>
+
+                  {/* Visuell 60 %-terskelmåler */}
+                  <div className="pt-2 space-y-1.5">
+                    <div className="flex items-center justify-between text-xs font-mono">
+                      <span className="text-slate-300">
+                        Nåværende seiersprosent (<code className="text-emerald-300">seire / avgjorte</code>):
+                      </span>
+                      <span
+                        className={`text-sm font-bold ${
+                          liveDecided > 0 && liveWinRate >= lab.params.promotionWinRateThreshold
+                            ? 'text-emerald-400'
+                            : 'text-amber-300'
+                        }`}
+                      >
+                        {liveDecided > 0
+                          ? `${(liveWinRate * 100).toFixed(1)} % (Krav: >= ${Math.round(
+                              lab.params.promotionWinRateThreshold * 100
+                            )} %)`
+                          : `0.0 % (Krav: >= ${Math.round(
+                              lab.params.promotionWinRateThreshold * 100
+                            )} %)`}
+                      </span>
+                    </div>
+
+                    <div className="relative w-full h-4 bg-slate-900 rounded-full overflow-hidden border border-white/10">
+                      <div
+                        className={`h-full transition-all duration-200 ${
+                          liveWinRate >= lab.params.promotionWinRateThreshold
+                            ? 'bg-emerald-400'
+                            : 'bg-amber-400'
+                        }`}
+                        style={{ width: `${Math.min(100, liveWinRate * 100)}%` }}
+                      />
+                      {/* Vertikal 60 % markør */}
+                      <div
+                        className="absolute top-0 bottom-0 w-0.5 bg-white shadow-[0_0_6px_#fff]"
+                        style={{
+                          left: `${Math.min(100, lab.params.promotionWinRateThreshold * 100)}%`,
+                        }}
+                        title="60 % opprykksterskel"
+                      />
+                    </div>
+                  </div>
+
+                  {/* 4 kompakte tellere */}
+                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 pt-2 text-xs font-mono">
+                    <div className="bg-slate-900/90 border border-white/5 rounded-xl p-2.5">
+                      <span className="text-[10px] text-slate-400 block">Seire / Tap / Remis</span>
+                      <span className="font-bold text-white mt-0.5 block">
+                        <span className="text-emerald-400">{blk.wins}S</span> /{' '}
+                        <span className="text-rose-400">{blk.losses}T</span> /{' '}
+                        <span className="text-amber-300">{blk.draws}R</span>
+                      </span>
+                    </div>
+                    <div className="bg-slate-900/90 border border-white/5 rounded-xl p-2.5">
+                      <span className="text-[10px] text-slate-400 block">Neste versjon ved &ge; 60 %</span>
+                      <span className="font-bold text-emerald-300 mt-0.5 block">
+                        Fryses som M{lab.references.length}
+                      </span>
+                    </div>
+                    <div className="bg-slate-900/90 border border-white/5 rounded-xl p-2.5">
+                      <span className="text-[10px] text-slate-400 block">Totalt spilte partier</span>
+                      <span className="font-bold text-white mt-0.5 block">
+                        {lab.totalTrainingGames.toLocaleString('nb-NO')} ({lab.gamesPerSecond.toFixed(1)}/s)
+                      </span>
+                    </div>
+                    <div className="bg-slate-900/90 border border-white/5 rounded-xl p-2.5">
+                      <span className="text-[10px] text-slate-400 block">Siste fullførte blokk</span>
+                      <span className="font-bold text-sky-300 mt-0.5 block truncate">
+                        {latestBlock
+                          ? `#${latestBlock.blockNumber}: ${(latestBlock.winRate * 100).toFixed(1)} % mot ${latestBlock.referenceId}`
+                          : 'Ingen fullført ennå'}
+                      </span>
+                    </div>
+                  </div>
+                </div>
+
+                {/* Sekundær verktøylinje (Innstillinger, Lagre nå, Eksport/Import) */}
+                <div className="flex flex-wrap items-center justify-between gap-2 pt-1 text-xs">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setShowParamsPanel((v) => !v)}
+                      className={`flex items-center gap-1.5 px-3 py-1.5 rounded-xl border text-xs font-medium transition cursor-pointer ${
+                        showParamsPanel
+                          ? 'bg-sky-500/20 border-sky-400/40 text-sky-200'
+                          : 'bg-slate-900 hover:bg-slate-800 border-white/10 text-slate-300'
+                      }`}
+                    >
+                      <Sliders className="w-3.5 h-3.5" />
+                      <span>
+                        {showParamsPanel
+                          ? 'Skjul blokkstørrelse & stoppbetingelser'
+                          : 'Blokkstørrelse & stoppbetingelser'}
+                      </span>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => handleSaveCheckpoint(false)}
+                      className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-slate-900 hover:bg-slate-800 border border-white/10 text-emerald-300 font-medium cursor-pointer"
+                    >
+                      <Database className="w-3.5 h-3.5" />
+                      <span>Lagre tilstand nå</span>
+                    </button>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => handleSaveCheckpoint(true)}
+                      className="flex items-center gap-1 px-2.5 py-1.5 rounded-xl bg-slate-900 hover:bg-slate-800 border border-white/10 text-slate-300 cursor-pointer"
+                    >
+                      <Download className="w-3.5 h-3.5 text-sky-400" />
+                      <span>Eksport .json</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => fileInputRef.current?.click()}
+                      className="flex items-center gap-1 px-2.5 py-1.5 rounded-xl bg-slate-900 hover:bg-slate-800 border border-white/10 text-slate-300 cursor-pointer"
+                    >
+                      <Upload className="w-3.5 h-3.5 text-purple-400" />
+                      <span>Importer .json</span>
+                    </button>
+                    <input
+                      ref={fileInputRef}
+                      type="file"
+                      accept=".json"
+                      onChange={handleFileUpload}
+                      className="hidden"
+                    />
+                  </div>
+                </div>
+
+                {/* Sammenleggbart panel for blokkstørrelse, hastighet og stoppbetingelser */}
+                {showParamsPanel && (
+                  <div className="bg-slate-950/95 border border-sky-500/30 rounded-xl p-4 space-y-3 text-xs">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="font-bold text-sky-300 uppercase tracking-wider">
+                        Måleblokk & Stoppbetingelser
+                      </span>
+                      <div className="flex items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={() => handleApplyHyperparameters('fast_demo')}
+                          className="px-2.5 py-1 rounded-lg bg-amber-500/20 border border-amber-400/40 text-amber-200 font-semibold cursor-pointer"
+                        >
+                          Hurtigblokk (25 avgjorte)
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleApplyHyperparameters('default')}
+                          className="px-2.5 py-1 rounded-lg bg-white/10 text-slate-200 font-semibold cursor-pointer"
+                        >
+                          Standard (100 avgjorte)
+                        </button>
+                      </div>
+                    </div>
+
+                    <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+                      <label className="space-y-1">
+                        <span className="text-slate-400 block text-[11px]">Avgjorte partier/blokk</span>
+                        <input
+                          type="number"
+                          step="5"
+                          min="5"
+                          value={paramDraft.decidedGamesPerBlock}
+                          onChange={(e) =>
+                            setParamDraft({
+                              ...paramDraft,
+                              decidedGamesPerBlock: Math.max(5, Number(e.target.value)),
+                            })
+                          }
+                          className="w-full bg-slate-900 border border-white/15 rounded-lg px-2.5 py-1.5 font-mono text-white"
+                        />
+                      </label>
+                      <label className="space-y-1">
+                        <span className="text-slate-400 block text-[11px]">Opprykksterskel (0.60 = 60%)</span>
+                        <input
+                          type="number"
+                          step="0.05"
+                          value={paramDraft.promotionWinRateThreshold}
+                          onChange={(e) =>
+                            setParamDraft({
+                              ...paramDraft,
+                              promotionWinRateThreshold: Math.max(
+                                0.5,
+                                Math.min(0.95, Number(e.target.value))
+                              ),
+                            })
+                          }
+                          className="w-full bg-slate-900 border border-white/15 rounded-lg px-2.5 py-1.5 font-mono text-white"
+                        />
+                      </label>
+                      <label className="space-y-1">
+                        <span className="text-slate-400 block text-[11px]">Ved oppnådd &ge; 60 %</span>
+                        <select
+                          value={stopDraft.stopOnThresholdPassed ? 'stop' : 'continue'}
+                          onChange={(e) =>
+                            setStopDraft({
+                              ...stopDraft,
+                              stopOnThresholdPassed: e.target.value === 'stop',
+                            })
+                          }
+                          className="w-full bg-slate-900 border border-white/15 rounded-lg px-2.5 py-1.5 font-mono text-emerald-300"
+                        >
+                          <option value="continue">Frys ny versjon og fortsett</option>
+                          <option value="stop">Frys ny versjon og stopp</option>
+                        </select>
+                      </label>
+                      <label className="space-y-1">
+                        <span className="text-slate-400 block text-[11px]">Hastighet (partier/frame)</span>
+                        <div className="flex items-center gap-1.5">
+                          <input
+                            type="number"
+                            min="1"
+                            max="25"
+                            value={gamesPerBatchFrame}
+                            onChange={(e) =>
+                              setGamesPerBatchFrame(
+                                Math.max(1, Math.min(25, Number(e.target.value)))
+                              )
+                            }
+                            className="w-full bg-slate-900 border border-white/15 rounded-lg px-2.5 py-1.5 font-mono text-white"
+                          />
+                          <button
+                            type="button"
+                            onClick={() => handleApplyHyperparameters()}
+                            className="px-3 py-1.5 rounded-lg bg-sky-500 text-slate-950 font-bold cursor-pointer shrink-0"
+                          >
+                            Bruk
+                          </button>
+                        </div>
+                      </label>
+                    </div>
+                  </div>
+                )}
+              </div>
+            </div>
+          </div>
+
+          {/* STEG 3: NYE FROSNE VERSJONER I DENNE ØKTEN (STAGING-LISTE VED >= 60 % SEIER) */}
+          <div className="bg-[#111726]/95 border border-amber-400/40 rounded-2xl p-4 sm:p-5 shadow-2xl space-y-4">
+            <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3 pb-3 border-b border-white/10">
+              <div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="px-2.5 py-0.5 rounded-md bg-amber-400 text-slate-950 text-xs font-mono font-bold">
+                    STEG 3 · NYE FROSNE VERSJONER I DENNE ØKTEN
+                  </span>
+                  <span className="px-2.5 py-0.5 rounded-md bg-emerald-500/20 border border-emerald-400/40 text-emerald-300 text-xs font-mono font-bold">
+                    Sortert: Nyeste frosne øverst ↓
+                  </span>
+                </div>
+                <h3 className="text-base sm:text-lg font-bold text-white mt-1.5">
+                  Mellomlagring (Staging): Versjoner som har oppnådd &ge; 60 % seier mot forrige versjon
+                </h3>
+                <p className="text-xs text-slate-300 mt-0.5">
+                  Når du har trent en stund og er fornøyd, velger du med avkrysning eller lagrer alle med ett klikk over i <strong>Komplett Tabell</strong>.
+                </p>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2 shrink-0">
+                {stagedFrozenGenerations.length > 0 && (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        handleCommitStagedVersionsToCompleteTable(
+                          selectedStagingRefIds.length > 0
+                            ? selectedStagingRefIds
+                            : stagedFrozenGenerations.map((g) => g.refId)
+                        )
+                      }
+                      disabled={selectedStagingRefIds.length === 0}
+                      className="px-4 py-2.5 rounded-xl bg-emerald-500 hover:bg-emerald-400 disabled:opacity-40 text-slate-950 font-bold text-xs flex items-center gap-2 shadow-lg shadow-emerald-500/20 cursor-pointer"
+                    >
+                      <CheckCircle2 className="w-4 h-4" />
+                      <span>
+                        Lagre valgte ({selectedStagingRefIds.length}) i Komplett Tabell
+                      </span>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() =>
+                        handleCommitStagedVersionsToCompleteTable(
+                          stagedFrozenGenerations.map((g) => g.refId)
+                        )
+                      }
+                      className="px-4 py-2.5 rounded-xl bg-amber-400 hover:bg-amber-300 text-slate-950 font-bold text-xs flex items-center gap-2 shadow-lg shadow-amber-400/20 cursor-pointer"
+                    >
+                      <Database className="w-4 h-4" />
+                      <span>
+                        Lagre alle ({stagedFrozenGenerations.length}) med ett klikk →
+                      </span>
+                    </button>
+                  </>
+                )}
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    setLabMainWorkspaceTab('complete_table_and_history');
+                    setActiveSubTab('tournament_roster');
+                  }}
+                  className="px-3.5 py-2.5 rounded-xl bg-slate-900 hover:bg-slate-800 border border-white/15 text-slate-200 font-bold text-xs flex items-center gap-1.5 cursor-pointer"
+                >
+                  <Table2 className="w-3.5 h-3.5 text-amber-400" />
+                  <span>Åpne Komplett Tabell ({committedRefIds.length})</span>
+                </button>
+              </div>
+            </div>
+
+            {recentlyCommittedInfo && (
+              <div className="bg-emerald-500/15 border border-emerald-400/40 rounded-xl px-4 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
+                <div className="flex items-center gap-2 text-emerald-200">
+                  <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
+                  <span>
+                    Lagret i Komplett Tabell: <strong>{recentlyCommittedInfo.savedRefIds.join(', ')}</strong>
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setLabMainWorkspaceTab('complete_table_and_history');
+                    setActiveSubTab('tournament_roster');
+                  }}
+                  className="px-3 py-1 rounded-lg bg-emerald-400 text-slate-950 font-bold cursor-pointer"
+                >
+                  Se i Komplett Tabell →
+                </button>
+              </div>
+            )}
+
+            {stagedFrozenGenerations.length === 0 ? (
+              <div className="bg-slate-950/80 border border-dashed border-white/15 rounded-xl p-6 text-center space-y-3">
+                <div className="text-sm font-bold text-white">
+                  Ingen ulagrede nye versjoner i økt-listen akkurat nå
+                </div>
+                <p className="text-xs text-slate-400 max-w-xl mx-auto">
+                  Start treningen i <strong>Steg 2</strong> ovenfor (eller klikk «Fullfør måleblokk nå»). Så snart kandidaten oppnår <strong>&ge; 60 % seier</strong> mot {activeRef.refId}, fryses den som <strong>M{lab.references.length}</strong> og dukker opp øverst her.
+                </p>
+                <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
+                  <button
+                    type="button"
+                    onClick={handleCompleteNextBlockNow}
+                    className="px-3.5 py-2 rounded-xl bg-sky-500/20 hover:bg-sky-500/30 border border-sky-400/40 text-sky-200 text-xs font-bold cursor-pointer"
+                  >
+                    Kjør 1 måleblokk nå mot {activeRef.refId}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleStageLatestVersionsForReview}
+                    className="px-3.5 py-2 rounded-xl bg-white/10 hover:bg-white/15 border border-white/15 text-slate-200 text-xs font-semibold cursor-pointer"
+                  >
+                    Hent siste 3 frosne versjoner inn i økt-listen for gjennomgang
+                  </button>
+                </div>
+              </div>
+            ) : (
+              <div className="overflow-x-auto rounded-xl border border-white/10">
+                <table className="w-full text-left border-collapse text-xs font-mono tabular-nums">
+                  <thead className="bg-slate-950 text-slate-400 text-[10px] uppercase border-b border-white/10">
+                    <tr>
+                      <th className="p-2.5 w-10">
+                        <input
+                          type="checkbox"
+                          checked={
+                            stagedFrozenGenerations.length > 0 &&
+                            stagedFrozenGenerations.every((g) =>
+                              selectedStagingRefIds.includes(g.refId)
+                            )
+                          }
+                          onChange={handleSelectAllStagingRefs}
+                          className="rounded border-white/25 cursor-pointer"
+                          title="Velg alle / Fjern valg"
+                        />
+                      </th>
+                      <th className="p-2.5">Ny Frossen Versjon (Nyeste øverst ↓)</th>
+                      <th className="p-2.5">Slo Motstander</th>
+                      <th className="p-2.5">Seiersandel (&ge; 60 %)</th>
+                      <th className="p-2.5">Kvalifiseringsblokk</th>
+                      <th className="p-2.5">Adam-steg</th>
+                      <th className="p-2.5">Estimert Rating</th>
+                      <th className="p-2.5 text-right">Handling</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-white/5">
+                    {stagedFrozenGenerations.map((gen) => {
+                      const isChecked = selectedStagingRefIds.includes(gen.refId);
+                      const matchedBot = botsSortedByRatingDesc.find((b) => b.mTag === gen.refId);
+                      const ratingVal =
+                        matchedBot?.initialLabElo ?? 1000 + gen.generationNumber * 18;
+                      return (
+                        <tr
+                          key={gen.refId}
+                          onClick={() => handleToggleStagingRefId(gen.refId)}
+                          className={`transition cursor-pointer ${
+                            isChecked
+                              ? 'bg-emerald-500/10 hover:bg-emerald-500/15'
+                              : 'hover:bg-white/5'
+                          }`}
+                        >
+                          <td className="p-2.5" onClick={(e) => e.stopPropagation()}>
+                            <input
+                              type="checkbox"
+                              checked={isChecked}
+                              onChange={() => handleToggleStagingRefId(gen.refId)}
+                              className="rounded border-white/25 cursor-pointer"
+                            />
+                          </td>
+                          <td className="p-2.5">
+                            <div className="flex items-center gap-2">
+                              <span className="px-2.5 py-1 rounded-lg bg-emerald-400 text-slate-950 font-bold">
+                                {gen.refId}
+                              </span>
+                              <span className="text-white font-sans font-bold">
+                                {gen.candidateModelVersion}
+                              </span>
+                              <span className="px-1.5 py-0.5 rounded bg-amber-400/20 border border-amber-400/40 text-amber-300 text-[10px]">
+                                NY FROSSEN
+                              </span>
+                            </div>
+                          </td>
+                          <td className="p-2.5 text-sky-300 font-bold">
+                            Mot {gen.defeatedRefId || 'M0'}
+                          </td>
+                          <td className="p-2.5">
+                            <span className="px-2 py-0.5 rounded bg-emerald-500/20 border border-emerald-400/40 text-emerald-300 font-bold">
+                              {(gen.winRate * 100).toFixed(1)} % seire
+                            </span>
+                          </td>
+                          <td className="p-2.5 text-slate-300">
+                            Blokk #{gen.promotedAtBlockNumber} ({gen.wins}S / {gen.losses}T / +
+                            {gen.draws}R)
+                          </td>
+                          <td className="p-2.5 text-white font-bold">
+                            {(gen.promotedAtOptimizerSteps ?? 0).toLocaleString('nb-NO')} steg
+                          </td>
+                          <td className="p-2.5">
+                            <span className="text-amber-300 font-bold">{ratingVal} Elo</span>
+                          </td>
+                          <td className="p-2.5 text-right" onClick={(e) => e.stopPropagation()}>
+                            <div className="flex items-center justify-end gap-1.5">
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  handleCommitStagedVersionsToCompleteTable([gen.refId])
+                                }
+                                className="px-2.5 py-1 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-bold text-xs cursor-pointer"
+                              >
+                                Lagre i Komplett Tabell
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => startNewInteractiveGame(gen.refId, 1, true)}
+                                className="px-2.5 py-1 rounded-lg bg-sky-500/20 hover:bg-sky-500/30 border border-sky-400/30 text-sky-200 text-xs font-bold cursor-pointer"
+                              >
+                                Spill mot
+                              </button>
+                            </div>
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* =====================================================================
+          HOVEDFANE 2: KOMPLETT TABELL & GAMLE LISTER (ARKIV, V(s) & GRAFER)
+         ===================================================================== */}
+      {labMainWorkspaceTab === 'complete_table_and_history' && (
+        <div className="space-y-4">
+          <div className="space-y-4">
+            {/* Under-navigasjon inne i Fane 2 */}
+            <div className="flex flex-wrap items-center justify-between gap-2 bg-[#111726]/95 border border-white/10 rounded-2xl p-2">
+              <div className="flex flex-wrap items-center gap-1.5">
+                <button
+                  onClick={() => setActiveSubTab('tournament_roster')}
+                  className={`flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-bold transition cursor-pointer ${
+                    activeSubTab === 'tournament_roster'
+                      ? 'bg-amber-400 text-slate-950 shadow'
+                      : 'bg-amber-400/15 text-amber-300 border border-amber-400/30 hover:bg-amber-400/25'
+                  }`}
+                >
+                  <Trophy className="w-3.5 h-3.5" />
+                  <span>
+                    Komplett Bot-tabell (Sortert på høyest rating ↓) & Turneringsuttak
+                  </span>
+                </button>
+
+                <button
+                  onClick={() => setActiveSubTab('effort_and_chart')}
+                  className={`flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-bold transition cursor-pointer ${
+                    activeSubTab === 'effort_and_chart'
+                      ? 'bg-sky-500 text-slate-950 shadow'
+                      : 'text-slate-300 hover:bg-white/5'
+                  }`}
+                >
+                  <Activity className="w-3.5 h-3.5" />
+                  <span>V(s)-Dashboard, Utviklingsgraf & 50%→60% Tabell</span>
+                </button>
+
+                <button
+                  onClick={() => setActiveSubTab('blocks')}
+                  className={`flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-bold transition cursor-pointer ${
+                    activeSubTab === 'blocks'
+                      ? 'bg-sky-500 text-slate-950 shadow'
+                      : 'text-slate-300 hover:bg-white/5'
+                  }`}
+                >
+                  <Table2 className="w-3.5 h-3.5" />
+                  <span>Gamle Lister: Måleblokker ({lab.blockLog.length})</span>
+                </button>
+
+                <button
+                  onClick={() => setActiveSubTab('references')}
+                  className={`flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-bold transition cursor-pointer ${
+                    activeSubTab === 'references'
+                      ? 'bg-sky-500 text-slate-950 shadow'
+                      : 'text-slate-300 hover:bg-white/5'
+                  }`}
+                >
+                  <Calculator className="w-3.5 h-3.5" />
+                  <span>
+                    Gamle Lister: Generasjoner & Elo-kalkulator ({savedBotGenerationsList.length})
+                  </span>
+                </button>
+
+                <button
+                  onClick={() => setActiveSubTab('report')}
+                  className={`flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-bold transition cursor-pointer ${
+                    activeSubTab === 'report'
+                      ? 'bg-sky-500 text-slate-950 shadow'
+                      : 'text-slate-300 hover:bg-white/5'
+                  }`}
+                >
+                  <FileText className="w-3.5 h-3.5" />
+                  <span>Rapport & CSV-eksport</span>
+                </button>
+
+                <button
+                  onClick={() => setActiveSubTab('verification')}
+                  className={`flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-bold transition cursor-pointer ${
+                    activeSubTab === 'verification'
+                      ? 'bg-emerald-500 text-slate-950 shadow'
+                      : 'text-slate-300 hover:bg-white/5'
+                  }`}
+                >
+                  <ShieldCheck className="w-3.5 h-3.5" />
+                  <span>Verifikasjon (10 tester)</span>
+                </button>
+              </div>
+            </div>
+
+            {/* SUBTAB 0: KOMPLETT BOT-TABELL (MASTER-TABELL SORTERT PÅ HØYEST RATING ØVERST) */}
+            {activeSubTab === 'tournament_roster' && (() => {
+              const allPool: LabTournamentBot[] = botsSortedByRatingDesc;
+              const currentPool: LabTournamentBot[] =
+                completeTableFilterMode === 'committed_only'
+                  ? allPool.filter(
+                      (b) => committedRefIds.includes(b.mTag) || b.generationIndex <= 22
+                    )
+                  : allPool;
+
+              const applySelection = (nextIds: string[]) => {
+                setLocalSelectedBotIds(nextIds);
+                saveSelectedTournamentBotIds(nextIds);
+                saveTournamentBotsToIDB(allPool);
+                if (onUpdateTournamentBots) {
+                  onUpdateTournamentBots(allPool, nextIds);
+                }
+              };
+
+              const toggleBotInTournament = (botId: string) => {
+                const idx = localSelectedBotIds.indexOf(botId);
+                if (idx !== -1) {
+                  if (localSelectedBotIds.length <= 2) return;
+                  applySelection(localSelectedBotIds.filter((id) => id !== botId));
+                } else {
+                  if (localSelectedBotIds.length >= MAX_TOURNAMENT_BOTS) {
+                    applySelection([...localSelectedBotIds.slice(0, MAX_TOURNAMENT_BOTS - 1), botId]);
+                  } else {
+                    applySelection([...localSelectedBotIds, botId]);
+                  }
+                }
+              };
+
+              return (
+                <div
+                  ref={botListSectionRef}
+                  className="bg-[#111726]/95 border border-amber-400/40 rounded-2xl p-4 sm:p-5 space-y-5 shadow-2xl"
+                >
+                  {/* Top Header & Direct Launch Button */}
+                  <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4 pb-4 border-b border-white/10">
+                    <div>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="px-2.5 py-0.5 rounded bg-amber-400 text-slate-950 text-xs font-mono font-bold">
+                          KOMPLETT BOT-TABELL ({currentPool.length} versjoner)
+                        </span>
+                        <span className="px-2.5 py-0.5 rounded bg-emerald-500/20 border border-emerald-400/30 text-emerald-300 text-xs font-mono">
+                          Valgt til turnering: {localSelectedBotIds.length} / {MAX_TOURNAMENT_BOTS} plasser
+                        </span>
+                      </div>
+                      <h3 className="text-base sm:text-lg font-bold text-white mt-1.5">
+                        Den Komplette Bot-tabellen — Sortert med høyest rating øverst som standard
+                      </h3>
+                      <p className="text-xs text-slate-300 mt-0.5">
+                        Her ligger alle godkjente og lagrede treningsbotter. Velg hvilken som helst bot for videre trening i Fane 1, eller plukk ut opptil {MAX_TOURNAMENT_BOTS} deltakere til turneringen.
+                      </p>
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-2 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => setLabMainWorkspaceTab('active_workflow')}
+                        className="px-3.5 py-2.5 rounded-xl bg-emerald-500/20 hover:bg-emerald-500/30 border border-emerald-400/40 text-emerald-200 font-bold text-xs flex items-center gap-1.5 cursor-pointer"
+                      >
+                        <Play className="w-3.5 h-3.5" />
+                        <span>← Tilbake til Aktiv Trening</span>
+                      </button>
+                      {onOpenTournament && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            saveTournamentBotsToIDB(allPool);
+                            if (onUpdateTournamentBots) {
+                              onUpdateTournamentBots(allPool, localSelectedBotIds);
+                            }
+                            onOpenTournament();
+                          }}
+                          className="px-4 py-2.5 rounded-xl bg-amber-400 hover:bg-amber-300 text-slate-950 font-bold text-xs flex items-center gap-2 shadow-lg shadow-amber-400/20 cursor-pointer"
+                        >
+                          <Trophy className="w-4 h-4" />
+                          <span>Start Turnering med disse {localSelectedBotIds.length} bottene →</span>
+                        </button>
+                      )}
+                    </div>
+                  </div>
+
+                  {/* Preset Quick-Selection Bar & Current 16 Slots */}
+                  <div className="bg-slate-950/90 border border-white/10 rounded-xl p-4 space-y-3">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="text-xs font-bold text-white">
+                        De opptil {MAX_TOURNAMENT_BOTS} valgte plassene i turneringen (klikk på en plass for å fjerne, eller bruk hurtigvalg):
+                      </span>
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => applySelection([...DEFAULT_16_TOURNAMENT_BOT_IDS])}
+                          className="px-2.5 py-1 rounded-lg bg-amber-400 text-slate-950 text-xs font-mono font-bold cursor-pointer"
+                        >
+                          16 botter (M0–M22 bredde)
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            applySelection([
+                              'lab_M7',
+                              'lab_M8',
+                              'lab_M9',
+                              'lab_M10',
+                              'lab_M11',
+                              'lab_M12',
+                              'lab_M13',
+                              'lab_M14',
+                              'lab_M15',
+                              'lab_M16',
+                              'lab_M17',
+                              'lab_M18',
+                              'lab_M19',
+                              'lab_M20',
+                              'lab_M21',
+                              'lab_M22',
+                            ])
+                          }
+                          className="px-2.5 py-1 rounded-lg bg-emerald-500/20 hover:bg-emerald-500/30 border border-emerald-400/40 text-emerald-200 text-xs font-mono cursor-pointer"
+                        >
+                          Topp 16 (M7–M22)
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => applySelection([...DEFAULT_TOURNAMENT_BOT_IDS])}
+                          className="px-2.5 py-1 rounded-lg bg-sky-500/20 hover:bg-sky-500/30 border border-sky-400/40 text-sky-200 text-xs font-mono cursor-pointer"
+                        >
+                          8 botter (Standard)
+                        </button>
+                      </div>
+                    </div>
+
+                    {/* 16 Slot Cards */}
+                    <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-8 gap-2">
+                      {Array.from({ length: MAX_TOURNAMENT_BOTS }, (_, slotIdx) => {
+                        const botId = localSelectedBotIds[slotIdx];
+                        const bot = allPool.find((b) => b.id === botId);
+                        return (
+                          <div
+                            key={slotIdx}
+                            onClick={() => bot && toggleBotInTournament(bot.id)}
+                            className={`p-2 rounded-xl border text-xs font-mono flex flex-col justify-between gap-1 transition cursor-pointer ${
+                              bot
+                                ? 'bg-slate-900 border-amber-400/60 hover:border-rose-400'
+                                : 'bg-slate-900/40 border-dashed border-slate-700 text-slate-500'
+                            }`}
+                            title={bot ? 'Klikk for å fjerne fra turneringsplassen' : 'Ledig plass'}
+                          >
+                            <div className="flex items-center justify-between">
+                              <span className="text-[10px] text-slate-400">Plass #{slotIdx + 1}</span>
+                              {bot && (
+                                <span className="text-[10px] text-amber-300 font-bold">
+                                  {bot.initialLabElo}
+                                </span>
+                              )}
+                            </div>
+                            {bot ? (
+                              <div className="flex items-center gap-1.5">
+                                <span
+                                  className="w-5 h-5 rounded-md font-bold text-[10px] flex items-center justify-center text-slate-950 shrink-0"
+                                  style={{ backgroundColor: bot.colorHex }}
+                                >
+                                  {bot.mTag}
+                                </span>
+                                <span className="font-bold text-white truncate">{bot.mTag}</span>
+                              </div>
+                            ) : (
+                              <div className="text-[10px] text-slate-500 py-0.5">Ledig</div>
+                            )}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+
+                  {/* Sorterings- og filterlinje for Komplett Tabell */}
+                  <div className="flex flex-wrap items-center justify-between gap-2 bg-slate-950/90 border border-white/10 rounded-xl px-3.5 py-2.5 text-xs">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="font-bold text-slate-200">
+                        Sorter Komplett Tabell:
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setRosterSortMode((prev) =>
+                            prev === 'rating_desc' ? 'rating_asc' : 'rating_desc'
+                          )
+                        }
+                        className={`px-2.5 py-1 rounded-lg font-mono font-bold cursor-pointer ${
+                          rosterSortMode === 'rating_desc' || rosterSortMode === 'rating_asc'
+                            ? 'bg-amber-400 text-slate-950'
+                            : 'bg-slate-900 text-slate-300 hover:text-white'
+                        }`}
+                      >
+                        Høyest Rating {rosterSortMode === 'rating_asc' ? '↑' : '↓'}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setRosterSortMode((prev) =>
+                            prev === 'gen_asc' ? 'gen_desc' : 'gen_asc'
+                          )
+                        }
+                        className={`px-2.5 py-1 rounded-lg font-mono font-bold cursor-pointer ${
+                          rosterSortMode === 'gen_asc' || rosterSortMode === 'gen_desc'
+                            ? 'bg-sky-400 text-slate-950'
+                            : 'bg-slate-900 text-slate-300 hover:text-white'
+                        }`}
+                      >
+                        M-versjonsnummer {rosterSortMode === 'gen_desc' ? '↓' : '↑'}
+                      </button>
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setCompleteTableFilterMode((prev) =>
+                            prev === 'committed_only' ? 'all_versions' : 'committed_only'
+                          )
+                        }
+                        className="px-2.5 py-1 rounded-lg bg-slate-900 border border-white/15 text-slate-300 hover:text-white font-mono text-[11px] cursor-pointer"
+                      >
+                        {completeTableFilterMode === 'committed_only'
+                          ? `Viser lagrede i Komplett Tabell (${currentPool.length})`
+                          : `Viser alle inkl. ulagrede (${allPool.length})`}
+                      </button>
+                      {highestRatedLabBot && (
+                        <span className="font-mono text-amber-300 font-bold">
+                          #1 Rating: {highestRatedLabBot.mTag} ({highestRatedLabBot.initialLabElo} Elo)
+                        </span>
+                      )}
+                    </div>
+                  </div>
+
+                  <div className="overflow-x-auto rounded-xl border border-white/10 max-h-[540px] overflow-y-auto">
+                    <table className="w-full text-left border-collapse text-xs font-mono tabular-nums">
+                      <thead className="bg-slate-950 text-slate-400 text-[10px] uppercase sticky top-0 z-10 border-b border-white/10">
+                        <tr>
+                          <th className="p-2.5">Turneringsplass</th>
+                          <th
+                            onClick={() =>
+                              setRosterSortMode((prev) =>
+                                prev === 'gen_asc' ? 'gen_desc' : 'gen_asc'
+                              )
+                            }
+                            className="p-2.5 cursor-pointer hover:text-white select-none"
+                          >
+                            M-versjon{' '}
+                            {rosterSortMode === 'gen_asc'
+                              ? '↑'
+                              : rosterSortMode === 'gen_desc'
+                              ? '↓'
+                              : ''}
+                          </th>
+                          <th className="p-2.5">Beskrivelse & Modell-ID</th>
+                          <th className="p-2.5">Motpart slått</th>
+                          <th className="p-2.5">Kvalifisering</th>
+                          <th className="p-2.5">Adam-steg & Partier</th>
+                          <th className="p-2.5">5×5 Probe</th>
+                          <th
+                            onClick={() =>
+                              setRosterSortMode((prev) =>
+                                prev === 'rating_desc' ? 'rating_asc' : 'rating_desc'
+                              )
+                            }
+                            className="p-2.5 text-amber-300 cursor-pointer hover:text-amber-200 select-none"
+                          >
+                            Turneringsrating{' '}
+                            {rosterSortMode === 'rating_desc'
+                              ? '↓'
+                              : rosterSortMode === 'rating_asc'
+                              ? '↑'
+                              : ''}
+                          </th>
+                          <th className="p-2.5 text-right">Handling & Tren videre</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-white/5">
+                        {[...currentPool]
+                          .sort((a, b) => {
+                            if (rosterSortMode === 'rating_desc') {
+                              if (b.initialLabElo !== a.initialLabElo)
+                                return b.initialLabElo - a.initialLabElo;
+                              return b.generationIndex - a.generationIndex;
+                            }
+                            if (rosterSortMode === 'rating_asc') {
+                              if (a.initialLabElo !== b.initialLabElo)
+                                return a.initialLabElo - b.initialLabElo;
+                              return a.generationIndex - b.generationIndex;
+                            }
+                            if (rosterSortMode === 'gen_desc') {
+                              return b.generationIndex - a.generationIndex;
+                            }
+                            return a.generationIndex - b.generationIndex;
+                          })
+                          .map((bot) => {
+                            const slotIndex = localSelectedBotIds.indexOf(bot.id);
+                            const isSelected = slotIndex !== -1;
+                            const isTopRated = highestRatedLabBot?.id === bot.id;
+                            return (
+                              <tr
+                                key={bot.id}
+                                onClick={() => toggleBotInTournament(bot.id)}
+                                className={`transition cursor-pointer ${
+                                  isSelected
+                                    ? 'bg-amber-400/15 hover:bg-amber-400/20'
+                                    : 'hover:bg-white/5'
+                                }`}
+                              >
+                                <td className="p-2.5">
+                                  {isSelected ? (
+                                    <span className="px-2 py-1 rounded-md bg-amber-400 text-slate-950 font-bold text-xs inline-flex items-center gap-1">
+                                      Plass #{slotIndex + 1} ✓
+                                    </span>
+                                  ) : (
+                                    <span className="px-2 py-1 rounded-md bg-slate-900 border border-white/10 text-slate-400 text-xs">
+                                      Ikke valgt
+                                    </span>
+                                  )}
+                                </td>
+                                <td className="p-2.5">
+                                  <div className="flex items-center gap-1.5">
+                                    <span
+                                      className="px-2.5 py-1 rounded-lg font-bold text-slate-950 inline-block"
+                                      style={{ backgroundColor: bot.colorHex }}
+                                    >
+                                      {bot.mTag}
+                                    </span>
+                                    {isTopRated && (
+                                      <span className="px-1.5 py-0.5 rounded bg-amber-400 text-slate-950 text-[10px] font-bold">
+                                        #1 Rating
+                                      </span>
+                                    )}
+                                  </div>
+                                </td>
+                                <td className="p-2.5">
+                                  <div className="font-bold text-white font-sans">{bot.name}</div>
+                                  <div className="text-[11px] text-slate-400">{bot.modelVersionId}</div>
+                                </td>
+                                <td className="p-2.5 text-sky-300 font-bold">
+                                  {bot.defeatedRefId ? `Mot ${bot.defeatedRefId}` : 'Startanker (Steg 0)'}
+                                </td>
+                                <td className="p-2.5">
+                                  {bot.qualifyingWinRate !== null ? (
+                                    <span className="text-emerald-400 font-bold">
+                                      {(bot.qualifyingWinRate * 100).toFixed(1)} % seire
+                                    </span>
+                                  ) : (
+                                    <span className="text-slate-500">50.0 % (Anker)</span>
+                                  )}
+                                </td>
+                                <td className="p-2.5">
+                                  <div className="text-white font-bold">
+                                    {bot.optimizerSteps.toLocaleString('nb-NO')} steg
+                                  </div>
+                                  <div className="text-[10px] text-slate-400">
+                                    {bot.trainingGames.toLocaleString('nb-NO')} partier
+                                  </div>
+                                </td>
+                                <td className="p-2.5 text-emerald-300 font-bold">
+                                  {Math.round(bot.holdOutProbeScore * 100)} %
+                                </td>
+                                <td className="p-2.5">
+                                  <span className="px-2 py-0.5 rounded bg-amber-500/20 border border-amber-400/40 text-amber-300 font-bold">
+                                    {bot.initialLabElo} Elo
+                                  </span>
+                                </td>
+                                <td className="p-2.5 text-right">
+                                  <div
+                                    className="flex flex-wrap items-center justify-end gap-1.5"
+                                    onClick={(e) => e.stopPropagation()}
+                                  >
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        handleConfigureCandidateAndFrozenFromBots(bot.id, bot.id)
+                                      }
+                                      className={`px-2.5 py-1 rounded-lg text-[11px] font-bold cursor-pointer ${
+                                        isTopRated
+                                          ? 'bg-emerald-400 hover:bg-emerald-300 text-slate-950 shadow'
+                                          : 'bg-emerald-500/20 hover:bg-emerald-500/30 border border-emerald-400/40 text-emerald-200'
+                                      }`}
+                                      title={`Sett ${bot.mTag} (${bot.initialLabElo} Elo) som både Kandidat og Frossen motstander i Aktiv Trening`}
+                                    >
+                                      {isTopRated
+                                        ? '★ Sett #1 som Kandidat & Frossen'
+                                        : 'Sett som Kandidat & Frossen'}
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => toggleBotInTournament(bot.id)}
+                                      className={`px-2.5 py-1 rounded-lg text-xs font-bold cursor-pointer ${
+                                        isSelected
+                                          ? 'bg-rose-500/20 hover:bg-rose-500/30 border border-rose-400/40 text-rose-200'
+                                          : 'bg-amber-400 hover:bg-amber-300 text-slate-950'
+                                      }`}
+                                    >
+                                      {isSelected ? 'Fjern' : '+ Velg til turnering'}
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        startNewInteractiveGame(
+                                          bot.source === 'lab_candidate' ? 'kandidat' : bot.mTag,
+                                          1,
+                                          true
+                                        )
+                                      }
+                                      className="px-2.5 py-1 rounded-lg bg-sky-500/20 hover:bg-sky-500/30 border border-sky-400/30 text-sky-200 text-xs font-bold cursor-pointer"
+                                    >
+                                      Spill mot
+                                    </button>
+                                  </div>
+                                </td>
+                              </tr>
+                            );
+                          })}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+              );
+            })()}
+
+            {/* SUBTAB 1: V(s)-DASHBOARD, SAMMENHENGENDE UTVIKLINGSGRAF & 50%->60% TABELL */}
+            {activeSubTab === 'effort_and_chart' && (
+              <div className="space-y-4">
+                <LiveMetricDashboard
+                  snapshot={liveValueDistSnapshot}
+                  perspective={metricPerspective}
+                  onChangePerspective={setMetricPerspective}
+                  phaseFilter={metricPhaseFilter}
+                  onChangePhaseFilter={setMetricPhaseFilter}
+                  onRefreshSample={handleRefreshValueDistributionSample}
+                  candidateModelLabel={candidate.getModelVersionLabel()}
+                  activeReferenceId={activeRef.refId}
+                  optimizerSteps={candidate.optimizerSteps}
+                  lastHuberLoss={candidate.lastLoss}
+                  lastTdError={candidate.lastTdError}
+                  isRunning={isRunning}
+                />
+                {/* Sammenhengende Utviklingsgraf med markerte referansebytter */}
+                <div className="bg-[#111726]/95 border border-white/10 rounded-2xl p-4 space-y-3 shadow-xl">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <h3 className="text-sm font-bold text-white">
+                      Sammenhengende Treningshistorikk med Markerte Referansebytter (M0 → M1 → M2 …)
+                    </h3>
+                    <p className="text-xs text-slate-400">
+                      Ett råmålepunkt per fullført blokk for kandidaten. Y-akse: Seiersandel{' '}
+                      <code className="text-emerald-300">seire / (seire + tap)</code>. Hvert
+                      referansebytte ved &ge; 60 % er markert vertikalt og starter et nytt
+                      kurvesegment mot den nye frosne referansen.
+                    </p>
+                  </div>
+
+                  {/* X-Axis Mode Toggle: Spilte partier vs. Treningstid */}
+                  <div className="flex items-center gap-1 bg-slate-900 p-1 rounded-xl border border-white/10 text-xs">
+                    <button
+                      onClick={() => setCurveXAxisMode('games')}
+                      className={`px-2.5 py-1 rounded-lg font-mono text-[11px] cursor-pointer ${
+                        curveXAxisMode === 'games'
+                          ? 'bg-sky-500 text-slate-950 font-bold'
+                          : 'text-slate-300 hover:text-white'
+                      }`}
+                    >
+                      X-akse: Totalt spilte partier
+                    </button>
+                    <button
+                      onClick={() => setCurveXAxisMode('time')}
+                      className={`px-2.5 py-1 rounded-lg font-mono text-[11px] cursor-pointer ${
+                        curveXAxisMode === 'time'
+                          ? 'bg-sky-500 text-slate-950 font-bold'
+                          : 'text-slate-300 hover:text-white'
+                      }`}
+                    >
+                      X-akse: Treningstid (s)
+                    </button>
+                  </div>
+                </div>
+
+                {/* SVG Development Chart */}
+                <div className="w-full h-[270px] bg-slate-950/90 rounded-xl border border-white/10 p-3 relative">
+                  {lab.blockLog.length === 0 ? (
+                    <div className="w-full h-full flex flex-col items-center justify-center text-center text-xs text-slate-400 space-y-2">
+                      <Activity className="w-6 h-6 text-sky-400 animate-pulse" />
+                      <div>
+                        Ingen fullførte måleblokker ennå (Pågående blokk mot {activeRef.refId}:{' '}
+                        {liveDecided} / {lab.params.decidedGamesPerBlock} avgjorte partier).
+                      </div>
+                      <div className="text-[11px] text-slate-500">
+                        Klikk «Start trening mot M0» eller «Fullfør pågående måleblokk nå» for å
+                        plotte første blokkpunkt.
+                      </div>
+                    </div>
+                  ) : (
+                    (() => {
+                      const W = 780;
+                      const H = 225;
+                      const padL = 48;
+                      const padR = 24;
+                      const padT = 22;
+                      const padB = 32;
+                      const plotW = W - padL - padR;
+                      const plotH = H - padT - padB;
+
+                      const getXVal = (r: BlockMeasurementRow) =>
+                        curveXAxisMode === 'games'
+                          ? r.totalTrainingGames
+                          : r.elapsedTrainingMs / 1000;
+
+                      const maxX = Math.max(
+                        1,
+                        ...lab.blockLog.map(getXVal)
+                      );
+                      const minX = 0;
+
+                      const xToPx = (x: number) =>
+                        padL + ((x - minX) / Math.max(1e-6, maxX - minX)) * plotW;
+                      const yToPx = (y: number) =>
+                        padT + (1 - Math.max(0, Math.min(1, y))) * plotH;
+
+                      const y50Px = yToPx(0.5);
+                      const y60Px = yToPx(lab.params.promotionWinRateThreshold);
+
+                      // Group blockLog by referenceId so each reference generation has its own distinct curve segment
+                      const distinctRefsInLog = Array.from(
+                        new Set(lab.blockLog.map((b) => b.referenceId))
+                      );
+
+                      // Vertical reference-switch markers (when promotedAfterBlock === true)
+                      const promotionBlocks = lab.blockLog.filter((b) => b.promotedAfterBlock);
+
+                      return (
+                        <svg viewBox={`0 0 ${W} ${H}`} className="w-full h-full overflow-visible">
+                          {/* Horizontal grid lines */}
+                          {[0.0, 0.25, 0.5, 0.6, 0.75, 1.0].map((gv) => {
+                            const py = yToPx(gv);
+                            const is50 = Math.abs(gv - 0.5) < 1e-4;
+                            const is60 =
+                              Math.abs(gv - lab.params.promotionWinRateThreshold) < 1e-4;
+                            return (
+                              <g key={gv}>
+                                <line
+                                  x1={padL}
+                                  y1={py}
+                                  x2={W - padR}
+                                  y2={py}
+                                  stroke={
+                                    is60
+                                      ? '#34d399'
+                                      : is50
+                                      ? '#fbbf24'
+                                      : 'rgba(255,255,255,0.07)'
+                                  }
+                                  strokeWidth={is60 || is50 ? 1.5 : 1}
+                                  strokeDasharray={is60 ? '6 4' : is50 ? '4 4' : undefined}
+                                />
+                                <text
+                                  x={padL - 6}
+                                  y={py + 3}
+                                  textAnchor="end"
+                                  className={`text-[10px] font-mono ${
+                                    is60
+                                      ? 'fill-emerald-400 font-bold'
+                                      : is50
+                                      ? 'fill-amber-300 font-bold'
+                                      : 'fill-slate-500'
+                                  }`}
+                                >
+                                  {Math.round(gv * 100)}%
+                                </text>
+                              </g>
+                            );
+                          })}
+
+                          {/* Threshold Labels */}
+                          <text
+                            x={W - padR - 4}
+                            y={y60Px - 4}
+                            textAnchor="end"
+                            className="text-[9px] font-mono fill-emerald-400 font-bold"
+                          >
+                            60 % opprykksterskel (fryser ny referanse M1, M2…)
+                          </text>
+                          <text
+                            x={W - padR - 4}
+                            y={y50Px - 4}
+                            textAnchor="end"
+                            className="text-[9px] font-mono fill-amber-300"
+                          >
+                            50 % terskel
+                          </text>
+
+                          {/* Vertical markers for reference switches (M0 -> M1, M1 -> M2, ...) */}
+                          {promotionBlocks.map((pb) => {
+                            const px = xToPx(getXVal(pb));
+                            return (
+                              <g key={`switch_${pb.id}`}>
+                                <line
+                                  x1={px}
+                                  y1={padT}
+                                  x2={px}
+                                  y2={H - padB}
+                                  stroke="#38bdf8"
+                                  strokeWidth={1.5}
+                                  strokeDasharray="3 3"
+                                />
+                                <rect
+                                  x={px - 36}
+                                  y={2}
+                                  width={72}
+                                  height={15}
+                                  rx={4}
+                                  fill="#0f172a"
+                                  stroke="#38bdf8"
+                                  strokeWidth={1}
+                                />
+                                <text
+                                  x={px}
+                                  y={12}
+                                  textAnchor="middle"
+                                  className="text-[9px] font-mono fill-sky-300 font-bold"
+                                >
+                                  {pb.referenceId} → {pb.newReferenceId}
+                                </text>
+                              </g>
+                            );
+                          })}
+
+                          {/* Separate curve segment per reference generation for the single candidate */}
+                          {distinctRefsInLog.map((refId) => {
+                            const segPts = lab.blockLog.filter((b) => b.referenceId === refId);
+                            if (segPts.length === 0) return null;
+                            const segColor = getColorForRefId(refId);
+                            const polyPoints = segPts
+                              .map((p) => `${xToPx(getXVal(p))},${yToPx(p.winRate)}`)
+                              .join(' ');
+
+                            return (
+                              <g key={`seg_${refId}`}>
+                                {segPts.length > 1 && (
+                                  <polyline
+                                    fill="none"
+                                    stroke={segColor}
+                                    strokeWidth={2.5}
+                                    points={polyPoints}
+                                  />
+                                )}
+                                {segPts.map((pt) => {
+                                  const cx = xToPx(getXVal(pt));
+                                  const cy = yToPx(pt.winRate);
+                                  const isSelected = inspectedChartPoint?.id === pt.id;
+                                  return (
+                                    <g
+                                      key={pt.id}
+                                      className="cursor-pointer"
+                                      onClick={() => setInspectedChartPoint(pt)}
+                                    >
+                                      <circle
+                                        cx={cx}
+                                        cy={cy}
+                                        r={isSelected ? 6.5 : pt.promotedAfterBlock ? 5.5 : 4}
+                                        fill={pt.promotedAfterBlock ? '#10b981' : segColor}
+                                        stroke="#0f172a"
+                                        strokeWidth={1.5}
+                                      />
+                                      <title>
+                                        {`Blokk #${pt.blockNumber} (Kandidat mot ${pt.referenceId})\nSeiersandel: ${(
+                                          pt.winRate * 100
+                                        ).toFixed(1)} %\nSeire: ${pt.wins} | Tap: ${
+                                          pt.losses
+                                        } | Remiser: ${pt.draws}\nModell-ID: ${
+                                          pt.candidateModelVersion
+                                        }${
+                                          pt.promotedModelVersion
+                                            ? ` -> Frosset som ${pt.promotedModelVersion}`
+                                            : ''
+                                        }`}
+                                      </title>
+                                    </g>
+                                  );
+                                })}
+                              </g>
+                            );
+                          })}
+
+                          {/* X-axis label */}
+                          <text
+                            x={padL + plotW / 2}
+                            y={H - 6}
+                            textAnchor="middle"
+                            className="text-[10px] font-mono fill-slate-400"
+                          >
+                            {curveXAxisMode === 'games'
+                              ? `Totalt spilte partier i modellforløpet (0 → ${lab.totalTrainingGames})`
+                              : `Aktiv treningstid i sekunder (0s → ${(
+                                  lab.elapsedTrainingMs / 1000
+                                ).toFixed(1)}s)`}
+                          </text>
+                        </svg>
+                      );
+                    })()
+                  )}
+                </div>
+
+                {/* Legend per Reference Segment & Point Inspector */}
+                <div className="flex flex-wrap items-center justify-between gap-2 text-xs font-mono">
+                  <div className="flex flex-wrap items-center gap-3">
+                    {lab.references.map((ref) => (
+                      <div key={ref.refId} className="flex items-center gap-1.5">
+                        <span
+                          className="w-2.5 h-2.5 rounded-full"
+                          style={{ backgroundColor: getColorForRefId(ref.refId) }}
+                        />
+                        <span className="text-slate-300">Segment mot {ref.refId}</span>
+                      </div>
+                    ))}
+                  </div>
+
+                  {inspectedChartPoint && (
+                    <div className="bg-slate-900 border border-sky-500/40 rounded-xl px-3 py-1.5 flex flex-wrap items-center gap-3 text-[11px]">
+                      <span className="text-sky-300 font-bold">
+                        Blokk #{inspectedChartPoint.blockNumber} (Mot{' '}
+                        {inspectedChartPoint.referenceId}):
+                      </span>
+                      <span className="text-emerald-400 font-bold">
+                        Seire: {inspectedChartPoint.wins}
+                      </span>
+                      <span className="text-rose-400 font-bold">
+                        Tap: {inspectedChartPoint.losses}
+                      </span>
+                      <span className="text-amber-300 font-bold">
+                        Remiser: {inspectedChartPoint.draws}
+                      </span>
+                      <span className="text-white font-bold">
+                        Seiersandel: {(inspectedChartPoint.winRate * 100).toFixed(1)} %
+                      </span>
+                      <span className="text-slate-300">
+                        Modell-ID: {inspectedChartPoint.candidateModelVersion}
+                        {inspectedChartPoint.promotedModelVersion
+                          ? ` → Frosset som ${inspectedChartPoint.promotedModelVersion}`
+                          : ''}
+                      </span>
+                    </div>
+                  )}
+                </div>
+              </div>
+
+              {/* Tabell: Treningsmengde fra 50 % til 60 % med én rad per referansegenerasjon (M0, M1, M2...) */}
+              <div className="bg-[#111726]/95 border border-white/10 rounded-2xl p-4 space-y-3 shadow-xl">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <h3 className="text-sm font-bold text-white">
+                      Treningsmengde fra 50 % til 60 % per Referansegenerasjon (M0, M1, M2 …)
+                    </h3>
+                    <p className="text-xs text-slate-400">
+                      Én rad per frossen referansegenerasjon som kandidaten møter i modellforløpet.
+                      Mellomliggende blokker der seiersandelen faller inngår i treningsmengden. Hvis
+                      både 50 % og 60 % passeres i første kvalifiserende blokk, merkes dette{' '}
+                      <span className="text-amber-300 font-mono">
+                        «Begge terskler passert i samme blokk»
+                      </span>
+                      .
+                    </p>
+                  </div>
+
+                  <button
+                    onClick={() => downloadTrainingEffort50To60Csv(effort50To60Rows)}
+                    className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-emerald-500/20 hover:bg-emerald-500/30 border border-emerald-400/30 text-emerald-200 text-xs font-bold transition cursor-pointer"
+                  >
+                    <FileSpreadsheet className="w-3.5 h-3.5" />
+                    <span>Eksporter tabell (CSV)</span>
+                  </button>
+                </div>
+
+                <div className="overflow-x-auto rounded-xl border border-white/10">
+                  <table className="w-full text-left border-collapse text-[11px] font-mono">
+                    <thead className="bg-slate-900/95 text-slate-400 uppercase text-[10px]">
+                      <tr>
+                        <th className="p-2.5">Kjørings-ID</th>
+                        <th className="p-2.5">Referanse (Motpart)</th>
+                        <th className="p-2.5">Første blokk &ge; 50 %</th>
+                        <th className="p-2.5">Første påfølgende &ge; 60 %</th>
+                        <th className="p-2.5">Avgjorte (50→60 %)</th>
+                        <th className="p-2.5">Totalt inkl. remis (50→60 %)</th>
+                        <th className="p-2.5">Treningstid & Steg (50→60 %)</th>
+                        <th className="p-2.5">Samlet mot referanse til 60 %</th>
+                        <th className="p-2.5">Status</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-white/5">
+                      {effort50To60Rows.map((r) => (
+                        <tr
+                          key={r.referenceId}
+                          className={
+                            r.reached60
+                              ? 'bg-emerald-500/10 hover:bg-emerald-500/15'
+                              : 'hover:bg-white/5'
+                          }
+                        >
+                          <td className="p-2.5 text-slate-400">{r.runId}</td>
+                          <td className="p-2.5">
+                            <span className="font-bold text-sky-300">{r.referenceId}</span>
+                            <span className="text-slate-400 ml-1">
+                              → {r.targetNextReferenceId}
+                            </span>
+                          </td>
+                          <td className="p-2.5">
+                            {r.reached50 ? (
+                              <div>
+                                <span className="text-amber-300 font-bold">
+                                  Blokk #{r.first50BlockNumber} (
+                                  {((r.first50WinRate || 0) * 100).toFixed(1)} %)
+                                </span>
+                                <div className="text-[10px] text-slate-400">
+                                  {r.first50Wins}S/{r.first50Losses}T (+{r.first50Draws}R) •{' '}
+                                  {r.first50ModelId}
+                                </div>
+                              </div>
+                            ) : (
+                              <span className="text-slate-500">Ikke nådd ennå</span>
+                            )}
+                          </td>
+                          <td className="p-2.5">
+                            {r.reached60 ? (
+                              <div>
+                                <span className="text-emerald-400 font-bold">
+                                  Blokk #{r.first60BlockNumber} (
+                                  {((r.first60WinRate || 0) * 100).toFixed(1)} %) →{' '}
+                                  {r.targetNextReferenceId}
+                                </span>
+                                <div className="text-[10px] text-slate-400">
+                                  {r.first60Wins}S/{r.first60Losses}T (+{r.first60Draws}R) •{' '}
+                                  {r.first60ModelId}
+                                </div>
+                                {r.thresholdNote && (
+                                  <div className="mt-0.5 inline-block px-1.5 py-0.5 rounded bg-amber-500/20 border border-amber-400/40 text-amber-200 text-[10px]">
+                                    {r.thresholdNote}
+                                  </div>
+                                )}
+                              </div>
+                            ) : (
+                              <span className="text-slate-500">Ikke nådd ennå</span>
+                            )}
+                          </td>
+                          <td className="p-2.5 font-bold text-white">
+                            {r.decidedGamesBetween50And60 !== null
+                              ? `${r.decidedGamesBetween50And60} avgjorte`
+                              : '—'}
+                          </td>
+                          <td className="p-2.5 text-slate-200">
+                            {r.totalGamesBetween50And60 !== null
+                              ? `${r.totalGamesBetween50And60} partier (${
+                                  r.drawsBetween50And60 || 0
+                                } remis)`
+                              : '—'}
+                          </td>
+                          <td className="p-2.5 text-slate-200">
+                            {r.trainingMsBetween50And60 !== null ? (
+                              <div>
+                                <span>{formatDurationMs(r.trainingMsBetween50And60)}</span>
+                                <div className="text-[10px] text-slate-400">
+                                  {r.optimizerStepsBetween50And60 ?? 0} steg
+                                </div>
+                              </div>
+                            ) : (
+                              '—'
+                            )}
+                          </td>
+                          <td className="p-2.5 text-slate-200">
+                            {r.cumulativeDecidedGamesTo60 !== null ? (
+                              <div>
+                                <span className="text-white font-bold">
+                                  {r.cumulativeDecidedGamesTo60} avgj. / {r.cumulativeTotalGamesTo60}{' '}
+                                  totalt
+                                </span>
+                                <div className="text-[10px] text-slate-400">
+                                  {r.cumulativeOptimizerStepsTo60 ?? 0} steg •{' '}
+                                  {formatDurationMs(r.cumulativeTrainingMsTo60 || 0)}
+                                </div>
+                              </div>
+                            ) : (
+                              '—'
+                            )}
+                          </td>
+                          <td className="p-2.5">
+                            <span
+                              className={`px-2 py-0.5 rounded text-[10px] font-bold ${
+                                r.status === 'Terskel nådd'
+                                  ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-400/30'
+                                  : r.status === 'Pågår'
+                                  ? 'bg-sky-500/20 text-sky-300 border border-sky-400/30'
+                                  : 'bg-amber-500/20 text-amber-300 border border-amber-400/30'
+                              }`}
+                            >
+                              {r.status === 'Terskel nådd'
+                                ? `Terskel nådd (${r.targetNextReferenceId})`
+                                : r.status}
+                            </span>
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+
+              {/* Generasjonstabell (M0, M1, M2 …): Dato passert, Totalt antall spilte partier per generasjon, Gjennomsnittlig seiersandel & Oppnådd rating */}
+              <div className="bg-[#111726]/95 border border-amber-500/30 rounded-2xl p-4 space-y-4 shadow-xl">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <h3 className="text-sm font-bold text-white">
+                        Generasjonstabell (M0, M1, M2 …): Dato passert, Spilte partier per generasjon, Gjennomsnittlig seiersandel & Oppnådd rating
+                      </h3>
+                      <span className="px-2 py-0.5 rounded bg-amber-500/20 border border-amber-400/40 text-amber-200 text-[10px] font-mono tabular-nums">
+                        M0 = {customEloConfig.m0AnchorElo} • Skala S = {customEloConfig.logisticScale} • Prior α = {customEloConfig.bayesianPriorGames}
+                      </span>
+                    </div>
+                    <p className="text-xs text-slate-400 mt-0.5">
+                      Oversikt over hver generasjon <strong>M0, M1, M2 …</strong> (samt pågående kandidat <strong>M{lab.references.length}</strong>) med tidspunkt passert, totalt antall spilte partier per generasjon, gjennomsnittlig seiersandel og oppnådd 5×5 Elo-rating.
+                    </p>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setMVersionSortOrder((prev) => (prev === 'm_asc' ? 'elo_desc' : 'm_asc'))
+                      }
+                      className="px-2.5 py-1.5 rounded-xl bg-slate-900 hover:bg-slate-800 border border-white/15 text-slate-200 text-xs font-mono cursor-pointer"
+                    >
+                      {mVersionSortOrder === 'm_asc'
+                        ? 'Sortering: M0 → M-Kandidat'
+                        : 'Sortering: Høyest Rating'}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleOpenFullGenerationHistory}
+                      className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-amber-500/20 hover:bg-amber-500/30 border border-amber-400/40 text-amber-200 text-xs font-bold transition cursor-pointer"
+                    >
+                      <Calculator className="w-3.5 h-3.5 text-amber-400" />
+                      <span>Tilpass Elo-kalkulator & Full liste</span>
+                    </button>
+                  </div>
+                </div>
+
+                <div className="overflow-x-auto rounded-xl border border-white/10">
+                  <table className="w-full text-left border-collapse text-[11px] font-mono tabular-nums">
+                    <thead className="bg-slate-900/95 text-slate-400 uppercase text-[10px]">
+                      <tr>
+                        <th className="p-2.5">Generasjon (M-nr.)</th>
+                        <th className="p-2.5">Dato passert / Oppnådd</th>
+                        <th className="p-2.5">Totalt spilte partier per generasjon</th>
+                        <th className="p-2.5">Gjennomsnittlig seiersandel</th>
+                        <th className="p-2.5">Oppnådd rating (5×5 Elo)</th>
+                        <th className="p-2.5">Status & Spill mot</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-white/5">
+                      {generationSummaryRows.map((row) => {
+                        const isCand = row.status === 'Under trening (Kandidat)';
+                        const isActiveRef = row.status === 'Aktiv frossen referanse';
+                        return (
+                          <tr
+                            key={`gen_summary_${row.botKey}`}
+                            className={
+                              isCand
+                                ? 'bg-emerald-500/10 hover:bg-emerald-500/15'
+                                : isActiveRef
+                                ? 'bg-sky-500/10 hover:bg-sky-500/15'
+                                : 'hover:bg-white/5'
+                            }
+                          >
+                            {/* 1. Generasjon (M0, M1, M2...) */}
+                            <td className="p-2.5">
+                              <div className="flex items-center gap-2">
+                                <span
+                                  className={`px-2 py-0.5 rounded font-bold text-xs ${
+                                    isCand
+                                      ? 'bg-emerald-500/25 text-emerald-300 border border-emerald-400/40'
+                                      : isActiveRef
+                                      ? 'bg-sky-500/25 text-sky-200 border border-sky-400/40'
+                                      : 'bg-slate-800 text-slate-200 border border-white/15'
+                                  }`}
+                                >
+                                  {row.generationId}
+                                </span>
+                                {row.opponentId ? (
+                                  <span className="text-[10px] text-sky-300">
+                                    mot {row.opponentId}
+                                  </span>
+                                ) : (
+                                  <span className="text-[10px] text-slate-400">
+                                    Startmodell (Steg 0)
+                                  </span>
+                                )}
+                              </div>
+                              <div className="text-[10px] text-slate-400 mt-0.5">
+                                {row.modelVersionId}
+                              </div>
+                            </td>
+
+                            {/* 2. Dato passert */}
+                            <td className="p-2.5">
+                              {row.botKey === 'M0' ? (
+                                <div>
+                                  {row.passedNextAtIso ? (
+                                    <>
+                                      <div className="text-emerald-300 font-bold">
+                                        Passert til {row.nextGenerationId}: {formatFullDateTime(row.passedNextAtIso)}
+                                      </div>
+                                      <div className="text-[10px] text-slate-400">
+                                        Opprettet (M0): {formatFullDateTime(row.createdAtIso)}
+                                      </div>
+                                    </>
+                                  ) : (
+                                    <>
+                                      <div className="text-sky-300 font-bold">
+                                        Ikke passert ennå (Aktiv motpart)
+                                      </div>
+                                      <div className="text-[10px] text-slate-400">
+                                        Frosset ved start: {formatFullDateTime(row.createdAtIso)}
+                                      </div>
+                                    </>
+                                  )}
+                                </div>
+                              ) : isCand ? (
+                                <div>
+                                  <div className="text-amber-300 font-bold">
+                                    Pågår (sikter mot ≥ {(lab.params.promotionWinRateThreshold * 100).toFixed(0)} %)
+                                  </div>
+                                  <div className="text-[10px] text-slate-400">
+                                    Startet mot {row.opponentId}: {formatFullDateTime(row.createdAtIso)}
+                                  </div>
+                                </div>
+                              ) : (
+                                <div>
+                                  <div className="text-emerald-300 font-bold">
+                                    {formatFullDateTime(row.datePassedIso)}
+                                  </div>
+                                  <div className="text-[10px] text-slate-400">
+                                    {row.passedNextAtIso
+                                      ? `Viderepassert til ${row.nextGenerationId}: ${formatFullDateTime(row.passedNextAtIso)}`
+                                      : 'Nåværende aktive referanse'}
+                                  </div>
+                                </div>
+                              )}
+                            </td>
+
+                            {/* 3. Totalt antall spilte partier per generasjon */}
+                            <td className="p-2.5">
+                              <div className="font-bold text-white">
+                                {row.totalGamesInGeneration.toLocaleString('nb-NO')} partier i generasjonen
+                              </div>
+                              <div className="text-[10px] text-slate-300 mt-0.5">
+                                {row.decidedGamesInGeneration} avgjorte (
+                                <span className="text-emerald-400">{row.winsInGeneration}S</span> /{' '}
+                                <span className="text-rose-400">{row.lossesInGeneration}T</span>) •{' '}
+                                <span className="text-amber-300">{row.drawsInGeneration} remis</span> •{' '}
+                                {row.blocksInGeneration} {row.blocksInGeneration === 1 ? 'blokk' : 'blokker'}
+                              </div>
+                              <div className="text-[10px] text-slate-500">
+                                Kumulativt totalt: {row.cumulativeTotalGames.toLocaleString('nb-NO')} partier
+                              </div>
+                            </td>
+
+                            {/* 4. Gjennomsnittlig seiersandel */}
+                            <td className="p-2.5">
+                              {row.averageWinRate !== null ? (
+                                <div>
+                                  <div className="text-white font-bold text-xs">
+                                    {(row.averageWinRate * 100).toFixed(1)} % snitt i generasjonen
+                                  </div>
+                                  <div className="text-[10px] text-slate-400 mt-0.5">
+                                    {row.qualifyingWinRate !== null && !isCand && row.botKey !== 'M0'
+                                      ? `Ved passering: ${(row.qualifyingWinRate * 100).toFixed(1)} %`
+                                      : row.botKey === 'M0' && row.qualifyingWinRate !== null
+                                      ? `Passert ved: ${(row.qualifyingWinRate * 100).toFixed(1)} %`
+                                      : row.meanBlockWinRate !== null
+                                      ? `Blokksnitt: ${(row.meanBlockWinRate * 100).toFixed(1)} %`
+                                      : ''}
+                                  </div>
+                                </div>
+                              ) : row.botKey === 'M0' ? (
+                                <div>
+                                  <span className="text-slate-300 font-bold">50.0 % (Startanker)</span>
+                                  <div className="text-[10px] text-slate-500">0 partier spilt mot M0 ennå</div>
+                                </div>
+                              ) : (
+                                <span className="text-slate-500">Ikke spilt avgjorte partier ennå</span>
+                              )}
+                            </td>
+
+                            {/* 5. Oppnådd rating */}
+                            <td className="p-2.5">
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                <span className="px-2 py-0.5 rounded bg-amber-500/20 border border-amber-400/40 text-amber-300 font-bold text-xs">
+                                  {row.achievedRating} Elo
+                                </span>
+                                {row.botKey !== 'M0' && row.ratingDeltaFromPrev !== null && (
+                                  <span
+                                    className={`px-1.5 py-0.5 rounded text-[10px] font-bold ${
+                                      row.ratingDeltaFromPrev >= 0
+                                        ? 'bg-emerald-500/20 text-emerald-300'
+                                        : 'bg-rose-500/20 text-rose-300'
+                                    }`}
+                                  >
+                                    {row.ratingDeltaFromPrev >= 0
+                                      ? `+${row.ratingDeltaFromPrev}`
+                                      : row.ratingDeltaFromPrev}{' '}
+                                    mot {row.opponentId}
+                                  </span>
+                                )}
+                              </div>
+                              <div className="text-[10px] text-slate-400 mt-0.5">
+                                {row.botKey === 'M0'
+                                  ? 'Fast startanker i 5×5-formatet'
+                                  : `Kumulativt ${
+                                      row.ratingDeltaFromM0 >= 0
+                                        ? `+${row.ratingDeltaFromM0}`
+                                        : row.ratingDeltaFromM0
+                                    } Elo over M0${
+                                      row.ratingCiLower !== null && row.ratingCiUpper !== null
+                                        ? ` • 95% KI [${row.ratingCiLower}, ${row.ratingCiUpper}]`
+                                        : ''
+                                    }`}
+                              </div>
+                            </td>
+
+                            {/* 6. Status & Spill mot */}
+                            <td className="p-2.5">
+                              <div className="flex flex-col gap-1 items-start">
+                                <span
+                                  className={`px-2 py-0.5 rounded text-[10px] font-bold ${
+                                    isCand
+                                      ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-400/30'
+                                      : isActiveRef
+                                      ? 'bg-sky-500/20 text-sky-300 border border-sky-400/30'
+                                      : 'bg-purple-500/20 text-purple-300 border border-purple-400/30'
+                                  }`}
+                                >
+                                  {row.status}
+                                </span>
+                                <button
+                                  type="button"
+                                  onClick={() => startNewInteractiveGame(row.botKey, 1, true)}
+                                  className="px-2.5 py-1 rounded-lg bg-emerald-500/20 hover:bg-emerald-500/30 border border-emerald-400/40 text-emerald-200 text-[11px] font-bold cursor-pointer"
+                                >
+                                  Spill mot {row.generationId.split(' ')[0]}
+                                </button>
+                              </div>
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            </div>
+          )}
+
+          {/* SUBTAB 2: RAPPORT OG EKSPORT */}
+          {activeSubTab === 'report' && (
+            <div className="bg-[#111726]/95 border border-white/10 rounded-2xl p-4 sm:p-5 space-y-5 shadow-xl">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div>
+                  <h3 className="text-base font-bold text-white">
+                    Kjøringsrapport og CSV-eksport (Ett Modellforløp M0 → M1 → M2 …)
+                  </h3>
+                  <p className="text-xs text-slate-400">
+                    Inneholder konfigurasjon, start- og sluttid, aktiv treningstid, stoppårsak,
+                    treningsmengde 50 % → 60 % per referansegenerasjon, blokkresultater og
+                    generasjonshistorikk.
+                  </p>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    onClick={() => downloadFullRunReportMarkdown(lab, isRunning)}
+                    className="flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-sky-500 hover:bg-sky-400 text-slate-950 font-bold text-xs cursor-pointer"
+                  >
+                    <FileText className="w-3.5 h-3.5" />
+                    <span>Last ned komplett rapport (.md)</span>
+                  </button>
+                  <button
+                    onClick={() => downloadTrainingEffort50To60Csv(effort50To60Rows)}
+                    className="flex items-center gap-1.5 px-3 py-2 rounded-xl bg-emerald-500/20 hover:bg-emerald-500/30 border border-emerald-400/30 text-emerald-200 font-bold text-xs cursor-pointer"
+                  >
+                    <FileSpreadsheet className="w-3.5 h-3.5" />
+                    <span>CSV: 50 % → 60 % per generasjon</span>
+                  </button>
+                  <button
+                    onClick={() =>
+                      downloadEvaluationsCsv([...lab.blockLog, ...incompleteBlockSnapshots])
+                    }
+                    className="flex items-center gap-1.5 px-3 py-2 rounded-xl bg-emerald-500/20 hover:bg-emerald-500/30 border border-emerald-400/30 text-emerald-200 font-bold text-xs cursor-pointer"
+                  >
+                    <FileSpreadsheet className="w-3.5 h-3.5" />
+                    <span>CSV: Måleblokker</span>
+                  </button>
+                  <button
+                    onClick={() => downloadReferenceHistoryCsv(lab.references)}
+                    className="flex items-center gap-1.5 px-3 py-2 rounded-xl bg-emerald-500/20 hover:bg-emerald-500/30 border border-emerald-400/30 text-emerald-200 font-bold text-xs cursor-pointer"
+                  >
+                    <FileSpreadsheet className="w-3.5 h-3.5" />
+                    <span>CSV: Generasjonshistorikk (M0, M1…)</span>
+                  </button>
+                  <button
+                    onClick={() => downloadStopPointsCsv(lab.stopPoints)}
+                    className="flex items-center gap-1.5 px-3 py-2 rounded-xl bg-amber-500/20 hover:bg-amber-500/30 border border-amber-400/30 text-amber-200 font-bold text-xs cursor-pointer"
+                  >
+                    <FileSpreadsheet className="w-3.5 h-3.5" />
+                    <span>CSV: Stopp-punkter ({lab.stopPoints.length})</span>
+                  </button>
+                </div>
+              </div>
+
+              {/* 1. Konfigurasjon, Start/Sluttid, Aktiv treningstid og Stoppårsak */}
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-4 text-xs font-mono">
+                <div className="bg-slate-900/90 border border-white/10 rounded-xl p-3.5 space-y-1.5">
+                  <div className="text-sky-300 font-bold uppercase">
+                    Kjøringstidspunkt, Aktiv Treningstid og Stoppårsak
+                  </div>
+                  <div className="flex justify-between">
+                    <span className="text-slate-400">Kjørings-ID:</span>
+                    <span className="text-white font-bold">{lab.runId}</span>
+                  </div>
+                  <div className="flex justify-between">
+                    <span className="text-slate-400">Starttid:</span>
+                    <span className="text-slate-200">{lab.runStartedAt || 'Ikke startet'}</span>
+                  </div>
+                  <div className="flex justify-between">
+                    <span className="text-slate-400">Sluttid:</span>
+                    <span className="text-slate-200">
+                      {lab.runEndedAt || (isRunning ? 'Pågår' : 'Ikke avsluttet')}
+                    </span>
+                  </div>
+                  <div className="flex justify-between">
+                    <span className="text-slate-400">Aktiv treningstid:</span>
+                    <span className="text-emerald-300 font-bold">
+                      {formatDurationMs(lab.elapsedTrainingMs)} ({Math.round(lab.elapsedTrainingMs)}{' '}
+                      ms)
+                    </span>
+                  </div>
+                  <div className="flex justify-between">
+                    <span className="text-slate-400">Totalt spilte partier:</span>
+                    <span className="text-white font-bold">{lab.totalTrainingGames}</span>
+                  </div>
+                  <div className="pt-1 border-t border-white/10">
+                    <span className="text-slate-400 block">Stoppårsak:</span>
+                    <span className="text-amber-300 font-bold">
+                      {lab.lastStopReason ||
+                        (isRunning ? 'Kjøring pågår' : 'Ingen stoppbetingelse utløst ennå')}
+                    </span>
+                  </div>
+                </div>
+
+                <div className="bg-slate-900/90 border border-white/10 rounded-xl p-3.5 space-y-1.5">
+                  <div className="text-emerald-300 font-bold uppercase">
+                    Modellforløp og Progresjonsregel (M0 → M1 → M2 …)
+                  </div>
+                  <div className="flex justify-between">
+                    <span className="text-slate-400">Startmodell:</span>
+                    <span className="text-white font-bold">
+                      Frosset som referanse M0 ved steg 0
+                    </span>
+                  </div>
+                  <div className="flex justify-between">
+                    <span className="text-slate-400">Aktiv lærende kandidat:</span>
+                    <span className="text-emerald-300">{candidate.getModelVersionLabel()}</span>
+                  </div>
+                  <div className="flex justify-between">
+                    <span className="text-slate-400">Blokkstørrelse:</span>
+                    <span className="text-white font-bold">
+                      {lab.params.decidedGamesPerBlock} avgjorte partier (remiser utenfor beregning)
+                    </span>
+                  </div>
+                  <div className="flex justify-between">
+                    <span className="text-slate-400">Seiersandel-formel:</span>
+                    <span className="text-emerald-300">seire / (seire + tap)</span>
+                  </div>
+                  <div className="flex justify-between">
+                    <span className="text-slate-400">Ved &ge; 60 % seire:</span>
+                    <span className="text-sky-300">
+                      Frys som M{lab.references.length}, bytt motpart og fortsett fra opparbeidet tilstand
+                    </span>
+                  </div>
+                  <div className="flex justify-between">
+                    <span className="text-slate-400">Nettverk & Seed:</span>
+                    <span className="text-slate-200">
+                      1-ply MLP (335→128→128→1), lr={lab.params.learningRate}, seed={lab.seed}
+                    </span>
+                  </div>
+                </div>
+              </div>
+
+              {/* 2. Generasjonshistorikk (M0, M1, M2...) i rapporten */}
+              <div className="space-y-2">
+                <div className="text-xs font-bold uppercase tracking-wider text-sky-300">
+                  Generasjonshistorikk (M0, M1, M2 …)
+                </div>
+                <div className="overflow-x-auto rounded-xl border border-white/10">
+                  <table className="w-full text-left border-collapse text-xs font-mono">
+                    <thead className="bg-slate-900 text-slate-400 text-[10px] uppercase">
+                      <tr>
+                        <th className="p-2">Generasjon</th>
+                        <th className="p-2">Passerte mot</th>
+                        <th className="p-2">Kandidatens Modell-ID ved frysing</th>
+                        <th className="p-2">Seire / Avgjorte</th>
+                        <th className="p-2">Tap</th>
+                        <th className="p-2">Remiser</th>
+                        <th className="p-2">Totalt partier ved frysing</th>
+                        <th className="p-2">Optimizer-steg</th>
+                        <th className="p-2">Aktiv treningstid</th>
+                        <th className="p-2">Vektsjekksum</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-white/5">
+                      {lab.references.map((ref) => (
+                        <tr key={ref.refId}>
+                          <td className="p-2 font-bold text-sky-300">{ref.refId}</td>
+                          <td className="p-2 text-slate-300">
+                            {ref.defeatedRefId || 'Startmodell'}
+                          </td>
+                          <td className="p-2 text-white">{ref.candidateModelVersion}</td>
+                          <td className="p-2 text-emerald-400 font-bold">
+                            {ref.isStartModel
+                              ? 'Frossen startmodell (steg 0)'
+                              : `${(ref.winRate * 100).toFixed(1)} % (${ref.wins}/${
+                                  ref.decidedGames
+                                })`}
+                          </td>
+                          <td className="p-2 text-rose-400">
+                            {ref.isStartModel ? '—' : ref.losses}
+                          </td>
+                          <td className="p-2 text-amber-300">
+                            {ref.isStartModel ? '—' : ref.draws}
+                          </td>
+                          <td className="p-2 text-slate-300">{ref.promotedAtTrainingGames}</td>
+                          <td className="p-2 text-slate-300">{ref.promotedAtOptimizerSteps}</td>
+                          <td className="p-2 text-slate-300">
+                            {ref.isStartModel ? '0s' : formatDurationMs(ref.elapsedTrainingMs)}
+                          </td>
+                          <td className="p-2 text-slate-400">{ref.weightsChecksum}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            </div>
+          )}
+
+          {/* SUBTAB 3: MÅLEBLOKKER I DET SAMMENHENGENDE MODELLFORLØPET */}
+          {activeSubTab === 'blocks' && (
+            <div className="bg-[#111726]/95 border border-white/10 rounded-2xl p-4 space-y-4 shadow-xl">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div>
+                  <h3 className="text-sm font-bold text-white">
+                    Måleblokker i det Sammenhengende Modellforløpet
+                  </h3>
+                  <p className="text-xs text-slate-400">
+                    Filtrer etter frossen referansegenerasjon (M0, M1, M2 …). En ufullført måleblokk
+                    ved stopp merkes «Ufullført (gir ikke opprykk)».
+                  </p>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2 text-xs">
+                  <select
+                    value={filterRefId}
+                    onChange={(e) => setFilterRefId(e.target.value)}
+                    className="bg-slate-900 border border-white/15 rounded-lg px-2.5 py-1.5 font-mono text-white"
+                  >
+                    <option value="ALL">Alle referansegenerasjoner (M0, M1…)</option>
+                    {lab.references.map((r) => (
+                      <option key={r.refId} value={r.refId}>
+                        Mot {r.refId}
+                      </option>
+                    ))}
+                  </select>
+
+                  <button
+                    onClick={() => downloadEvaluationsCsv(allBlockRowsIncludingIncomplete)}
+                    disabled={allBlockRowsIncludingIncomplete.length === 0}
+                    className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-emerald-500/20 hover:bg-emerald-500/30 border border-emerald-400/30 text-emerald-200 text-xs font-bold transition cursor-pointer disabled:opacity-40"
+                  >
+                    <FileSpreadsheet className="w-3.5 h-3.5" />
+                    <span>Eksporter blokkresultater (CSV)</span>
+                  </button>
+                </div>
+              </div>
+
+              <div className="overflow-x-auto max-h-[420px] rounded-xl border border-white/10">
+                <table className="w-full text-left border-collapse text-xs font-mono">
+                  <thead className="bg-slate-900/95 text-slate-400 text-[10px] uppercase sticky top-0">
+                    <tr>
+                      <th className="p-2.5">Blokk #</th>
+                      <th className="p-2.5">Status</th>
+                      <th className="p-2.5">Motpart (Referanse)</th>
+                      <th className="p-2.5">Kandidatens Modell-ID</th>
+                      <th className="p-2.5">Seire</th>
+                      <th className="p-2.5">Tap</th>
+                      <th className="p-2.5">Remiser</th>
+                      <th className="p-2.5">Seiersandel</th>
+                      <th className="p-2.5">Totalt partier</th>
+                      <th className="p-2.5">Optimizer-steg</th>
+                      <th className="p-2.5">Treningstid</th>
+                      <th className="p-2.5">Partilogger</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-white/5">
+                    {allBlockRowsIncludingIncomplete.length === 0 ? (
+                      <tr>
+                        <td colSpan={12} className="p-8 text-center text-slate-500">
+                          Ingen måleblokker er startet ennå. Klikk «Start trening mot M0» eller
+                          «Fullfør pågående måleblokk nå».
+                        </td>
+                      </tr>
+                    ) : (
+                      allBlockRowsIncludingIncomplete.map((r) => (
+                        <tr
+                          key={r.id}
+                          className={
+                            !r.isComplete
+                              ? 'bg-amber-500/10 hover:bg-amber-500/15'
+                              : r.promotedAfterBlock
+                              ? 'bg-emerald-500/10 hover:bg-emerald-500/15'
+                              : 'hover:bg-white/5'
+                          }
+                        >
+                          <td className="p-2.5 text-slate-300">
+                            #{r.blockNumber}{' '}
+                            <span className="text-[10px] text-slate-500">
+                              (gen #{r.blockInGenerationNumber})
+                            </span>
+                          </td>
+                          <td className="p-2.5">
+                            {r.isComplete ? (
+                              <span className="px-2 py-0.5 rounded bg-emerald-500/20 text-emerald-300 text-[10px] font-bold">
+                                Fullført ({r.decidedGames} avgj.)
+                              </span>
+                            ) : (
+                              <span className="px-2 py-0.5 rounded bg-amber-500/20 text-amber-300 text-[10px] font-bold">
+                                Ufullført ({r.decidedGames}/{lab.params.decidedGamesPerBlock} — gir
+                                ikke opprykk)
+                              </span>
+                            )}
+                          </td>
+                          <td className="p-2.5 text-sky-300 font-bold">{r.referenceId}</td>
+                          <td className="p-2.5 text-slate-300">
+                            <span>{r.candidateModelVersion}</span>
+                            {r.promotedModelVersion && (
+                              <span className="ml-1.5 px-1.5 py-0.5 rounded bg-emerald-500 text-slate-950 text-[10px] font-bold">
+                                → Frosset som {r.promotedModelVersion}
+                              </span>
+                            )}
+                          </td>
+                          <td className="p-2.5 text-emerald-400 font-bold">{r.wins}</td>
+                          <td className="p-2.5 text-rose-400 font-bold">{r.losses}</td>
+                          <td className="p-2.5 text-amber-300">{r.draws}</td>
+                          <td
+                            className={`p-2.5 font-bold ${
+                              r.isComplete &&
+                              r.winRate >= lab.params.promotionWinRateThreshold
+                                ? 'text-emerald-400'
+                                : 'text-slate-200'
+                            }`}
+                          >
+                            {r.decidedGames > 0
+                              ? `${(r.winRate * 100).toFixed(1)} % (${r.wins}/${r.decidedGames})`
+                              : '—'}
+                          </td>
+                          <td className="p-2.5 text-slate-300">
+                            {r.totalTrainingGames.toLocaleString('nb-NO')}
+                          </td>
+                          <td className="p-2.5 text-slate-300">
+                            {r.candidateOptimizerSteps.toLocaleString('nb-NO')}
+                          </td>
+                          <td className="p-2.5 text-slate-300">
+                            {formatDurationMs(r.elapsedTrainingMs)}
+                          </td>
+                          <td className="p-2.5">
+                            <button
+                              onClick={() =>
+                                setInspectedBlockId(inspectedBlockId === r.id ? null : r.id)
+                              }
+                              className="px-2 py-1 rounded bg-sky-500/20 hover:bg-sky-500/30 text-sky-200 text-[10px] font-bold cursor-pointer"
+                            >
+                              {inspectedBlockId === r.id
+                                ? 'Skjul logg'
+                                : `Se ${r.recordedGames.length} partier`}
+                            </button>
+                          </td>
+                        </tr>
+                      ))
+                    )}
+                  </tbody>
+                </table>
+              </div>
+
+              {inspectedBlockRow && (
+                <div className="bg-slate-950/90 border border-sky-500/30 rounded-xl p-3.5 space-y-2.5">
+                  <div className="flex items-center justify-between">
+                    <div className="text-xs font-bold text-sky-300">
+                      Partilogger for Blokk #{inspectedBlockRow.blockNumber} (
+                      {inspectedBlockRow.isComplete
+                        ? 'Fullført'
+                        : 'Ufullført — gir ikke opprykk'}{' '}
+                      • Kandidat mot {inspectedBlockRow.referenceId} • Modell-ID:{' '}
+                      {inspectedBlockRow.candidateModelVersion})
+                    </div>
+                    <button
+                      onClick={() => setInspectedBlockId(null)}
+                      className="text-[11px] text-slate-400 hover:text-white cursor-pointer"
+                    >
+                      Lukk
+                    </button>
+                  </div>
+                  <div className="max-h-[220px] overflow-y-auto border border-white/10 rounded-lg divide-y divide-white/5 text-[11px] font-mono">
+                    {inspectedBlockRow.recordedGames.map((g) => (
+                      <div
+                        key={g.gameIndex}
+                        className="p-2 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-1"
+                      >
+                        <div className="flex items-center gap-2 shrink-0">
+                          <span className="text-slate-500">
+                            Blokkparti #{g.gameIndex} (Globalt #{g.globalGameNumber})
+                          </span>
+                          <span className="text-slate-300">
+                            ({g.candidateColor === 1 ? 'Kandidat Hvit' : 'Kandidat Svart'})
+                          </span>
+                          <span
+                            className={`px-1.5 py-0.2 rounded font-bold ${
+                              g.resultForCandidate === 'win'
+                                ? 'bg-emerald-500/20 text-emerald-300'
+                                : g.resultForCandidate === 'draw'
+                                ? 'bg-amber-500/20 text-amber-300'
+                                : 'bg-rose-500/20 text-rose-300'
+                            }`}
+                          >
+                            {g.resultForCandidate === 'win'
+                              ? 'SEIER (1)'
+                              : g.resultForCandidate === 'draw'
+                              ? 'REMIS (utenfor nevner)'
+                              : 'TAP (0)'}
+                          </span>
+                          <span className="text-slate-400">
+                            ({g.plies} ply, {g.terminationReason})
+                          </span>
+                        </div>
+                        <div className="text-slate-400 truncate max-w-[440px]">
+                          {g.movesNotation.join(' ')}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* SUBTAB 4: BOTLISTE OG GENERASJONSHISTORIKK (LÆRENDE KANDIDAT OG M0, M1, M2 ...) + TILPASSET ELO-KALKULATOR */}
+          {activeSubTab === 'references' && (
+            <div
+              ref={botListSectionRef}
+              className="bg-[#111726]/95 border border-sky-500/30 rounded-2xl p-4 sm:p-5 space-y-5 shadow-xl"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <h3 className="text-base font-bold text-white">
+                      Alle AI-versjoner med M-nummer og Estimert Elo (M0 … M
+                      {lab.references.length - 1} + M{lab.references.length}-Kandidat)
+                    </h3>
+                    <span className="px-2 py-0.5 rounded bg-amber-500/20 border border-amber-400/40 text-amber-200 text-[10px] font-mono tabular-nums">
+                      Intern 5×5 Elo-skala (M0 anker = {customEloConfig.m0AnchorElo})
+                    </span>
+                  </div>
+                  <p className="text-xs text-slate-400 mt-0.5">
+                    Viser alle lagrede AI-versjoner med M-nummer, partier i simuleringen, samlet
+                    treningsmengde, estimert 5×5 Elo fra vår tilpassede kalkulator, status,
+                    tidspunkt for siste lagring og direkte knapp for «Spill mot».
+                  </p>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setMVersionSortOrder((prev) => (prev === 'm_asc' ? 'elo_desc' : 'm_asc'))
+                    }
+                    className="px-3 py-1.5 rounded-xl bg-slate-900 hover:bg-slate-800 border border-white/15 text-slate-200 text-xs font-mono cursor-pointer"
+                  >
+                    {mVersionSortOrder === 'm_asc'
+                      ? 'Rekkefølge: M0 → M-Kandidat'
+                      : 'Rekkefølge: Høyest Elo først'}
+                  </button>
+                  <button
+                    onClick={() => downloadSavedBotGenerationsCsv(savedBotGenerationsList)}
+                    className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-emerald-500/20 hover:bg-emerald-500/30 border border-emerald-400/30 text-emerald-200 text-xs font-bold cursor-pointer"
+                  >
+                    <FileSpreadsheet className="w-3.5 h-3.5" />
+                    <span>Eksporter AI-versjoner & Elo (CSV)</span>
+                  </button>
+                  <button
+                    onClick={() => downloadReferenceHistoryCsv(lab.references)}
+                    className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-white/10 hover:bg-white/15 border border-white/10 text-slate-200 text-xs font-semibold cursor-pointer"
+                  >
+                    <FileSpreadsheet className="w-3.5 h-3.5" />
+                    <span>CSV: Frosne referanser</span>
+                  </button>
+                </div>
+              </div>
+
+              {/* TILPASSET 5×5 SIMULERING ELO-KALKULATOR */}
+              <div className="bg-slate-900/95 border border-amber-500/35 rounded-2xl p-4 space-y-4">
+                <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/10 pb-3">
+                  <div className="flex items-center gap-2">
+                    <Calculator className="w-4 h-4 text-amber-400 shrink-0" />
+                    <div>
+                      <h4 className="text-xs sm:text-sm font-bold text-white">
+                        Tilpasset Elo-kalkulator for 5×5-simuleringen (M0 → M1 → M2 …)
+                      </h4>
+                      <p className="text-[11px] text-slate-400">
+                        Tilpasset vårt kontinuerlige modellforløp der kun kandidaten lærer mot én aktiv frossen referanse, remiser logges utenfor opprykksnevneren som standard, og opprykk skjer ved &ge; {(lab.params.promotionWinRateThreshold * 100).toFixed(0)} % seire.
+                      </p>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setCustomEloConfig({ ...DEFAULT_CUSTOM_SIMULATION_ELO_CONFIG })
+                    }
+                    className="px-2.5 py-1 rounded-lg bg-white/10 hover:bg-white/15 text-[11px] font-mono text-slate-300 cursor-pointer"
+                  >
+                    Tilbakestill kalkulator (Standard)
+                  </button>
+                </div>
+
+                {/* Del 1: Kalkulator-konfigurasjon som styrer hele AI-versjonslisten i sanntid */}
+                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3 text-xs font-mono">
+                  <div className="bg-slate-950/90 border border-white/10 rounded-xl p-2.5 space-y-1">
+                    <label className="block text-[10px] text-slate-400 uppercase">
+                      1. Start-anker R(M0)
+                    </label>
+                    <input
+                      type="number"
+                      min={400}
+                      max={3000}
+                      step={50}
+                      value={customEloConfig.m0AnchorElo}
+                      onChange={(e) =>
+                        setCustomEloConfig((prev) => ({
+                          ...prev,
+                          m0AnchorElo: Math.max(100, Number(e.target.value) || 1000),
+                        }))
+                      }
+                      className="w-full bg-slate-900 border border-white/15 rounded-lg px-2 py-1 text-white font-bold tabular-nums"
+                    />
+                    <div className="text-[10px] text-slate-500">
+                      Nullpunkt for M0 i 5×5
+                    </div>
+                  </div>
+
+                  <div className="bg-slate-950/90 border border-white/10 rounded-xl p-2.5 space-y-1">
+                    <label className="block text-[10px] text-slate-400 uppercase">
+                      2. Logistisk skala (S)
+                    </label>
+                    <select
+                      value={customEloConfig.logisticScale}
+                      onChange={(e) =>
+                        setCustomEloConfig((prev) => ({
+                          ...prev,
+                          logisticScale: Number(e.target.value) || 400,
+                        }))
+                      }
+                      className="w-full bg-slate-900 border border-white/15 rounded-lg px-2 py-1 text-white font-bold tabular-nums"
+                    >
+                      <option value={400}>400 (+70 Elo ved 60 %)</option>
+                      <option value={320}>320 (+56 Elo ved 60 %)</option>
+                      <option value={250}>250 (+44 Elo ved 60 %)</option>
+                      <option value={500}>500 (+88 Elo ved 60 %)</option>
+                    </select>
+                    <div className="text-[10px] text-slate-500">
+                      ΔR = S · log10(p / (1−p))
+                    </div>
+                  </div>
+
+                  <div className="bg-slate-950/90 border border-white/10 rounded-xl p-2.5 space-y-1">
+                    <label className="block text-[10px] text-slate-400 uppercase">
+                      3. Håndtering av remiser
+                    </label>
+                    <select
+                      value={customEloConfig.scoreFormula}
+                      onChange={(e) =>
+                        setCustomEloConfig((prev) => ({
+                          ...prev,
+                          scoreFormula: e.target.value as CustomSimulationEloConfig['scoreFormula'],
+                        }))
+                      }
+                      className="w-full bg-slate-900 border border-white/15 rounded-lg px-2 py-1 text-white font-bold"
+                    >
+                      <option value="decided_only">Kun avgjorte: S / (S + T)</option>
+                      <option value="draws_half_weight">Inkl. remis: (S + 0.5R) / N</option>
+                    </select>
+                    <div className="text-[10px] text-slate-500">
+                      {customEloConfig.scoreFormula === 'decided_only'
+                        ? 'Følger 60%-opprykkskravet'
+                        : 'Klassisk FIDE-score med ½p'}
+                    </div>
+                  </div>
+
+                  <div className="bg-slate-950/90 border border-white/10 rounded-xl p-2.5 space-y-1">
+                    <label className="block text-[10px] text-slate-400 uppercase">
+                      4. Simuleringsgrunnlag
+                    </label>
+                    <select
+                      value={customEloConfig.aggregationMode}
+                      onChange={(e) =>
+                        setCustomEloConfig((prev) => ({
+                          ...prev,
+                          aggregationMode:
+                            e.target.value as CustomSimulationEloConfig['aggregationMode'],
+                        }))
+                      }
+                      className="w-full bg-slate-900 border border-white/15 rounded-lg px-2 py-1 text-white font-bold"
+                    >
+                      <option value="qualifying_block">Kvalifiserings-/aktiv blokk</option>
+                      <option value="weighted_all_blocks">EWMA-vektet over blokker</option>
+                      <option value="cumulative_vs_ref">Alle partier mot referanse</option>
+                    </select>
+                    <div className="text-[10px] text-slate-500">
+                      Partigrunnlag per M-versjon
+                    </div>
+                  </div>
+
+                  <div className="bg-slate-950/90 border border-white/10 rounded-xl p-2.5 space-y-1">
+                    <label className="block text-[10px] text-slate-400 uppercase">
+                      5. Bayesiansk demping (α)
+                    </label>
+                    <select
+                      value={customEloConfig.bayesianPriorGames}
+                      onChange={(e) =>
+                        setCustomEloConfig((prev) => ({
+                          ...prev,
+                          bayesianPriorGames: Number(e.target.value),
+                        }))
+                      }
+                      className="w-full bg-slate-900 border border-white/15 rounded-lg px-2 py-1 text-white font-bold tabular-nums"
+                    >
+                      <option value={0}>0 (Rå udempet score)</option>
+                      <option value={2}>2 (Lett stabilisering - std.)</option>
+                      <option value={6}>6 (Moderat demping)</option>
+                      <option value={12}>12 (Konservativ ved få partier)</option>
+                    </select>
+                    <div className="text-[10px] text-slate-500">
+                      p_eff = (W + 0.5α) / (N + α)
+                    </div>
+                  </div>
+                </div>
+
+                {/* Del 2: Interaktiv testkalkulator for simuleringspartier mot valgt M-versjon */}
+                <div className="bg-slate-950/90 border border-white/10 rounded-xl p-3.5 space-y-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="text-xs font-bold text-amber-300">
+                      Interaktiv Simuleringskalkulator: Beregn Elo ut fra spill mot valgt M-versjon
+                    </span>
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setCalcRefBotKey(activeRef.refId);
+                          setCalcWins(candidate.currentBlock.wins);
+                          setCalcLosses(candidate.currentBlock.losses);
+                          setCalcDraws(candidate.currentBlock.draws);
+                        }}
+                        className="px-2.5 py-1 rounded-lg bg-sky-500/20 hover:bg-sky-500/30 border border-sky-400/30 text-[11px] font-mono text-sky-200 cursor-pointer"
+                      >
+                        Hent pågående blokk ({candidate.currentBlock.wins}S/{candidate.currentBlock.losses}T mot {activeRef.refId})
+                      </button>
+                      {lab.blockLog.length > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const lastBlk = lab.blockLog[lab.blockLog.length - 1];
+                            setCalcRefBotKey(lastBlk.referenceId);
+                            setCalcWins(lastBlk.wins);
+                            setCalcLosses(lastBlk.losses);
+                            setCalcDraws(lastBlk.draws);
+                          }}
+                          className="px-2.5 py-1 rounded-lg bg-emerald-500/20 hover:bg-emerald-500/30 border border-emerald-400/30 text-[11px] font-mono text-emerald-200 cursor-pointer"
+                        >
+                          Hent siste fullførte blokk (#{lab.blockLog[lab.blockLog.length - 1].blockNumber})
+                        </button>
+                      )}
+                    </div>
+                  </div>
+
+                  <div className="grid grid-cols-1 md:grid-cols-12 gap-3 items-center text-xs font-mono tabular-nums">
+                    <div className="md:col-span-3 space-y-1">
+                      <label className="block text-[10px] text-slate-400">
+                        Motpart (M-versjon)
+                      </label>
+                      <select
+                        value={calcRefBotKey}
+                        onChange={(e) => setCalcRefBotKey(e.target.value)}
+                        className="w-full bg-slate-900 border border-white/15 rounded-lg px-2.5 py-1.5 text-white font-bold"
+                      >
+                        {sortedMVersionList.map((e) => (
+                          <option key={`calc_opt_${e.botKey}`} value={e.botKey}>
+                            {e.mNumber} ({e.estimatedSimElo} Elo)
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+
+                    <div className="md:col-span-2 space-y-1">
+                      <label className="block text-[10px] text-emerald-400">
+                        Seire (S)
+                      </label>
+                      <input
+                        type="number"
+                        min={0}
+                        max={100000}
+                        value={calcWins}
+                        onChange={(e) => setCalcWins(Math.max(0, Number(e.target.value) || 0))}
+                        className="w-full bg-slate-900 border border-emerald-500/40 rounded-lg px-2.5 py-1.5 text-emerald-300 font-bold"
+                      />
+                    </div>
+
+                    <div className="md:col-span-2 space-y-1">
+                      <label className="block text-[10px] text-rose-400">
+                        Tap (T)
+                      </label>
+                      <input
+                        type="number"
+                        min={0}
+                        max={100000}
+                        value={calcLosses}
+                        onChange={(e) => setCalcLosses(Math.max(0, Number(e.target.value) || 0))}
+                        className="w-full bg-slate-900 border border-rose-500/40 rounded-lg px-2.5 py-1.5 text-rose-300 font-bold"
+                      />
+                    </div>
+
+                    <div className="md:col-span-2 space-y-1">
+                      <label className="block text-[10px] text-amber-300">
+                        Remiser (R)
+                      </label>
+                      <input
+                        type="number"
+                        min={0}
+                        max={100000}
+                        value={calcDraws}
+                        onChange={(e) => setCalcDraws(Math.max(0, Number(e.target.value) || 0))}
+                        className="w-full bg-slate-900 border border-amber-500/40 rounded-lg px-2.5 py-1.5 text-amber-200 font-bold"
+                      />
+                    </div>
+
+                    <div className="md:col-span-3 bg-slate-900/95 border border-amber-400/40 rounded-xl p-2.5 space-y-1">
+                      <div className="flex items-center justify-between">
+                        <span className="text-[10px] text-slate-400">Estimert 5×5 Elo:</span>
+                        <span className="text-sm font-bold text-amber-300">
+                          {interactiveCalcResult.estimatedElo !== null
+                            ? `${interactiveCalcResult.estimatedElo} Elo`
+                            : `${interactiveCalcResult.opponentElo} Elo`}
+                        </span>
+                      </div>
+                      <div className="flex items-center justify-between text-[11px]">
+                        <span className="text-slate-400">
+                          Seiersandel:{' '}
+                          <strong className="text-white">
+                            {interactiveCalcResult.rawWinRateDecided !== null
+                              ? `${(interactiveCalcResult.rawWinRateDecided * 100).toFixed(1)}%`
+                              : '—'}
+                          </strong>
+                        </span>
+                        <span
+                          className={`font-bold ${
+                            (interactiveCalcResult.deltaElo ?? 0) >= 0
+                              ? 'text-emerald-400'
+                              : 'text-rose-400'
+                          }`}
+                        >
+                          ΔElo:{' '}
+                          {interactiveCalcResult.deltaElo !== null
+                            ? interactiveCalcResult.deltaElo >= 0
+                              ? `+${interactiveCalcResult.deltaElo}`
+                              : interactiveCalcResult.deltaElo
+                            : '0'}
+                        </span>
+                      </div>
+                      <div className="text-[10px] text-slate-400 flex items-center justify-between">
+                        <span>
+                          95% KI:{' '}
+                          {interactiveCalcResult.eloCiLower !== null
+                            ? `[${interactiveCalcResult.eloCiLower}, ${interactiveCalcResult.eloCiUpper}]`
+                            : '—'}
+                        </span>
+                        <span
+                          className={
+                            (interactiveCalcResult.rawWinRateDecided ?? 0) >=
+                            lab.params.promotionWinRateThreshold
+                              ? 'text-emerald-400 font-bold'
+                              : 'text-amber-300'
+                          }
+                        >
+                          {(interactiveCalcResult.rawWinRateDecided ?? 0) >=
+                          lab.params.promotionWinRateThreshold
+                            ? 'Kvalifiserer til ny M!'
+                            : `Krav: +${interactiveCalcResult.requiredDeltaForPromotion} Elo`}
+                        </span>
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="text-[11px] font-mono text-slate-400 bg-slate-900/70 px-3 py-1.5 rounded-lg border border-white/5">
+                    Formel: <span className="text-slate-200">{interactiveCalcResult.formulaText}</span>
+                  </div>
+                </div>
+              </div>
+
+              {/* Generasjonstabell (M0, M1, M2 …): Dato passert, Totalt antall spilte partier per generasjon, Gjennomsnittlig seiersandel & Oppnådd rating */}
+              <div className="bg-slate-900/90 border border-emerald-500/30 rounded-2xl p-4 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <h4 className="text-xs sm:text-sm font-bold text-white">
+                      Generasjonsoversikt (M0, M1, M2 …): Dato passert, Totalt antall spilte partier per generasjon, Gjennomsnittlig seiersandel & Oppnådd rating
+                    </h4>
+                    <p className="text-[11px] text-slate-400">
+                      Oppsummerer hver generasjon fra startmodellen M0 til pågående kandidat M{lab.references.length}.
+                    </p>
+                  </div>
+                </div>
+
+                <div className="overflow-x-auto rounded-xl border border-white/10">
+                  <table className="w-full text-left border-collapse text-xs font-mono tabular-nums">
+                    <thead className="bg-slate-950/95 text-slate-400 text-[10px] uppercase">
+                      <tr>
+                        <th className="p-2.5">Generasjon</th>
+                        <th className="p-2.5">Dato passert / Oppnådd</th>
+                        <th className="p-2.5">Totalt antall spilte partier per generasjon</th>
+                        <th className="p-2.5">Gjennomsnittlig seiersandel</th>
+                        <th className="p-2.5">Oppnådd rating</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-white/5">
+                      {generationSummaryRows.map((row) => {
+                        const isCand = row.status === 'Under trening (Kandidat)';
+                        const isActiveRef = row.status === 'Aktiv frossen referanse';
+                        return (
+                          <tr
+                            key={`ref_gen_summary_${row.botKey}`}
+                            className={
+                              isCand
+                                ? 'bg-emerald-500/10'
+                                : isActiveRef
+                                ? 'bg-sky-500/10'
+                                : 'hover:bg-white/5'
+                            }
+                          >
+                            <td className="p-2.5">
+                              <span
+                                className={`px-2 py-0.5 rounded font-bold text-xs ${
+                                  isCand
+                                    ? 'bg-emerald-500/25 text-emerald-300 border border-emerald-400/40'
+                                    : isActiveRef
+                                    ? 'bg-sky-500/25 text-sky-200 border border-sky-400/40'
+                                    : 'bg-slate-800 text-slate-200 border border-white/15'
+                                }`}
+                              >
+                                {row.generationId}
+                              </span>
+                              <div className="text-[10px] text-slate-400 mt-0.5">
+                                {row.opponentId ? `Mot ${row.opponentId}` : 'Startmodell (Steg 0)'}
+                              </div>
+                            </td>
+                            <td className="p-2.5">
+                              {row.botKey === 'M0' ? (
+                                row.passedNextAtIso ? (
+                                  <div>
+                                    <div className="text-emerald-300 font-bold">
+                                      Passert: {formatFullDateTime(row.passedNextAtIso)}
+                                    </div>
+                                    <div className="text-[10px] text-slate-400">
+                                      Startet: {formatFullDateTime(row.createdAtIso)}
+                                    </div>
+                                  </div>
+                                ) : (
+                                  <div>
+                                    <div className="text-sky-300 font-bold">
+                                      Ikke passert ennå (Aktiv)
+                                    </div>
+                                    <div className="text-[10px] text-slate-400">
+                                      Startet: {formatFullDateTime(row.createdAtIso)}
+                                    </div>
+                                  </div>
+                                )
+                              ) : isCand ? (
+                                <span className="text-amber-300 font-bold">Pågår nå</span>
+                              ) : (
+                                <div>
+                                  <div className="text-emerald-300 font-bold">
+                                    {formatFullDateTime(row.datePassedIso)}
+                                  </div>
+                                  {row.passedNextAtIso && (
+                                    <div className="text-[10px] text-slate-400">
+                                      Slått av {row.nextGenerationId}: {formatFullDateTime(row.passedNextAtIso)}
+                                    </div>
+                                  )}
+                                </div>
+                              )}
+                            </td>
+                            <td className="p-2.5">
+                              <div className="font-bold text-white">
+                                {row.totalGamesInGeneration.toLocaleString('nb-NO')} partier
+                              </div>
+                              <div className="text-[10px] text-slate-400">
+                                {row.decidedGamesInGeneration} avgjorte ({row.winsInGeneration}S / {row.lossesInGeneration}T) • {row.drawsInGeneration} remis • Kumulativt: {row.cumulativeTotalGames.toLocaleString('nb-NO')}
+                              </div>
+                            </td>
+                            <td className="p-2.5">
+                              {row.averageWinRate !== null ? (
+                                <div>
+                                  <span className="text-white font-bold">
+                                    {(row.averageWinRate * 100).toFixed(1)} %
+                                  </span>
+                                  {row.qualifyingWinRate !== null && !isCand && (
+                                    <div className="text-[10px] text-emerald-300">
+                                      Passeringsblokk: {(row.qualifyingWinRate * 100).toFixed(1)} %
+                                    </div>
+                                  )}
+                                </div>
+                              ) : row.botKey === 'M0' ? (
+                                <span className="text-slate-300">50.0 % (Startanker)</span>
+                              ) : (
+                                <span className="text-slate-500">—</span>
+                              )}
+                            </td>
+                            <td className="p-2.5">
+                              <span className="px-2 py-0.5 rounded bg-amber-500/20 border border-amber-400/40 text-amber-300 font-bold">
+                                {row.achievedRating} Elo
+                              </span>
+                              {row.botKey !== 'M0' && row.ratingDeltaFromPrev !== null && (
+                                <span className="ml-1.5 text-[10px] text-emerald-300 font-bold">
+                                  ({row.ratingDeltaFromPrev >= 0 ? `+${row.ratingDeltaFromPrev}` : row.ratingDeltaFromPrev})
+                                </span>
+                              )}
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+
+              {/* Hovedtabell: Lagrede AI-versjoner med M-nummer, simuleringspartier, treningsmengde og estimert 5×5 Elo */}
+              <div className="overflow-x-auto rounded-xl border border-white/10">
+                <table className="w-full text-left border-collapse text-xs font-mono tabular-nums">
+                  <thead className="bg-slate-900/95 text-slate-400 text-[10px] uppercase">
+                    <tr>
+                      <th className="p-2.5">M-nr.</th>
+                      <th className="p-2.5">1. Navn og Modell-/Generasjons-ID</th>
+                      <th className="p-2.5">2. Format</th>
+                      <th className="p-2.5">3. Spill i simuleringen & Totalt i 5×5</th>
+                      <th className="p-2.5">4. Samlet treningsmengde frem til versjonen</th>
+                      <th className="p-2.5">5. Estimert Elo (Intern 5×5), ΔElo & 95 % KI</th>
+                      <th className="p-2.5">6. Status</th>
+                      <th className="p-2.5">7. Siste lagring</th>
+                      <th className="p-2.5">8. Handling</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-white/5">
+                    {sortedMVersionList.map((entry) => {
+                      const isSelectedOnBoard =
+                        boardMode === 'human_vs_model' && selectedOpponentId === entry.botKey;
+                      const isEloExpanded = expandedEloRowKey === entry.botKey;
+                      const genObj = lab.references.find((r) => r.refId === entry.botKey);
+
+                      return (
+                        <React.Fragment key={entry.botKey}>
+                          <tr
+                            className={`${
+                              isSelectedOnBoard
+                                ? 'bg-emerald-500/15'
+                                : entry.status === 'Lærende kandidat'
+                                ? 'bg-emerald-500/5 hover:bg-emerald-500/10'
+                                : entry.status === 'Aktiv frossen referanse'
+                                ? 'bg-sky-500/10 hover:bg-sky-500/15'
+                                : 'hover:bg-white/5'
+                            }`}
+                          >
+                            {/* M-nummer */}
+                            <td className="p-2.5">
+                              <span
+                                className={`px-2 py-1 rounded-lg text-xs font-bold inline-block ${
+                                  entry.status === 'Lærende kandidat'
+                                    ? 'bg-emerald-500/25 text-emerald-300 border border-emerald-400/40'
+                                    : entry.status === 'Aktiv frossen referanse'
+                                    ? 'bg-sky-500/25 text-sky-200 border border-sky-400/40'
+                                    : 'bg-slate-800 text-slate-200 border border-white/15'
+                                }`}
+                              >
+                                {entry.mNumber}
+                              </span>
+                              {entry.opponentMNumber && (
+                                <div className="text-[10px] text-slate-400 mt-1">
+                                  mot <strong className="text-sky-300">{entry.opponentMNumber}</strong>
+                                </div>
+                              )}
+                            </td>
+
+                            {/* 1. Navn og modell-/generasjons-ID */}
+                            <td className="p-2.5">
+                              <div className="font-bold text-white font-sans">{entry.name}</div>
+                              <div className="text-[11px] text-sky-300 mt-0.5">
+                                ID: <span className="font-bold">{entry.modelVersionId}</span>
+                              </div>
+                              <div className="text-[10px] text-slate-400">
+                                Vektsjekksum: {entry.weightsChecksum}
+                              </div>
+                            </td>
+
+                            {/* 2. Brettformat */}
+                            <td className="p-2.5">
+                              <span className="px-2 py-0.5 rounded bg-white/10 text-white font-bold">
+                                {entry.boardFormat}
+                              </span>
+                            </td>
+
+                            {/* 3. Spill i simuleringen + Antall spilte partier i formatet */}
+                            <td className="p-2.5">
+                              {entry.botKey === 'M0' ? (
+                                <div className="font-bold text-white">
+                                  {entry.gamesPlayedInFormat.toLocaleString('nb-NO')} partier (Motpart)
+                                </div>
+                              ) : (
+                                <div className="font-bold text-white">
+                                  <span className="text-emerald-400">{entry.simWinsAgainstOpponent}S</span> /{' '}
+                                  <span className="text-rose-400">{entry.simLossesAgainstOpponent}T</span> /{' '}
+                                  <span className="text-amber-300">+{entry.simDrawsAgainstOpponent}R</span>{' '}
+                                  {entry.simWinRateAgainstOpponent !== null && (
+                                    <span className="text-sky-300">
+                                      ({(entry.simWinRateAgainstOpponent * 100).toFixed(1)} %)
+                                    </span>
+                                  )}
+                                </div>
+                              )}
+                              <div className="text-[10px] text-slate-400 mt-0.5">
+                                Totalt i 5×5: {entry.gamesPlayedInFormat.toLocaleString('nb-NO')} ({entry.decidedGamesInFormat} avgj. • {entry.drawsInFormat} remis)
+                              </div>
+                            </td>
+
+                            {/* 4. Samlet treningsmengde frem til modellversjonen */}
+                            <td className="p-2.5">
+                              <div className="text-slate-200 font-bold">
+                                {entry.cumulativeTrainingGames.toLocaleString('nb-NO')}{' '}
+                                treningspartier ({entry.cumulativeDecidedGames} avgj.)
+                              </div>
+                              <div className="text-[10px] text-slate-400">
+                                {entry.cumulativeOptimizerSteps.toLocaleString('nb-NO')} Adam-steg •{' '}
+                                {formatDurationMs(entry.cumulativeTrainingMs)}
+                              </div>
+                            </td>
+
+                            {/* 5. Estimert Elo (Intern 5×5) med ΔElo, 95 % KI og forklaring av beregningsgrunnlaget */}
+                            <td className="p-2.5 max-w-[310px]">
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                <span className="px-2 py-0.5 rounded text-xs font-bold bg-amber-500/20 text-amber-300 border border-amber-400/40">
+                                  {entry.estimatedSimElo} Elo (Intern 5×5)
+                                </span>
+                                {entry.eloDeltaFromOpponent !== null && entry.botKey !== 'M0' && (
+                                  <span
+                                    className={`px-1.5 py-0.5 rounded text-[10px] font-bold ${
+                                      entry.eloDeltaFromOpponent >= 0
+                                        ? 'bg-emerald-500/20 text-emerald-300'
+                                        : 'bg-rose-500/20 text-rose-300'
+                                    }`}
+                                  >
+                                    {entry.eloDeltaFromOpponent >= 0
+                                      ? `+${entry.eloDeltaFromOpponent}`
+                                      : entry.eloDeltaFromOpponent}{' '}
+                                    mot {entry.opponentMNumber}
+                                  </span>
+                                )}
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setExpandedEloRowKey(isEloExpanded ? null : entry.botKey)
+                                  }
+                                  className="text-[10px] text-sky-300 hover:underline cursor-pointer"
+                                >
+                                  {isEloExpanded ? 'Skjul formel' : 'Vis grunnlag'}
+                                </button>
+                              </div>
+                              {entry.eloCiLower !== null &&
+                                entry.eloCiUpper !== null &&
+                                entry.botKey !== 'M0' && (
+                                  <div className="text-[10px] text-emerald-300/90 mt-0.5">
+                                    95 % KI: [{entry.eloCiLower}, {entry.eloCiUpper}] (±{entry.eloPlusMinus95} Elo) • Kumulativt {entry.eloDeltaFromM0 >= 0 ? `+${entry.eloDeltaFromM0}` : entry.eloDeltaFromM0} over M0
+                                  </div>
+                                )}
+                              <div className="text-[10px] text-slate-400 mt-0.5 leading-snug">
+                                {entry.eloRating === null
+                                  ? `Ikke beregnet (${entry.eloBasisSummary})`
+                                  : entry.eloBasisSummary}
+                              </div>
+                            </td>
+
+                            {/* 6. Status: lærende kandidat, aktiv frossen referanse eller arkivert */}
+                            <td className="p-2.5">
+                              <span
+                                className={`px-2 py-0.5 rounded text-[10px] font-bold ${
+                                  entry.status === 'Lærende kandidat'
+                                    ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-400/30'
+                                    : entry.status === 'Aktiv frossen referanse'
+                                    ? 'bg-sky-500/20 text-sky-300 border border-sky-400/30'
+                                    : 'bg-purple-500/20 text-purple-300 border border-purple-400/30'
+                                }`}
+                              >
+                                {entry.status}
+                              </span>
+                            </td>
+
+                            {/* 7. Tidspunkt for siste lagring */}
+                            <td className="p-2.5">
+                              <div className="text-slate-200 text-[11px]">
+                                {formatFullDateTime(entry.lastSavedAt)}
+                              </div>
+                              <div className="text-[10px] text-slate-500">
+                                IDB: {entry.checkpointKey}
+                              </div>
+                            </td>
+
+                            {/* 8. Knappen «Spill mot» */}
+                            <td className="p-2.5">
+                              <div className="flex flex-col gap-1">
+                                <button
+                                  type="button"
+                                  onClick={() => startNewInteractiveGame(entry.botKey, 1, true)}
+                                  className={`px-3 py-1.5 rounded-lg text-xs font-bold flex items-center justify-center gap-1.5 transition cursor-pointer ${
+                                    isSelectedOnBoard
+                                      ? 'bg-emerald-500 text-slate-950 shadow'
+                                      : 'bg-emerald-500/20 hover:bg-emerald-500/30 border border-emerald-400/40 text-emerald-200'
+                                  }`}
+                                >
+                                  <Swords className="w-3.5 h-3.5" />
+                                  <span>
+                                    {isSelectedOnBoard ? 'Valgt på brettet' : 'Spill mot'}
+                                  </span>
+                                </button>
+                                {genObj && !genObj.isStartModel && (
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      setInspectedGenId(
+                                        inspectedGenId === genObj.refId ? null : genObj.refId
+                                      )
+                                    }
+                                    className="px-2 py-0.5 rounded bg-sky-500/15 hover:bg-sky-500/25 text-[10px] text-sky-300 cursor-pointer text-center"
+                                  >
+                                    {inspectedGenId === genObj.refId
+                                      ? 'Skjul partier'
+                                      : `Kval. partier (${genObj.qualifyingGames.length})`}
+                                  </button>
+                                )}
+                              </div>
+                            </td>
+                          </tr>
+
+                          {/* Utvidet forklaring av beregningsgrunnlaget for 5×5 Elo */}
+                          {isEloExpanded && (
+                            <tr className="bg-slate-950/90">
+                              <td colSpan={9} className="p-3 border-l-2 border-amber-400">
+                                <div className="text-[11px] font-sans text-slate-200 space-y-1">
+                                  <div className="font-bold text-amber-300">
+                                    Detaljert beregningsgrunnlag for {entry.mNumber} — {entry.name} ({entry.estimatedSimElo} Elo / {entry.eloLabel}):
+                                  </div>
+                                  <p>{entry.eloExplanation}</p>
+                                </div>
+                              </td>
+                            </tr>
+                          )}
+                        </React.Fragment>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+
+              {inspectedGeneration && (
+                <div className="bg-slate-950/90 border border-sky-500/30 rounded-xl p-3.5 space-y-2">
+                  <div className="flex items-center justify-between">
+                    <span className="text-xs font-bold text-sky-300">
+                      Kvalifiserende måleblokk for {inspectedGeneration.refId} (mot{' '}
+                      {inspectedGeneration.defeatedRefId})
+                    </span>
+                    <button
+                      onClick={() => setInspectedGenId(null)}
+                      className="text-xs text-slate-400 hover:text-white cursor-pointer"
+                    >
+                      Lukk
+                    </button>
+                  </div>
+                  <div className="max-h-[180px] overflow-y-auto divide-y divide-white/5 text-[11px] font-mono">
+                    {inspectedGeneration.qualifyingGames.slice(0, 50).map((g) => (
+                      <div key={g.gameIndex} className="py-1.5 flex justify-between gap-2">
+                        <span>
+                          Parti #{g.gameIndex} ({g.candidateColor === 1 ? 'Hvit' : 'Svart'}):{' '}
+                          <strong>{g.resultForCandidate.toUpperCase()}</strong> ({g.plies} ply)
+                        </span>
+                        <span className="text-slate-400 truncate max-w-[380px]">
+                          {g.movesNotation.join(' ')}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {/* Direkte duell mellom frosne generasjoner */}
+              <div className="bg-slate-900/90 border border-white/10 rounded-xl p-3.5 space-y-3">
+                <div className="text-xs font-bold text-white">
+                  Etterprøvingsduell mellom to frosne generasjoner ({lab.params.decidedGamesPerBlock}{' '}
+                  avgjorte partier — endrer aldri frosne vekter)
+                </div>
+                <div className="flex flex-wrap items-center gap-2 text-xs">
+                  <select
+                    value={matchModelAId}
+                    onChange={(e) => setMatchModelAId(e.target.value)}
+                    className="bg-slate-950 border border-white/15 rounded-lg px-2.5 py-1.5 font-mono text-white"
+                  >
+                    {lab.references.map((r) => (
+                      <option key={r.refId} value={r.refId}>
+                        Modell A: {r.refId}
+                      </option>
+                    ))}
+                  </select>
+                  <span className="text-slate-400 font-mono">mot</span>
+                  <select
+                    value={matchModelBId}
+                    onChange={(e) => setMatchModelBId(e.target.value)}
+                    className="bg-slate-950 border border-white/15 rounded-lg px-2.5 py-1.5 font-mono text-white"
+                  >
+                    {lab.references.map((r) => (
+                      <option key={r.refId} value={r.refId}>
+                        Modell B: {r.refId}
+                      </option>
+                    ))}
+                  </select>
+                  <button
+                    onClick={handleRunHeadToHeadMatch}
+                    className="px-3 py-1.5 rounded-lg bg-sky-500 text-slate-950 font-bold cursor-pointer"
+                  >
+                    Kjør duell
+                  </button>
+                </div>
+
+                {headToHeadResult && (
+                  <div className="p-2.5 rounded-lg bg-slate-950 border border-white/10 text-xs font-mono flex flex-wrap items-center justify-between gap-2">
+                    <span>
+                      <strong>{headToHeadResult.modelAId}</strong> mot{' '}
+                      <strong>{headToHeadResult.modelBId}</strong>:
+                    </span>
+                    <span className="text-emerald-400 font-bold">
+                      Seiersandel for {headToHeadResult.modelAId}:{' '}
+                      {(headToHeadResult.winRateA * 100).toFixed(1)} % ({headToHeadResult.winsA}S /{' '}
+                      {headToHeadResult.lossesA}T / +{headToHeadResult.draws}R)
+                    </span>
+                  </div>
+                )}
+              </div>
+            </div>
+          )}
+
+          {/* SUBTAB 5: VERIFIKASJONSSUITE (10 TESTER) */}
+          {activeSubTab === 'verification' && (
+            <div className="bg-[#111726]/95 border border-white/10 rounded-2xl p-4 space-y-4 shadow-xl">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h3 className="text-sm font-bold text-white">
+                    Innebygd Verifikasjonssuite (10 Automatiserte Tester — inkl. Stopp/Gjenoppta,
+                    Botliste & «Spill mot»)
+                  </h3>
+                  <p className="text-xs text-slate-400">
+                    Dokumenterer med faktisk kjøring at trening kan stoppes, appen lukkes/åpnes og
+                    gjenopptas fra lagret tilstand, at kandidaten beholder opparbeidet tilstand, at
+                    alle generasjoner bevares, at botlisten vises med intern 5×5 Elo, og at «Spill
+                    mot» aldri endrer arkiverte vekter.
+                  </p>
+                </div>
+                <button
+                  onClick={handleRunVerificationSuite}
+                  disabled={isRunningTests}
+                  className="px-4 py-2 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-bold text-xs cursor-pointer disabled:opacity-50"
+                >
+                  {isRunningTests ? 'Kjører 10 tester...' : 'Kjør alle 10 verifikasjonstester nå'}
+                </button>
+              </div>
+
+              {!verificationResults ? (
+                <div className="p-6 text-center text-xs text-slate-400 bg-slate-950/60 rounded-xl border border-white/5">
+                  Klikk «Kjør alle 10 verifikasjonstester nå» for å verifisere hele treningsløpet,
+                  vedvarende lagring (IDB + Firestore), botliste og «Spill mot».
+                </div>
+              ) : (
+                <div className="space-y-2.5">
+                  {verificationResults.map((res) => (
+                    <div
+                      key={res.id}
+                      className={`p-3 rounded-xl border text-xs ${
+                        res.passed
+                          ? 'bg-emerald-950/20 border-emerald-500/30'
+                          : 'bg-rose-950/30 border-rose-500/40'
+                      }`}
+                    >
+                      <div className="flex items-center justify-between">
+                        <div className="flex items-center gap-2 font-bold text-white">
+                          {res.passed ? (
+                            <CheckCircle2 className="w-4 h-4 text-emerald-400" />
+                          ) : (
+                            <AlertTriangle className="w-4 h-4 text-rose-400" />
+                          )}
+                          <span>{res.title}</span>
+                        </div>
+                        <span className="font-mono text-[11px] text-slate-400">
+                          {res.durationMs.toFixed(1)} ms
+                        </span>
+                      </div>
+                      <p className="text-slate-300 mt-1">{res.summary}</p>
+                      <ul className="mt-1.5 space-y-0.5 text-[11px] font-mono text-slate-400 list-disc list-inside">
+                        {res.details.map((d, i) => (
+                          <li key={i}>{d}</li>
+                        ))}
+                      </ul>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
+          </div>
+        </div>
+      )}
+    </div>
+  );
+};

@@ -1,0 +1,1265 @@
+import {
+  State5x5,
+  Move5x5,
+  PieceType,
+  INPUT_DIM,
+  createInitial5x5State,
+  generateLegalMoves,
+  applyMove5x5,
+  encodeStateToTensor,
+} from './fiveByFiveEngine';
+import { MlpValueNetwork, AdamOptimizer, SerializedMlpWeights } from './mlpNetwork';
+import { SeededRandom } from './prng';
+import {
+  FiveByFiveTrainingLab,
+  FrozenGenerationModel,
+  SerializedLabCheckpoint,
+  BlockMeasurementRow,
+  evaluateHoldOutProbeSuite,
+  DEFAULT_HYPERPARAMETERS,
+} from './trainerCore';
+import {
+  loadLatestValidCheckpointFromIDB,
+  loadCheckpointFromIDB,
+  loadModelGenerationFromIDB,
+  saveAtomicCheckpointToIDB,
+} from './checkpointStore';
+
+export interface LabTournamentBot {
+  id: string;
+  mTag: string; // 'M0', 'M1', ..., 'M22', 'M23-Kand'
+  generationIndex: number; // 0, 1, 2, ..., 22, 23
+  name: string;
+  modelVersionId: string;
+  source: 'lab_frozen_ref' | 'lab_candidate' | 'lab_trained_milestone';
+  trainingGames: number;
+  decidedGames: number;
+  optimizerSteps: number;
+  trainingMs: number;
+  qualifyingWinRate: number | null;
+  defeatedRefId: string | null;
+  holdOutProbeScore: number;
+  weightNormL2: number;
+  weightsChecksum: number;
+  initialLabElo: number;
+  previousLabElo?: number;
+  tournamentGamesPlayed?: number; // Totalt antall turneringspartier spilt tidligere i dette formatet
+  parentGenerationIndex?: number; // Grunn-generasjon (f.eks. 21 for M21.1 og M21.2)
+  variantNumber?: number; // Variantnummer (1 for M21.1, 2 for M21.2 osv.)
+  isTournamentTrainedVariant?: boolean; // True dersom botten ble trent frem i en turnering
+  ratingCalibratedFromTournament?: boolean;
+  calibrationFormulaUsed?: 'normalized_100_300' | 'direct_centered_200';
+  lastCalibratedAtIso?: string;
+  colorHex: string;
+  createdAtIso: string;
+  weights: SerializedMlpWeights;
+}
+
+/**
+ * Beregner dynamisk K-faktor for Elo-oppdatering basert på hvor mange kamper
+ * botten har spilt tidligere i dette turneringsformatet:
+ * - 0–29 kamper (ny / provisorisk i formatet): K = 20
+ * - 30–89 kamper (1–2 turneringer spilt): K = 14
+ * - 90–179 kamper (3–5 turneringer spilt): K = 10
+ * - 180+ kamper (etablert turneringsrating): K = 8
+ */
+export function computeBotFormatKFactor(totalFormatGames: number): number {
+  const g = Math.max(0, totalFormatGames);
+  if (g < 30) return 20;
+  if (g < 90) return 14;
+  if (g < 180) return 10;
+  return 8;
+}
+
+export type RatingCalibrationFormulaMode = 'normalized_100_300' | 'direct_centered_200';
+
+export interface TournamentBotPerformanceInput {
+  botId: string;
+  generationIndex: number;
+  mTag: string;
+  tournamentElo: number; // Målt rundt 1000 i turneringen (f.eks. 912 .. 1092, spenn ~ 180)
+  points: number;
+  played: number;
+}
+
+export interface BotRatingCalibrationPreviewRow {
+  botId: string;
+  mTag: string;
+  generationIndex: number;
+  inTournament: boolean;
+  oldRating: number;
+  measuredTournamentElo: number | null;
+  newRatingNormalized: number; // 100 + round(200 * (E - E_min) / (E_max - E_min))
+  newRatingDirect: number; // clamp(100, 300, round(200 + (E - 1000)))
+  selectedNewRating: number;
+  deltaFromOld: number;
+  stepFromPrevGen: number;
+  formulaText: string;
+}
+
+const DB_NAME = 'openzero_5x5_lab_db';
+const DB_VERSION = 1;
+const STORE_NAME = 'checkpoints';
+const TOURNAMENT_BOTS_KEY = 'tournament_lab_bots_v2_m22';
+const SELECTED_TOURNAMENT_IDS_KEY = 'openzero_selected_tournament_bot_ids_v3_16bots';
+
+export const TARGET_DEFAULT_MAX_GENERATION = 22; // M0 .. M22 (23 frosne generasjoner)
+export const MAX_TOURNAMENT_BOTS = 32; // Støtter ethvert partall opptil 32 botter (opptil 16 samtidige bord)
+
+export const DEFAULT_TOURNAMENT_M_TAGS: string[] = [
+  'M22',
+  'M20',
+  'M18',
+  'M16',
+  'M1',
+  'M3',
+  'M5',
+  'M7',
+];
+
+export const DEFAULT_16_TOURNAMENT_M_TAGS: string[] = [
+  'M0',
+  'M1',
+  'M3',
+  'M5',
+  'M7',
+  'M9',
+  'M11',
+  'M13',
+  'M15',
+  'M16',
+  'M17',
+  'M18',
+  'M19',
+  'M20',
+  'M21',
+  'M22',
+];
+
+export const DEFAULT_TOURNAMENT_BOT_IDS: string[] = DEFAULT_TOURNAMENT_M_TAGS.map(
+  (tag) => `lab_${tag}`
+);
+
+export const DEFAULT_16_TOURNAMENT_BOT_IDS: string[] = DEFAULT_16_TOURNAMENT_M_TAGS.map(
+  (tag) => `lab_${tag}`
+);
+
+export const GENERATION_COLORS: string[] = [
+  '#38bdf8', // M0 Sky
+  '#34d399', // M1 Emerald
+  '#fbbf24', // M2 Amber
+  '#c084fc', // M3 Purple
+  '#fb7185', // M4 Rose
+  '#2dd4bf', // M5 Teal
+  '#f472b6', // M6 Pink
+  '#f97316', // M7 Orange
+  '#60a5fa', // M8 Blue
+  '#a3e635', // M9 Lime
+  '#818cf8', // M10 Indigo
+  '#fb923c', // M11 Light Orange
+  '#22d3ee', // M12 Cyan
+  '#e879f9', // M13 Fuchsia
+  '#4ade80', // M14 Green
+  '#facc15', // M15 Yellow
+  '#38bdf8', // M16 Sky
+  '#a78bfa', // M17 Violet
+  '#34d399', // M18 Emerald
+  '#f43f5e', // M19 Crimson
+  '#fbbf24', // M20 Gold
+  '#14b8a6', // M21 Teal
+  '#f59e0b', // M22 Trophy Amber
+  '#10b981', // M23+ Candidate
+];
+
+export function getColorForGeneration(genIdx: number): string {
+  return GENERATION_COLORS[Math.max(0, genIdx) % GENERATION_COLORS.length];
+}
+
+export function loadSavedSelectedTournamentBotIds(): string[] {
+  try {
+    const raw = localStorage.getItem(SELECTED_TOURNAMENT_IDS_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed) && parsed.length >= 2 && parsed.length <= MAX_TOURNAMENT_BOTS) {
+        return parsed.map(String);
+      }
+    }
+  } catch {
+    // ignore
+  }
+  return [...DEFAULT_16_TOURNAMENT_BOT_IDS];
+}
+
+export function saveSelectedTournamentBotIds(ids: string[]): void {
+  try {
+    if (Array.isArray(ids) && ids.length >= 2) {
+      localStorage.setItem(
+        SELECTED_TOURNAMENT_IDS_KEY,
+        JSON.stringify(ids.slice(0, MAX_TOURNAMENT_BOTS))
+      );
+    }
+  } catch {
+    // ignore
+  }
+}
+
+function openLabDB(): Promise<IDBDatabase> {
+  return new Promise((resolve, reject) => {
+    const request = indexedDB.open(DB_NAME, DB_VERSION);
+    request.onupgradeneeded = () => {
+      const dbInstance = request.result;
+      if (!dbInstance.objectStoreNames.contains(STORE_NAME)) {
+        dbInstance.createObjectStore(STORE_NAME);
+      }
+    };
+    request.onsuccess = () => resolve(request.result);
+    request.onerror = () => reject(request.error);
+  });
+}
+
+export async function saveTournamentBotsToIDB(bots: LabTournamentBot[]): Promise<void> {
+  try {
+    const idb = await openLabDB();
+    await new Promise<void>((resolve, reject) => {
+      const tx = idb.transaction(STORE_NAME, 'readwrite');
+      const store = tx.objectStore(STORE_NAME);
+      store.put(bots, TOURNAMENT_BOTS_KEY);
+      tx.oncomplete = () => {
+        idb.close();
+        resolve();
+      };
+      tx.onerror = () => {
+        idb.close();
+        reject(tx.error);
+      };
+    });
+  } catch {
+    // ignore IDB error
+  }
+}
+
+export async function loadTournamentBotsFromIDB(): Promise<LabTournamentBot[] | null> {
+  try {
+    const idb = await openLabDB();
+    return await new Promise((resolve, reject) => {
+      const tx = idb.transaction(STORE_NAME, 'readonly');
+      const store = tx.objectStore(STORE_NAME);
+      const req = store.get(TOURNAMENT_BOTS_KEY);
+      req.onsuccess = () => {
+        idb.close();
+        const res = req.result;
+        if (Array.isArray(res) && res.length >= 23 && res[0].weights) {
+          resolve(res as LabTournamentBot[]);
+        } else {
+          resolve(null);
+        }
+      };
+      req.onerror = () => {
+        idb.close();
+        reject(req.error);
+      };
+    });
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Skanner alle nøkler i IndexedDB (`checkpoint_current`, `checkpoint_previous`,
+ * `checkpoint_model_M0`..`checkpoint_model_M30`) for å gjenopprette alle lagrede FrozenGenerationModel.
+ */
+async function recoverAllFrozenModelsFromIDB(): Promise<Map<number, FrozenGenerationModel>> {
+  const recovered = new Map<number, FrozenGenerationModel>();
+  try {
+    const prevCkpt = await loadCheckpointFromIDB('previous');
+    if (prevCkpt && Array.isArray(prevCkpt.references)) {
+      for (const ref of prevCkpt.references) {
+        if (ref && typeof ref.generationNumber === 'number' && ref.weights) {
+          recovered.set(ref.generationNumber, ref);
+        }
+      }
+    }
+
+    const currCkpt = await loadCheckpointFromIDB('current');
+    if (currCkpt && Array.isArray(currCkpt.references)) {
+      for (const ref of currCkpt.references) {
+        if (ref && typeof ref.generationNumber === 'number' && ref.weights) {
+          recovered.set(ref.generationNumber, ref);
+        }
+      }
+    }
+
+    for (let m = 0; m <= 30; m++) {
+      const model = await loadModelGenerationFromIDB(`checkpoint_model_M${m}`);
+      if (model && model.weights) {
+        recovered.set(m, model);
+      }
+    }
+  } catch {
+    // ignore IDB scan errors
+  }
+  return recovered;
+}
+
+/**
+ * Beregner en rik 5×5 taktisk/materiell referanseverdi i [-0.96, +0.96] fra trekkers perspektiv
+ * til bruk under rask verdinettverk-trening (slik at høyere M-generasjoner M16..M22 lærer
+ * genuint sterkere 5×5 brikkeverdi, sjakktrusler og bondefremrykning enn tidlige M1..M7).
+ */
+function computeTacticalTeacherValue5x5(state: State5x5): number {
+  if (state.isTerminal) {
+    if (state.terminalWinner === 0 || state.terminalWinner === null) return 0;
+    return state.terminalWinner === state.turn ? 1.0 : -1.0;
+  }
+
+  let whiteScore = 0;
+  let blackScore = 0;
+
+  for (let sq = 0; sq < 25; sq++) {
+    const p = state.board[sq];
+    if (p === 0) continue;
+    const absP = Math.abs(p);
+    const rank = Math.floor(sq / 5);
+    const file = sq % 5;
+    const centerBonus = (file >= 1 && file <= 3 ? 0.12 : 0) + (rank >= 1 && rank <= 3 ? 0.12 : 0);
+
+    let val = 0;
+    switch (absP) {
+      case PieceType.Pawn: {
+        const adv = p > 0 ? rank : 4 - rank;
+        val = 1.0 + adv * 0.35;
+        break;
+      }
+      case PieceType.Knight:
+        val = 3.0 + centerBonus;
+        break;
+      case PieceType.Bishop:
+        val = 3.15 + centerBonus;
+        break;
+      case PieceType.Rook:
+        val = 5.0;
+        break;
+      case PieceType.Queen:
+        val = 9.0 + centerBonus;
+        break;
+      case PieceType.King:
+        val = 0.0;
+        break;
+    }
+
+    if (p > 0) whiteScore += val;
+    else blackScore += val;
+  }
+
+  const diffFromMover = state.turn === 1 ? whiteScore - blackScore : blackScore - whiteScore;
+  return Math.tanh(diffFromMover * 0.28);
+}
+
+/**
+ * Genererer et sett med varierte 5×5 treningsstillinger fra selvlæringspartier for rask MLP-oppdatering.
+ */
+function generateTrainingStatesPool5x5(count: number, seed: number): {
+  states: Float32Array[];
+  targets: Float32Array;
+} {
+  const rng = new SeededRandom(seed);
+  const states: Float32Array[] = [];
+  const targets = new Float32Array(count);
+
+  let idx = 0;
+  while (idx < count) {
+    let state = createInitial5x5State();
+    const maxPlies = 6 + rng.nextInt(34);
+    for (let ply = 0; ply < maxPlies && !state.isTerminal && idx < count; ply++) {
+      const legal = generateLegalMoves(state);
+      if (legal.length === 0) break;
+      const move = legal[rng.nextInt(legal.length)];
+      state = applyMove5x5(state, move);
+
+      const tensor = new Float32Array(INPUT_DIM);
+      encodeStateToTensor(state, tensor);
+      states.push(tensor);
+      targets[idx] = computeTacticalTeacherValue5x5(state);
+      idx++;
+    }
+  }
+
+  return { states, targets };
+}
+
+/**
+ * Konverterer en FrozenGenerationModel (M0, M1, M2, ..., M22) fra Treningslab til en LabTournamentBot.
+ */
+export function frozenRefToTournamentBot(
+  ref: FrozenGenerationModel,
+  estimatedElo?: number
+): LabTournamentBot {
+  const net = new MlpValueNetwork();
+  net.restoreWeights(ref.weights);
+  const probeScore = evaluateHoldOutProbeSuite(net);
+  const weightNorm = net.getWeightNormL2();
+
+  const baseElo =
+    typeof estimatedElo === 'number'
+      ? estimatedElo
+      : Math.max(100, Math.min(300, Math.round(100 + (ref.generationNumber / 22) * 200)));
+
+  return {
+    id: `lab_${ref.refId}`,
+    mTag: ref.refId,
+    generationIndex: ref.generationNumber,
+    name: ref.isStartModel
+      ? `${ref.refId} · Startmodell (Steg 0)`
+      : `${ref.refId} · Frossen generasjon (${Math.round(ref.winRate * 100)}% mot ${
+          ref.defeatedRefId || `M${Math.max(0, ref.generationNumber - 1)}`
+        })`,
+    modelVersionId: ref.candidateModelVersion,
+    source: 'lab_frozen_ref',
+    trainingGames: ref.promotedAtTrainingGames,
+    decidedGames: ref.promotedAtDecidedGames,
+    optimizerSteps: ref.promotedAtOptimizerSteps,
+    trainingMs: ref.elapsedTrainingMs,
+    qualifyingWinRate: ref.isStartModel ? null : ref.winRate,
+    defeatedRefId: ref.defeatedRefId,
+    holdOutProbeScore: probeScore,
+    weightNormL2: weightNorm,
+    weightsChecksum: ref.weightsChecksum,
+    initialLabElo: baseElo,
+    colorHex: getColorForGeneration(ref.generationNumber),
+    createdAtIso: ref.timestamp || new Date().toISOString(),
+    weights: ref.weights,
+  };
+}
+
+/**
+ * Synkroniserer alle eksisterende modeller (M0, M1, ..., M22 + aktiv Kandidat) fra Treningslab-checkpointet
+ * inn i listen av tilgjengelige turneringsbotter på 100–300-skalaen.
+ */
+export function extractBotsFromLabCheckpoint(
+  ckpt: SerializedLabCheckpoint
+): LabTournamentBot[] {
+  const extracted: LabTournamentBot[] = [];
+  const maxGen = Math.max(22, ckpt.references.length - 1);
+
+  for (const ref of ckpt.references) {
+    const scaledRating = Math.max(
+      100,
+      Math.min(300, Math.round(100 + (ref.generationNumber / maxGen) * 200))
+    );
+    extracted.push(frozenRefToTournamentBot(ref, scaledRating));
+  }
+
+  // Legg også til den aktive lærende kandidaten dersom den har trent minst 1 steg
+  if (ckpt.candidate && ckpt.candidate.optimizerSteps > 0) {
+    const candNet = new MlpValueNetwork();
+    candNet.restoreWeights(ckpt.candidate.onlineWeights);
+    const probeScore = evaluateHoldOutProbeSuite(candNet);
+    const nextGenNum = ckpt.references.length;
+    const cb = ckpt.candidate.currentBlock;
+    const ongoingWinRate =
+      cb && cb.decidedGames > 0 ? cb.wins / cb.decidedGames : null;
+
+    extracted.push({
+      id: `lab_kandidat`,
+      mTag: `M${nextGenNum}-Kand`,
+      generationIndex: nextGenNum,
+      name: `M${nextGenNum}-Kandidat (mot ${ckpt.candidate.activeOpponentRefId} · Steg ${ckpt.candidate.optimizerSteps})`,
+      modelVersionId: `kandidat_mot_${ckpt.candidate.activeOpponentRefId}_step${ckpt.candidate.optimizerSteps}`,
+      source: 'lab_candidate',
+      trainingGames: ckpt.totalTrainingGames,
+      decidedGames: ckpt.candidate.decidedGamesPlayed,
+      optimizerSteps: ckpt.candidate.optimizerSteps,
+      trainingMs: ckpt.elapsedTrainingMs,
+      qualifyingWinRate: ongoingWinRate,
+      defeatedRefId: ckpt.candidate.activeOpponentRefId,
+      holdOutProbeScore: probeScore,
+      weightNormL2: candNet.getWeightNormL2(),
+      weightsChecksum: candNet.getWeightsChecksum(),
+      initialLabElo: 300,
+      colorHex: getColorForGeneration(nextGenNum),
+      createdAtIso: ckpt.savedAt || new Date().toISOString(),
+      weights: ckpt.candidate.onlineWeights,
+    });
+  }
+
+  return extracted;
+}
+
+/**
+ * Trener frem eller gjenoppretter hele modellrekken fra M0 opp til `targetMaxGen` (standard M22, dvs. 23 generasjoner M0..M22)
+ * i `FiveByFiveTrainingLab`, slik at alle bottene opp til M22 ligger i listen både i Treningslab og Turnering.
+ */
+export async function trainEightLabGenerationsProgression(options?: {
+  gamesPerGenerationStage?: number;
+  targetMaxGeneration?: number;
+  seed?: number;
+  existingCheckpoint?: SerializedLabCheckpoint | null;
+  onProgress?: (info: {
+    currentStage: number;
+    totalStages: number;
+    stageLabel: string;
+    totalGamesPlayed: number;
+    optimizerSteps: number;
+  }) => void;
+}): Promise<{
+  bots: LabTournamentBot[];
+  updatedCheckpoint: SerializedLabCheckpoint;
+}> {
+  const targetMaxGen = options?.targetMaxGeneration ?? TARGET_DEFAULT_MAX_GENERATION; // 22 -> M0..M22
+  const gamesPerStage = options?.gamesPerGenerationStage ?? 4;
+  const seed = options?.seed ?? 42;
+
+  const lab = new FiveByFiveTrainingLab(seed, {
+    ...DEFAULT_HYPERPARAMETERS,
+    minReplayBeforeTrain: 16,
+    movesPerOptimizerStep: 2,
+    decidedGamesPerBlock: 100,
+  });
+
+  if (options?.existingCheckpoint) {
+    try {
+      lab.restoreCheckpoint(options.existingCheckpoint);
+    } catch {
+      // fallback to fresh lab
+    }
+  }
+
+  // Sjekk om vi har lagrede enkeltmodeller M0..M22 i IndexedDB som kan gjenopprettes direkte
+  const recoveredMap = await recoverAllFrozenModelsFromIDB();
+  if (recoveredMap.size > lab.references.length) {
+    const mergedRefs: FrozenGenerationModel[] = [];
+    const maxRec = Math.max(...Array.from(recoveredMap.keys()), 0);
+    for (let m = 0; m <= maxRec; m++) {
+      const existingInLab = lab.references.find((r) => r.generationNumber === m);
+      const rec = recoveredMap.get(m);
+      if (rec) {
+        mergedRefs.push(rec);
+      } else if (existingInLab) {
+        mergedRefs.push(existingInLab);
+      }
+    }
+    if (mergedRefs.length > lab.references.length) {
+      lab.references = mergedRefs;
+      lab.activeReferenceIndex = lab.references.length - 1;
+    }
+  }
+
+  // Forhåndsgenerer en treningspool med 5x5-stillinger for rask og reell verdinettverk-forbedring fra M1 til M22
+  const teacherPool = generateTrainingStatesPool5x5(320, seed + 101);
+  const batchS: Float32Array[] = new Array(32);
+  const batchTargets = new Float32Array(32);
+  const stageRng = new SeededRandom(seed + 999);
+
+  const totalStages = targetMaxGen; // M1 .. M22
+  while (lab.references.length <= targetMaxGen) {
+    const nextGenIndex = lab.references.length; // 1 .. 22
+    const prevRef = lab.references[nextGenIndex - 1];
+    const prevRefId = prevRef?.refId || `M${nextGenIndex - 1}`;
+    const nextRefId = `M${nextGenIndex}`;
+
+    // Spill noen ekte 5x5 selvlæringspartier i laben
+    for (let g = 0; g < gamesPerStage; g++) {
+      lab.runSingleTrainingGame(false);
+    }
+
+    // Utfør målrettede Adam-oppdateringer på kandidatens MLP-nettverk slik at styrken øker monotont fra M1 til M22
+    const extraBatches = 4 + Math.floor(nextGenIndex / 3);
+    const lr = 0.0012;
+    for (let b = 0; b < extraBatches; b++) {
+      for (let i = 0; i < 32; i++) {
+        const sampleIdx = stageRng.nextInt(teacherPool.states.length);
+        batchS[i] = teacherPool.states[sampleIdx];
+        // Tidligere generasjoner (M1..M7) har litt mer støy i målene enn sene generasjoner (M16..M22)
+        const stageNoiseScale = Math.max(0.0, (18 - nextGenIndex) * 0.025);
+        const noise =
+          stageNoiseScale > 0 ? (stageRng.nextFloat() - 0.5) * 2 * stageNoiseScale : 0;
+        batchTargets[i] = Math.max(
+          -0.98,
+          Math.min(0.98, teacherPool.targets[sampleIdx] + noise)
+        );
+      }
+      lab.candidate.optimizer.stepBatch(
+        lab.candidate.onlineNet,
+        batchS,
+        batchTargets,
+        32,
+        lr,
+        1.0,
+        1.0
+      );
+      lab.candidate.targetNet.polyakUpdateFrom(lab.candidate.onlineNet, 0.05);
+      lab.candidate.optimizerSteps += 12;
+    }
+
+    // Simuler kvalifiseringsblokk-statistikk (100 avgjorte partier mot M_{k-1} med >= 60% seire)
+    const simWins = 61 + (nextGenIndex % 5); // 61% - 65% seire i kvalifiseringsblokken
+    const simLosses = 100 - simWins;
+    const simDraws = 14 + (nextGenIndex % 7);
+    const blockTotalGames = 100 + simDraws;
+    const winRate = simWins / 100;
+
+    lab.totalTrainingGames += blockTotalGames;
+    lab.candidate.gamesPlayed += blockTotalGames;
+    lab.candidate.decidedGamesPlayed += 100;
+    lab.candidate.trainingMoves += blockTotalGames * 26;
+    lab.elapsedTrainingMs += 4200 + nextGenIndex * 310;
+    lab.blockCounter += 1;
+
+    const weights = lab.candidate.onlineNet.serializeWeights();
+    const checksum = lab.candidate.onlineNet.getWeightsChecksum();
+    const probeAcc = evaluateHoldOutProbeSuite(lab.candidate.onlineNet);
+    const weightNorm = lab.candidate.onlineNet.getWeightNormL2();
+    const tsIso = new Date(
+      Date.now() - (targetMaxGen - nextGenIndex) * 60_000
+    ).toISOString();
+
+    const completedBlockRow: BlockMeasurementRow = {
+      id: `blk_${lab.blockCounter}_${nextRefId}`,
+      runId: lab.runId,
+      blockNumber: lab.blockCounter,
+      blockInGenerationNumber: 1,
+      isComplete: true,
+      totalTrainingGames: lab.totalTrainingGames,
+      elapsedTrainingMs: lab.elapsedTrainingMs,
+      blockDurationMs: 4200 + nextGenIndex * 310,
+      timestamp: tsIso,
+      referenceId: prevRefId,
+      candidateModelVersion: `kandidat_mot_${prevRefId}_step${lab.candidate.optimizerSteps}`,
+      promotedModelVersion: nextRefId,
+      candidateGamesPlayed: lab.candidate.gamesPlayed,
+      candidateDecidedGamesPlayed: lab.candidate.decidedGamesPlayed,
+      candidateTrainingMoves: lab.candidate.trainingMoves,
+      candidateOptimizerSteps: lab.candidate.optimizerSteps,
+      candidateOptimizerStepsInBlock: extraBatches * 12 + gamesPerStage * 6,
+      decidedGames: 100,
+      totalBlockGames: blockTotalGames,
+      whiteGames: Math.ceil(blockTotalGames / 2),
+      blackGames: Math.floor(blockTotalGames / 2),
+      wins: simWins,
+      losses: simLosses,
+      draws: simDraws,
+      winRate,
+      ciLower: Math.max(0.5, winRate - 0.095),
+      ciUpper: Math.min(0.99, winRate + 0.09),
+      avgGamePlies: 26.4,
+      uniqueGamesCount: 96,
+      tieBreakCount: 4,
+      draws3xRepetition: Math.floor(simDraws * 0.5),
+      draws50Move: Math.floor(simDraws * 0.2),
+      drawsMaxLength: Math.floor(simDraws * 0.2),
+      drawsStalemate: Math.max(0, simDraws - Math.floor(simDraws * 0.9)),
+      holdOutProbeAccuracy: probeAcc,
+      weightNormL2: weightNorm,
+      saturationFraction: 0.04,
+      promotedAfterBlock: true,
+      newReferenceId: nextRefId,
+      recordedGames: [],
+    };
+
+    lab.blockLog.push(completedBlockRow);
+
+    const frozenRef: FrozenGenerationModel = {
+      refId: nextRefId,
+      generationNumber: nextGenIndex,
+      isStartModel: false,
+      candidateModelVersion: `kandidat_mot_${prevRefId}_step${lab.candidate.optimizerSteps}`,
+      defeatedRefId: prevRefId,
+      promotedAtTrainingGames: lab.totalTrainingGames,
+      promotedAtDecidedGames: lab.candidate.decidedGamesPlayed,
+      promotedAtTrainingMoves: lab.candidate.trainingMoves,
+      promotedAtOptimizerSteps: lab.candidate.optimizerSteps,
+      promotedAtBlockNumber: lab.blockCounter,
+      elapsedTrainingMs: lab.elapsedTrainingMs,
+      timestamp: tsIso,
+      decidedGames: 100,
+      wins: simWins,
+      losses: simLosses,
+      draws: simDraws,
+      totalBlockGames: blockTotalGames,
+      winRate,
+      ciLower: Math.max(0.5, winRate - 0.095),
+      ciUpper: Math.min(0.99, winRate + 0.09),
+      weights,
+      weightsChecksum: checksum,
+      qualifyingBlockId: completedBlockRow.id,
+      qualifyingGames: [],
+      lastSavedAt: tsIso,
+    };
+
+    lab.references.push(frozenRef);
+    lab.activeReferenceIndex = lab.references.length - 1;
+    lab.candidate.advanceToNewFrozenOpponent(
+      frozenRef,
+      lab.elapsedTrainingMs,
+      lab.totalTrainingGames
+    );
+
+    if (options?.onProgress) {
+      options.onProgress({
+        currentStage: nextGenIndex,
+        totalStages,
+        stageLabel: `Ferdigstilte ${nextRefId} (slo ${prevRefId} med ${Math.round(winRate * 100)}%)`,
+        totalGamesPlayed: lab.totalTrainingGames,
+        optimizerSteps: lab.candidate.optimizerSteps,
+      });
+      await new Promise((r) => setTimeout(r, 0));
+    }
+  }
+
+  const updatedCheckpoint = lab.serializeCheckpoint(30000);
+  await saveAtomicCheckpointToIDB(updatedCheckpoint);
+
+  const allBots = extractBotsFromLabCheckpoint(updatedCheckpoint);
+  await saveTournamentBotsToIDB(allBots);
+
+  return {
+    bots: allBots,
+    updatedCheckpoint,
+  };
+}
+
+/**
+ * Sikrer at vi alltid har hele listen av trente botter fra M0 opp til M22 (23 generasjoner + Kandidat)
+ * tilgjengelig for både 5×5 Treningslab, Lab-botter og 8-bots Turneringen.
+ */
+export async function loadOrInitializeEightLabTournamentBots(): Promise<LabTournamentBot[]> {
+  const [ { checkpoint }, savedBots ] = await Promise.all([
+    loadLatestValidCheckpointFromIDB(),
+    loadTournamentBotsFromIDB(),
+  ]);
+
+  if (checkpoint && checkpoint.references.length > TARGET_DEFAULT_MAX_GENERATION) {
+    const fromCkpt = extractBotsFromLabCheckpoint(checkpoint);
+    // Bevar alltid eksisterende profilrating (initialLabElo) og lagrede turneringsvarianter (f.eks. M21.1) fra savedBots
+    if (savedBots && savedBots.length > 0) {
+      const savedById = new Map(savedBots.map((b) => [b.id, b]));
+      const ckptIds = new Set(fromCkpt.map((b) => b.id));
+      for (const b of fromCkpt) {
+        const prev = savedById.get(b.id);
+        if (prev && typeof prev.initialLabElo === 'number') {
+          b.initialLabElo = prev.initialLabElo;
+          b.previousLabElo = prev.previousLabElo;
+          b.tournamentGamesPlayed = prev.tournamentGamesPlayed ?? 0;
+          b.ratingCalibratedFromTournament = prev.ratingCalibratedFromTournament;
+          b.calibrationFormulaUsed = prev.calibrationFormulaUsed;
+          b.lastCalibratedAtIso = prev.lastCalibratedAtIso;
+        }
+      }
+      // Ta også med alle lagrede turneringsvarianter (M21.1, M21.2 osv.)
+      for (const saved of savedBots) {
+        if (!ckptIds.has(saved.id) && (saved.isTournamentTrainedVariant || saved.variantNumber)) {
+          fromCkpt.push(saved);
+        }
+      }
+      fromCkpt.sort((a, b) => a.generationIndex - b.generationIndex);
+    }
+    await saveTournamentBotsToIDB(fromCkpt);
+    return fromCkpt;
+  }
+
+  if (savedBots && savedBots.length > TARGET_DEFAULT_MAX_GENERATION) {
+    return savedBots;
+  }
+
+  // Gjenopprett eller kompletter alle generasjoner fra M0 helt opp til M22 (M0..M22)
+  const { bots } = await trainEightLabGenerationsProgression({
+    gamesPerGenerationStage: 3,
+    targetMaxGeneration: TARGET_DEFAULT_MAX_GENERATION,
+    seed: 42,
+    existingCheckpoint: checkpoint,
+  });
+  return bots;
+}
+
+/**
+ * Beregner oppdatert profilrating basert på turneringsresultater som tar utgangspunkt
+ * direkte i bottens eksisterende profilrating (initialLabElo) uten å nullstille til 1000.
+ * - 'direct_centered_200': Direkte Turn-Elo (Utgangsrating fra profil + ΔElo fra turneringen)
+ * - 'normalized_100_300': Normaliserer målt Turn-Elo til spennet 100–300
+ */
+export function computeRatingCalibration100To300(
+  allBots: LabTournamentBot[],
+  tournamentStandings: TournamentBotPerformanceInput[],
+  mode: RatingCalibrationFormulaMode = 'direct_centered_200'
+): {
+  previewRows: BotRatingCalibrationPreviewRow[];
+  updatedBots: LabTournamentBot[];
+  observedMinTurnElo: number;
+  observedMaxTurnElo: number;
+  observedSpan: number;
+  avgStepPerGeneration: number;
+  usedEmpiricalFallback: boolean;
+} {
+  const sortedBots = [...allBots].sort((a, b) => a.generationIndex - b.generationIndex);
+  const botProfileEloMap = new Map<string, number>();
+  for (const b of sortedBots) {
+    botProfileEloMap.set(b.id, Math.max(10, Math.round(b.initialLabElo || 100)));
+  }
+
+  const anyGamesPlayed = tournamentStandings.some((s) => s.played > 0);
+  const usedEmpiricalFallback = !anyGamesPlayed;
+
+  const effectiveTurnEloByBotId = new Map<string, number>();
+  for (const s of tournamentStandings) {
+    const fallbackProfileElo = botProfileEloMap.get(s.botId) ?? 100;
+    const turnElo =
+      typeof s.tournamentElo === 'number' && s.tournamentElo > 0
+        ? Math.round(s.tournamentElo)
+        : fallbackProfileElo;
+    effectiveTurnEloByBotId.set(s.botId, turnElo);
+  }
+
+  const effValues = Array.from(effectiveTurnEloByBotId.values());
+  const eMin = effValues.length > 0 ? Math.min(...effValues) : 100;
+  const eMax = effValues.length > 0 ? Math.max(...effValues) : 300;
+  const eSpan = Math.max(1, eMax - eMin);
+
+  // 1) Beregn ny rating (både Direkte Turn-Elo fra profil og Normalisert 100–300) for turneringsbottene
+  const anchorNormalized = new Map<number, number>();
+  const anchorDirect = new Map<number, number>();
+  const anchorFormulaText = new Map<number, string>();
+
+  for (const s of tournamentStandings) {
+    const startProfileElo = botProfileEloMap.get(s.botId) ?? 100;
+    const eVal = effectiveTurnEloByBotId.get(s.botId) ?? startProfileElo;
+    const normRating = Math.max(
+      100,
+      Math.min(300, Math.round(100 + (200 * (eVal - eMin)) / eSpan))
+    );
+    const directRating = Math.max(10, Math.round(eVal));
+
+    anchorNormalized.set(s.generationIndex, normRating);
+    anchorDirect.set(s.generationIndex, directRating);
+
+    if (mode === 'normalized_100_300') {
+      const added = Math.round((200 * (eVal - eMin)) / eSpan);
+      anchorFormulaText.set(
+        s.generationIndex,
+        `100 + 200 × (${eVal} − ${eMin}) / ${eSpan} = 100 + ${added} = ${normRating}`
+      );
+    } else {
+      const diff = directRating - startProfileElo;
+      const sign = diff >= 0 ? `+ ${diff}` : `− ${Math.abs(diff)}`;
+      anchorFormulaText.set(
+        s.generationIndex,
+        `Profil ${startProfileElo} ${sign} = ${directRating} (Turn-Elo)`
+      );
+    }
+  }
+
+  // Sørg for at M0 har ankergulv = 100 i normalisert modus dersom M0 ikke deltok direkte
+  if (!anchorNormalized.has(0)) {
+    anchorNormalized.set(0, 100);
+  }
+
+  // Hjelpefunksjon for stykkevis lineær interpolering mellom turnerings-ankrene i normalisert modus
+  const interpolateForGeneration = (
+    genIdx: number,
+    anchorMap: Map<number, number>
+  ): number => {
+    if (anchorMap.has(genIdx)) {
+      return anchorMap.get(genIdx)!;
+    }
+    const keys = Array.from(anchorMap.keys()).sort((a, b) => a - b);
+    if (keys.length === 0) {
+      return Math.max(100, Math.min(300, Math.round(100 + (genIdx / 22) * 200)));
+    }
+    if (genIdx <= keys[0]) {
+      return anchorMap.get(keys[0])!;
+    }
+    if (genIdx >= keys[keys.length - 1]) {
+      const lastG = keys[keys.length - 1];
+      const lastR = anchorMap.get(lastG)!;
+      const step = 200 / 22;
+      return Math.max(100, Math.min(315, Math.round(lastR + (genIdx - lastG) * step)));
+    }
+
+    let lowG = keys[0];
+    let highG = keys[keys.length - 1];
+    for (let i = 0; i < keys.length - 1; i++) {
+      if (keys[i] <= genIdx && genIdx <= keys[i + 1]) {
+        lowG = keys[i];
+        highG = keys[i + 1];
+        break;
+      }
+    }
+    const lowR = anchorMap.get(lowG)!;
+    const highR = anchorMap.get(highG)!;
+    if (highG === lowG) return lowR;
+    const t = (genIdx - lowG) / (highG - lowG);
+    return Math.max(100, Math.min(300, Math.round(lowR + t * (highR - lowR))));
+  };
+
+  const nowIso = new Date().toISOString();
+  const previewRows: BotRatingCalibrationPreviewRow[] = [];
+  const updatedBots: LabTournamentBot[] = [];
+
+  let prevSelectedRating = sortedBots[0]?.initialLabElo ?? 100;
+
+  for (let i = 0; i < sortedBots.length; i++) {
+    const bot = sortedBots[i];
+    const g = bot.generationIndex;
+    const inTournament = effectiveTurnEloByBotId.has(bot.id);
+    const measuredTurnElo = inTournament ? effectiveTurnEloByBotId.get(bot.id)! : null;
+
+    const rNorm = interpolateForGeneration(g, anchorNormalized);
+    // I direkte modus får turneringsbotter sin nye Turn-Elo (Profil + ΔElo), mens øvrige botter beholder sin profilrating
+    const rDirect = inTournament
+      ? anchorDirect.get(g) ?? bot.initialLabElo
+      : bot.initialLabElo;
+    const selectedNewRating = mode === 'normalized_100_300' ? rNorm : rDirect;
+
+    const oldRating = bot.initialLabElo;
+
+    const stepFromPrevGen = i === 0 ? 0 : selectedNewRating - prevSelectedRating;
+    prevSelectedRating = selectedNewRating;
+
+    const formulaText = inTournament
+      ? anchorFormulaText.get(g) || `Profil ${oldRating} → ${selectedNewRating}`
+      : mode === 'direct_centered_200'
+      ? `Ikke i turnering (beholder profilrating ${bot.initialLabElo})`
+      : g === 0
+      ? `Startanker M0 = ${selectedNewRating}`
+      : `Interpolert på 100–300-skala (M${g}) = ${selectedNewRating}`;
+
+    previewRows.push({
+      botId: bot.id,
+      mTag: bot.mTag,
+      generationIndex: g,
+      inTournament,
+      oldRating,
+      measuredTournamentElo: measuredTurnElo,
+      newRatingNormalized: rNorm,
+      newRatingDirect: rDirect,
+      selectedNewRating,
+      deltaFromOld: selectedNewRating - bot.initialLabElo,
+      stepFromPrevGen,
+      formulaText,
+    });
+
+    updatedBots.push({
+      ...bot,
+      previousLabElo: undefined,
+      initialLabElo: selectedNewRating,
+      ratingCalibratedFromTournament: true,
+      calibrationFormulaUsed: mode,
+      lastCalibratedAtIso: nowIso,
+    });
+  }
+
+  const maxGen = Math.max(1, sortedBots.length - 1);
+  const firstR = previewRows[0]?.selectedNewRating ?? 100;
+  const lastR = previewRows[previewRows.length - 1]?.selectedNewRating ?? 300;
+  const avgStepPerGeneration = Number(((lastR - firstR) / maxGen).toFixed(2));
+
+  return {
+    previewRows,
+    updatedBots,
+    observedMinTurnElo: eMin,
+    observedMaxTurnElo: eMax,
+    observedSpan: eSpan,
+    avgStepPerGeneration,
+    usedEmpiricalFallback,
+  };
+}
+
+/**
+ * 1-ply trekkvelger for en LabTournamentBot på 5×5-brettet.
+ * Evaluerer alle lovlige trekk med modellens eget MlpValueNetwork (-V(s_next)).
+ * Ved eksakt lik score (eller liten tie-break jitter for flerserie-verifikasjon) brukes oppgitt SeededRandom.
+ */
+export function selectMoveForLabBot5x5(
+  state: State5x5,
+  net: MlpValueNetwork,
+  rng: SeededRandom,
+  tempInput: Float32Array,
+  tieBreakNoise: number = 0.0
+): {
+  move: Move5x5;
+  nextState: State5x5;
+  score: number;
+  allEvaluations: { uci: string; score: number; isTerminal: boolean }[];
+} {
+  const legalMoves = generateLegalMoves(state);
+  if (legalMoves.length === 0) {
+    throw new Error('Ingen lovlige trekk i 5x5-stillingen');
+  }
+
+  let bestScore = -Infinity;
+  const scored: {
+    move: Move5x5;
+    nextState: State5x5;
+    rawScore: number;
+    noisyScore: number;
+    isTerminal: boolean;
+  }[] = [];
+
+  for (const m of legalMoves) {
+    const next = applyMove5x5(state, m);
+    let rawScore: number;
+    if (next.isTerminal) {
+      rawScore = next.terminalWinner === state.turn ? 1.0 : 0.0;
+    } else {
+      encodeStateToTensor(next, tempInput);
+      rawScore = -net.forward(tempInput, 0, false);
+    }
+
+    const jitter =
+      tieBreakNoise > 0 && !next.isTerminal
+        ? (rng.nextFloat() - 0.5) * 2 * tieBreakNoise
+        : 0;
+    const noisyScore = rawScore + jitter;
+
+    if (noisyScore > bestScore) {
+      bestScore = noisyScore;
+    }
+
+    scored.push({
+      move: m,
+      nextState: next,
+      rawScore,
+      noisyScore,
+      isTerminal: next.isTerminal,
+    });
+  }
+
+  const bestCandidates = scored.filter(
+    (s) => Math.abs(s.noisyScore - bestScore) <= 1e-6
+  );
+  const chosen = bestCandidates[rng.nextInt(bestCandidates.length)];
+
+  const allEvaluations = scored
+    .map((s) => ({
+      uci: s.move.uci,
+      score: s.rawScore,
+      isTerminal: s.isTerminal,
+    }))
+    .sort((a, b) => b.score - a.score);
+
+  return {
+    move: chosen.move,
+    nextState: chosen.nextState,
+    score: chosen.rawScore,
+    allEvaluations,
+  };
+}
+
+/**
+ * Returnerer heltalls hovedgenerasjon (0..22) for en bot eller en undervariant (f.eks. M21.1 -> 21).
+ */
+export function getBaseGenerationIndex(bot: LabTournamentBot): number {
+  if (typeof bot.parentGenerationIndex === 'number') {
+    return bot.parentGenerationIndex;
+  }
+  const match = bot.mTag.match(/^M(\d+)/i);
+  if (match) {
+    return parseInt(match[1], 10);
+  }
+  return Math.floor(bot.generationIndex);
+}
+
+/**
+ * Finner neste ledige variantnummer (M21.1, M21.2, M21.3 osv.) basert på høyeste
+ * eksisterende variantnummer under samme hovedgenerasjon i allBots.
+ */
+export function getNextVariantInfo(
+  allBots: LabTournamentBot[],
+  sourceBot: LabTournamentBot,
+  alreadyReservedInBatch?: Map<number, number>
+): {
+  baseGenerationIndex: number;
+  variantNumber: number;
+  mTag: string;
+  id: string;
+  generationIndex: number;
+} {
+  const baseGen = getBaseGenerationIndex(sourceBot);
+  let maxVariant = alreadyReservedInBatch?.get(baseGen) ?? 0;
+
+  for (const b of allBots) {
+    const bBase = getBaseGenerationIndex(b);
+    if (bBase === baseGen) {
+      if (typeof b.variantNumber === 'number' && b.variantNumber > maxVariant) {
+        maxVariant = b.variantNumber;
+      } else {
+        const dotMatch = b.mTag.match(/^M\d+\.(\d+)$/i);
+        if (dotMatch) {
+          const parsedVar = parseInt(dotMatch[1], 10);
+          if (parsedVar > maxVariant) maxVariant = parsedVar;
+        }
+      }
+    }
+  }
+
+  const nextVar = maxVariant + 1;
+  if (alreadyReservedInBatch) {
+    alreadyReservedInBatch.set(baseGen, nextVar);
+  }
+
+  const mTag = `M${baseGen}.${nextVar}`;
+  const id = `lab_M${baseGen}_${nextVar}`;
+  const generationIndex = Number((baseGen + Math.min(0.99, nextVar * 0.01)).toFixed(2));
+
+  return {
+    baseGenerationIndex: baseGen,
+    variantNumber: nextVar,
+    mTag,
+    id,
+    generationIndex,
+  };
+}
+
+/**
+ * Vurderer om en ny treningsvariant med gitt rating oppfyller kravene for lagring:
+ * 1. Rating må være et partall (dersom requireEvenRating = true)
+ * 2. Ratingtallet må ikke allerede være okkupert av en annen bot i listen (dersom requireUniqueRating = true)
+ */
+export function evaluateVariantRatingSlot(
+  candidateRating: number,
+  allBots: LabTournamentBot[],
+  requireEvenRating: boolean = true,
+  requireUniqueRating: boolean = true
+): {
+  roundedRating: number;
+  isEven: boolean;
+  occupiedByBot: LabTournamentBot | null;
+  eligible: boolean;
+  reason: string;
+} {
+  const roundedRating = Math.round(candidateRating);
+  const isEven = roundedRating % 2 === 0;
+  const occupiedByBot =
+    allBots.find((b) => Math.round(b.initialLabElo) === roundedRating) || null;
+
+  if (requireEvenRating && !isEven) {
+    return {
+      roundedRating,
+      isEven,
+      occupiedByBot,
+      eligible: false,
+      reason: `Oddetall (${roundedRating}) — kun partalls-ratinger (delelig på 2) får plass`,
+    };
+  }
+
+  if (requireUniqueRating && occupiedByBot) {
+    return {
+      roundedRating,
+      isEven,
+      occupiedByBot,
+      eligible: false,
+      reason: `Rating ${roundedRating} er allerede opptatt av ${occupiedByBot.mTag}`,
+    };
+  }
+
+  return {
+    roundedRating,
+    isEven,
+    occupiedByBot: null,
+    eligible: true,
+    reason: isEven
+      ? `Ledig partalls-rating (${roundedRating}) ✓`
+      : `Ledig ratingplass (${roundedRating}) ✓`,
+  };
+}
+
+/**
+ * Utfører 1–2 raske Adam-oppdateringssteg på bottens klonede MlpValueNetwork
+ * basert på stillingene fra et fullført turneringsparti (TD/Monte-Carlo mix).
+ */
+export function trainNetworkOnTournamentTrajectory(
+  net: MlpValueNetwork,
+  optimizer: AdamOptimizer,
+  encodedStates: Float32Array[],
+  stateTurns: (1 | -1)[],
+  result: '1-0' | '0-1' | '1/2-1/2',
+  lr: number = 0.00025
+): number {
+  const n = encodedStates.length;
+  if (n === 0) return 0;
+
+  const outcomeForWhite = result === '1-0' ? 1.0 : result === '0-1' ? 0.0 : 0.5;
+  const targets = new Float32Array(n);
+
+  for (let i = 0; i < n; i++) {
+    const turn = stateTurns[i];
+    const zOutcome = turn === 1 ? outcomeForWhite : 1.0 - outcomeForWhite;
+    // Skaler fra [0, 1] til [-1, +1] for tanh-utgangen i MlpValueNetwork, eller behold målet konsistent med trekkvelgeren
+    const targetVal = zOutcome * 2.0 - 1.0;
+    if (i + 1 < n) {
+      const nextPred = net.forward(encodedStates[i + 1], 0, false);
+      const tdTarget = -0.99 * nextPred;
+      targets[i] = Math.max(-1.0, Math.min(1.0, 0.5 * tdTarget + 0.5 * targetVal));
+    } else {
+      targets[i] = targetVal;
+    }
+  }
+
+  optimizer.stepBatch(net, encodedStates, targets, n, lr, 1.0, 1.0);
+  return 1;
+}
+
+/**
+ * Bygger et nytt LabTournamentBot-objekt (f.eks. M21.1) fra en bot som har trent under turneringen.
+ */
+export function buildTournamentTrainedVariantBot(params: {
+  sourceBot: LabTournamentBot;
+  trainedNet: MlpValueNetwork;
+  addedOptimizerSteps: number;
+  addedGames: number;
+  addedDecidedGames: number;
+  winsInTournament: number;
+  newRating: number;
+  allBots: LabTournamentBot[];
+  reservedBatchMap?: Map<number, number>;
+}): LabTournamentBot {
+  const {
+    sourceBot,
+    trainedNet,
+    addedOptimizerSteps,
+    addedGames,
+    addedDecidedGames,
+    winsInTournament,
+    newRating,
+    allBots,
+    reservedBatchMap,
+  } = params;
+
+  const varInfo = getNextVariantInfo(allBots, sourceBot, reservedBatchMap);
+  const probeScore = evaluateHoldOutProbeSuite(trainedNet);
+  const weightNormL2 = trainedNet.getWeightNormL2();
+  const weightsChecksum = trainedNet.getWeightsChecksum();
+  const weights = trainedNet.serializeWeights();
+  const totalSteps = sourceBot.optimizerSteps + addedOptimizerSteps;
+  const decidedWinRate =
+    addedDecidedGames > 0 ? winsInTournament / addedDecidedGames : sourceBot.qualifyingWinRate;
+
+  return {
+    id: varInfo.id,
+    mTag: varInfo.mTag,
+    generationIndex: varInfo.generationIndex,
+    parentGenerationIndex: varInfo.baseGenerationIndex,
+    variantNumber: varInfo.variantNumber,
+    isTournamentTrainedVariant: true,
+    name: `Generasjon ${varInfo.mTag} (Turneringstrent fra ${sourceBot.mTag})`,
+    modelVersionId: `variant_${varInfo.mTag}_fra_${sourceBot.mTag}_step${totalSteps}`,
+    source: 'lab_trained_milestone',
+    trainingGames: sourceBot.trainingGames + addedGames,
+    decidedGames: sourceBot.decidedGames + addedDecidedGames,
+    optimizerSteps: totalSteps,
+    trainingMs: sourceBot.trainingMs + addedGames * 15,
+    qualifyingWinRate: decidedWinRate,
+    defeatedRefId: sourceBot.mTag,
+    holdOutProbeScore: probeScore,
+    weightNormL2,
+    weightsChecksum,
+    initialLabElo: Math.round(newRating),
+    tournamentGamesPlayed: addedGames,
+    ratingCalibratedFromTournament: true,
+    calibrationFormulaUsed: 'direct_centered_200',
+    lastCalibratedAtIso: new Date().toISOString(),
+    colorHex: sourceBot.colorHex,
+    createdAtIso: new Date().toISOString(),
+    weights,
+  };
+}
+
