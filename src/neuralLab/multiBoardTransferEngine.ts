@@ -15,6 +15,7 @@ import {
   applyMove5x5,
   encodeStateToTensor,
   formatMove5x5,
+  isInsufficientMaterial,
 } from './fiveByFiveEngine';
 import { MlpValueNetwork } from './mlpNetwork';
 import { SeededRandom } from './prng';
@@ -143,7 +144,8 @@ export interface State6x6 {
     | 'stalemate'
     | 'threefold_repetition'
     | 'fifty_move_rule'
-    | 'max_length';
+    | 'max_length'
+    | 'insufficient_material';
   terminalWinner: PlayerColor | 0 | null;
 }
 
@@ -539,6 +541,10 @@ export function applyMove6x6(state: State6x6, move: Move6x6): State6x6 {
       tempNextState.terminationReason = 'stalemate';
       tempNextState.terminalWinner = 0;
     }
+  } else if (isInsufficientMaterial(nextBoard)) {
+    tempNextState.isTerminal = true;
+    tempNextState.terminationReason = 'insufficient_material';
+    tempNextState.terminalWinner = 0;
   } else if (newOcc >= 3) {
     tempNextState.isTerminal = true;
     tempNextState.terminationReason = 'threefold_repetition';

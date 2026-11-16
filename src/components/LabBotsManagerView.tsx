@@ -8,6 +8,7 @@ import {
   getBotFormatGames,
   formatBotDisplayTag,
   formatBotDepthTag,
+  buildDepthVariantBot,
   RATING_BOARD_FORMATS,
   RatingBoardFormat,
 } from '../neuralLab/labTournamentBots';
@@ -89,13 +90,15 @@ export const LabBotsManagerView: React.FC<LabBotsManagerViewProps> = ({
     }
 
     const extracted = extractBotsFromLabCheckpoint(checkpoint);
+    // Nøkkel = visningsmerket (M21-D0 / M21-D1), så D0 og D1 med samme M-nummer holdes adskilt.
     const prevByTag = new Map<string, LabTournamentBot>();
-    for (const b of labBots) prevByTag.set(b.mTag, b);
+    for (const b of labBots) prevByTag.set(formatBotDisplayTag(b), b);
 
     const byTag = new Map<string, LabTournamentBot>();
-    for (const b of labBots) byTag.set(b.mTag, b);
+    for (const b of labBots) byTag.set(formatBotDisplayTag(b), b);
     for (const b of extracted) {
-      const prev = prevByTag.get(b.mTag);
+      // Ekstraherte bots fra laboratoriet er D0 (mangler searchDepth).
+      const prev = prevByTag.get(formatBotDisplayTag(b));
       if (prev && typeof prev.initialLabElo === 'number') {
         b.initialLabElo = prev.initialLabElo;
         b.previousLabElo = prev.previousLabElo;
@@ -107,7 +110,7 @@ export const LabBotsManagerView: React.FC<LabBotsManagerViewProps> = ({
         b.ratingByFormat = prev.ratingByFormat;
         b.gamesByFormat = prev.gamesByFormat;
       }
-      byTag.set(b.mTag, b);
+      byTag.set(formatBotDisplayTag(b), b);
     }
 
     const merged = Array.from(byTag.values()).sort(
@@ -120,10 +123,43 @@ export const LabBotsManagerView: React.FC<LabBotsManagerViewProps> = ({
     );
   };
 
+  // Lager D1-versjon av en D0-bot: samme vekter, egen id, starter uten rating.
+  const handleCreateDepthVariant = async (source: LabTournamentBot, depth: number) => {
+    const variant = buildDepthVariantBot(source, depth);
+    if (labBots.some((b) => b.id === variant.id)) {
+      setStatusMessage(`${formatBotDisplayTag(variant)} finnes allerede.`);
+      return;
+    }
+    const next = [...labBots, variant];
+    try {
+      await saveTournamentBotsToIDB(next);
+    } catch (err) {
+      setStatusMessage(`Kunne ikke lagre ${formatBotDisplayTag(variant)}: ${String(err)}`);
+      return;
+    }
+    onUpdateLabBots(next, selectedTournamentBotIds);
+    setStatusMessage(`Laget ${formatBotDisplayTag(variant)}. Den starter uten rating («Ikke målt»).`);
+    setDetailBotId(variant.id);
+    window.scrollTo({ top: 0 });
+  };
+
   // Må ligge etter alle hooks i komponenten
   const detailBot = detailBotId ? labBots.find((b) => b.id === detailBotId) : undefined;
   if (detailBot) {
-    return <LabBotDetailView bot={detailBot} onBack={() => setDetailBotId(null)} />;
+    return (
+      <LabBotDetailView
+        bot={detailBot}
+        onBack={() => setDetailBotId(null)}
+        onCreateDepthVariant={(b, depth) => {
+          void handleCreateDepthVariant(b, depth);
+        }}
+        existingDepthVariant={labBots.find((b) => b.id === `${detailBot.id}__D1`)}
+        onOpenBot={(id) => {
+          setDetailBotId(id);
+          window.scrollTo({ top: 0 });
+        }}
+      />
+    );
   }
 
   return (

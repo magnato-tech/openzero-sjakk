@@ -1,0 +1,640 @@
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { Play, Swords } from 'lucide-react';
+import { MlpValueNetwork } from '../neuralLab/mlpNetwork';
+import type { SerializedMlpWeights } from '../neuralLab/mlpNetwork';
+import { SeededRandom } from '../neuralLab/prng';
+import { INPUT_DIM } from '../neuralLab/fiveByFiveEngine';
+import { LabTournamentBot, getBotSearchDepth } from '../neuralLab/labTournamentBots';
+import { playOneGame, defaultMaxPliesFor } from '../neuralLab/matchRunner';
+import type { GameBoardFormat, GameEndKind } from '../neuralLab/matchRunner';
+import { BotProfile } from '../types/bot';
+import { createZeroWeightsLike } from '../services/avaBots';
+
+interface DuelViewProps {
+  labBots: LabTournamentBot[];
+  userBots: BotProfile[];
+}
+
+interface Participant {
+  key: string;
+  label: string;
+  tag: string; // kort navn i resultatet, f.eks. M7 eller Zero v0.1
+  isKids: boolean;
+  weights: SerializedMlpWeights;
+  searchDepth: number; // native søkedybde (kun lab-botter); barnebotter er alltid D0
+}
+
+interface GameRec {
+  aWhite: boolean;
+  result: '1-0' | '0-1' | '1/2-1/2';
+  endKind: GameEndKind;
+  plies: number;
+  aScore: 0 | 0.5 | 1;
+}
+
+interface RunConfig {
+  aLabel: string;
+  bLabel: string;
+  aDepth: number;
+  bDepth: number;
+  board: GameBoardFormat;
+  maxPlies: number;
+  total: number;
+}
+
+const COUNT_PRESETS = [20, 50, 100, 200, 500];
+const MIN_GAMES = 2;
+const MAX_GAMES = 2000;
+const BATCH_MS = 40;
+const SEED_BASE = 70000;
+const TIE_BREAK_NOISE = 0.015;
+
+const END_LABELS: Record<GameEndKind, string> = {
+  checkmate: 'Sjakk matt',
+  stalemate: 'Patt',
+  threefold: 'Tre gjentakelser',
+  halfmove100: '100 halvtrekk uten bondetrekk eller slag',
+  max_plies: 'Maks lengde nådd',
+  insufficient: 'For lite materiell',
+  other_draw: 'Annen remis',
+};
+const END_KINDS: GameEndKind[] = [
+  'checkmate',
+  'stalemate',
+  'threefold',
+  'halfmove100',
+  'max_plies',
+  'insufficient',
+  'other_draw',
+];
+
+function scoreFor(aWhite: boolean, result: GameRec['result']): 0 | 0.5 | 1 {
+  if (result === '1/2-1/2') return 0.5;
+  const whiteWon = result === '1-0';
+  return whiteWon === aWhite ? 1 : 0;
+}
+
+function clampP(p: number, n: number): number {
+  const lo = 0.5 / n;
+  const hi = 1 - 0.5 / n;
+  return Math.min(hi, Math.max(lo, p));
+}
+
+function diffFromScore(p: number): number {
+  return -400 * Math.log10(1 / p - 1);
+}
+
+function tally(list: GameRec[]) {
+  let w = 0;
+  let d = 0;
+  let l = 0;
+  for (const g of list) {
+    if (g.aScore === 1) w++;
+    else if (g.aScore === 0.5) d++;
+    else l++;
+  }
+  const n = list.length;
+  const pts = w + 0.5 * d;
+  return { n, w, d, l, pts, score: n > 0 ? pts / n : null };
+}
+
+/** Anslått ratingforskjell fra denne duellen (95 % intervall fra standardfeil på scoren). */
+function ratingEstimate(list: GameRec[]) {
+  const n = list.length;
+  if (n === 0) return null;
+  const mean = list.reduce((s, g) => s + g.aScore, 0) / n;
+  const meanSq = list.reduce((s, g) => s + g.aScore * g.aScore, 0) / n;
+  const variance = Math.max(0, meanSq - mean * mean);
+  const se = Math.sqrt(variance / n);
+  const p = clampP(mean, n);
+  const pLow = clampP(mean - 1.96 * se, n);
+  const pHigh = clampP(mean + 1.96 * se, n);
+  return {
+    diff: diffFromScore(p),
+    low: diffFromScore(pLow),
+    high: diffFromScore(pHigh),
+  };
+}
+
+function signed(x: number): string {
+  const r = Math.round(x);
+  if (r === 0) return '0';
+  return (r > 0 ? '+' : '−') + Math.abs(r);
+}
+
+function formatSeconds(ms: number): string {
+  const s = Math.max(0, Math.round(ms / 1000));
+  const m = Math.floor(s / 60);
+  const rest = s % 60;
+  return m > 0 ? `${m} min ${rest} s` : `${rest} s`;
+}
+
+const Pill: React.FC<{
+  active: boolean;
+  disabled?: boolean;
+  onClick: () => void;
+  title?: string;
+  children: React.ReactNode;
+}> = ({ active, disabled, onClick, title, children }) => (
+  <button
+    type="button"
+    disabled={disabled}
+    title={title}
+    onClick={onClick}
+    className={`px-3 py-1.5 rounded-lg text-xs font-semibold border transition-all ${
+      active
+        ? 'bg-amber-400 border-amber-300 text-slate-950 font-bold shadow-sm'
+        : 'bg-slate-800 border-slate-700 text-slate-300 hover:text-white'
+    } ${disabled ? 'opacity-40 cursor-not-allowed' : 'cursor-pointer'}`}
+  >
+    {children}
+  </button>
+);
+
+export const DuelView: React.FC<DuelViewProps> = ({ labBots, userBots }) => {
+  const labSorted = useMemo(
+    () => [...labBots].sort((x, y) => x.generationIndex - y.generationIndex),
+    [labBots]
+  );
+
+  const participants = useMemo<Participant[]>(() => {
+    const list: Participant[] = labSorted.map((b) => ({
+      key: `lab:${b.id}`,
+      label: `${b.mTag} ${b.name}`,
+      tag: b.mTag,
+      isKids: false,
+      weights: b.weights,
+      searchDepth: getBotSearchDepth(b),
+    }));
+    if (labSorted.length > 0) {
+      // Barnebotter har ingen hjerne: nullvekter, D0 (samme som turneringen)
+      const zero = createZeroWeightsLike(labSorted[0].weights);
+      for (const ub of userBots) {
+        list.push({
+          key: `kids:${ub.id}`,
+          label: `★ ${ub.name}`,
+          tag: ub.name,
+          isKids: true,
+          weights: zero,
+          searchDepth: 0,
+        });
+      }
+    }
+    return list;
+  }, [labSorted, userBots]);
+
+  const netByKey = useMemo(() => {
+    const map = new Map<string, MlpValueNetwork>();
+    for (const p of participants) {
+      const net = new MlpValueNetwork();
+      net.restoreWeights(p.weights);
+      map.set(p.key, net);
+    }
+    return map;
+  }, [participants]);
+
+  const defaultAKey = labSorted[0] ? `lab:${labSorted[0].id}` : participants[0]?.key ?? '';
+  const defaultBKey = labSorted[labSorted.length - 1]
+    ? `lab:${labSorted[labSorted.length - 1].id}`
+    : participants[0]?.key ?? '';
+
+  // Konfigurasjon
+  const [board, setBoard] = useState<GameBoardFormat>('5x5');
+  const [countInput, setCountInput] = useState<number>(100);
+  const [aKeyPick, setAKeyPick] = useState<string | null>(null);
+  const [bKeyPick, setBKeyPick] = useState<string | null>(null);
+  // null = bruk standard for botten (D1 hvis native søkedybde er 1)
+  const [aDepthPick, setADepthPick] = useState<number | null>(null);
+  const [bDepthPick, setBDepthPick] = useState<number | null>(null);
+
+  // Kjøring
+  const [running, setRunning] = useState<boolean>(false);
+  const [games, setGames] = useState<GameRec[]>([]);
+  const [runConfig, setRunConfig] = useState<RunConfig | null>(null);
+  const [startedAt, setStartedAt] = useState<number>(0);
+  const [endedAt, setEndedAt] = useState<number | null>(null);
+  const [now, setNow] = useState<number>(() => Date.now());
+  const stopRef = useRef<boolean>(false);
+
+  useEffect(() => {
+    return () => {
+      stopRef.current = true;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!running) return;
+    const h = window.setInterval(() => setNow(Date.now()), 500);
+    return () => window.clearInterval(h);
+  }, [running]);
+
+  const aP = participants.find((p) => p.key === (aKeyPick ?? defaultAKey)) ?? participants[0];
+  const bP = participants.find((p) => p.key === (bKeyPick ?? defaultBKey)) ?? participants[0];
+
+  // D1 kun på 5×5 og kun for lab-botter. Ellers D0.
+  const depthAllowed = (p: Participant | undefined) => !!p && !p.isKids && board === '5x5';
+  const effDepth = (p: Participant | undefined, pick: number | null): number => {
+    if (!p || !depthAllowed(p)) return 0;
+    return pick ?? (p.searchDepth === 1 ? 1 : 0);
+  };
+  const aD = effDepth(aP, aDepthPick);
+  const bD = effDepth(bP, bDepthPick);
+
+  const rawCount = Number.isFinite(countInput) ? Math.round(countInput) : MIN_GAMES;
+  const clampedCount = Math.min(MAX_GAMES, Math.max(MIN_GAMES, rawCount));
+  const total = clampedCount % 2 === 1 ? clampedCount + 1 : clampedCount;
+  const half = total / 2;
+
+  const maxPliesForBoard = defaultMaxPliesFor(board);
+  const canStart = !running && !!aP && !!bP && participants.length > 0;
+
+  function startDuel() {
+    if (!canStart || !aP || !bP) return;
+    const aNet = netByKey.get(aP.key);
+    const bNet = netByKey.get(bP.key);
+    if (!aNet || !bNet) return;
+
+    const cfg: RunConfig = {
+      aLabel: aP.tag,
+      bLabel: bP.tag,
+      aDepth: aD,
+      bDepth: bD,
+      board,
+      maxPlies: maxPliesForBoard,
+      total,
+    };
+    stopRef.current = false;
+    const t0 = Date.now();
+    setRunConfig(cfg);
+    setGames([]);
+    setStartedAt(t0);
+    setNow(t0);
+    setEndedAt(null);
+    setRunning(true);
+
+    const tempInput = new Float32Array(INPUT_DIM);
+    const runGames = async () => {
+      let i = 0;
+      while (i < total && !stopRef.current) {
+        const batch: GameRec[] = [];
+        const batchStart = performance.now();
+        while (i < total && !stopRef.current && performance.now() - batchStart < BATCH_MS) {
+          const aWhite = i % 2 === 0;
+          const res = playOneGame({
+            board,
+            whiteNet: aWhite ? aNet : bNet,
+            blackNet: aWhite ? bNet : aNet,
+            whiteDepth: aWhite ? aD : bD,
+            blackDepth: aWhite ? bD : aD,
+            rng: new SeededRandom(SEED_BASE + i * 97),
+            tempInput,
+            tieBreakNoise: TIE_BREAK_NOISE,
+            maxPlies: maxPliesForBoard,
+            recordMoves: false,
+          });
+          batch.push({
+            aWhite,
+            result: res.result,
+            endKind: res.endKind,
+            plies: res.plies,
+            aScore: scoreFor(aWhite, res.result),
+          });
+          i++;
+        }
+        if (batch.length > 0) {
+          setGames((prev) => [...prev, ...batch]);
+        }
+        await new Promise<void>((resolve) => setTimeout(resolve, 0));
+      }
+      setRunning(false);
+      setEndedAt(Date.now());
+    };
+    void runGames();
+  }
+
+  function stopDuel() {
+    stopRef.current = true;
+  }
+
+  const stats = useMemo(
+    () => ({
+      total: tally(games),
+      white: tally(games.filter((g) => g.aWhite)),
+      black: tally(games.filter((g) => !g.aWhite)),
+    }),
+    [games]
+  );
+
+  const estimate = useMemo(() => ratingEstimate(games), [games]);
+
+  const endCounts = useMemo(() => {
+    const counts: Record<GameEndKind, number> = {
+      checkmate: 0,
+      stalemate: 0,
+      threefold: 0,
+      halfmove100: 0,
+      max_plies: 0,
+      insufficient: 0,
+      other_draw: 0,
+    };
+    for (const g of games) counts[g.endKind]++;
+    return counts;
+  }, [games]);
+
+  const avgPlies = useMemo(
+    () => (games.length > 0 ? games.reduce((s, g) => s + g.plies, 0) / games.length : null),
+    [games]
+  );
+
+  const elapsedMs = startedAt > 0 ? (endedAt ?? now) - startedAt : 0;
+  const played = games.length;
+  const runTotal = runConfig?.total ?? total;
+  const etaMs =
+    running && played > 0 ? ((runTotal - played) * elapsedMs) / played : null;
+
+  const boardOptions: { id: GameBoardFormat | '7x7'; label: string; enabled: boolean }[] = [
+    { id: '5x5', label: '5×5', enabled: true },
+    { id: '6x6', label: '6×6', enabled: true },
+    { id: '8x8', label: '8×8', enabled: true },
+    { id: '7x7', label: '7×7 (kommer senere)', enabled: false },
+  ];
+
+  const renderBotCard = (
+    title: string,
+    p: Participant | undefined,
+    pick: number | null,
+    setKey: (k: string) => void,
+    setPick: (d: number | null) => void,
+    effective: number
+  ) => {
+    const d1Disabled = !depthAllowed(p);
+    const note = !p
+      ? null
+      : p.isKids
+      ? 'Barnebotter er alltid D0.'
+      : board !== '5x5'
+      ? 'D1 finnes foreløpig bare på 5×5.'
+      : null;
+    return (
+      <div className="rounded-xl bg-slate-950/60 border border-slate-800 p-3 space-y-2">
+        <div className="text-[11px] uppercase tracking-wider text-slate-400 font-semibold">{title}</div>
+        <select
+          value={p?.key ?? ''}
+          disabled={running}
+          onChange={(e) => {
+            setKey(e.target.value);
+            setPick(null);
+          }}
+          className="w-full bg-slate-900 border border-slate-700 rounded-lg px-2 py-1.5 text-sm text-slate-100 disabled:opacity-50"
+        >
+          {participants.map((opt) => (
+            <option key={opt.key} value={opt.key}>
+              {opt.label}
+            </option>
+          ))}
+        </select>
+        <div className="flex items-center gap-2">
+          <span className="text-xs text-slate-400 font-mono">Søkedybde:</span>
+          <Pill
+            active={effective === 0}
+            disabled={running}
+            onClick={() => setPick(0)}
+          >
+            D0
+          </Pill>
+          <Pill
+            active={effective === 1}
+            disabled={running || d1Disabled}
+            title={d1Disabled ? note ?? undefined : undefined}
+            onClick={() => setPick(1)}
+          >
+            D1
+          </Pill>
+        </div>
+        {note && <p className="text-[11px] text-slate-500">{note}</p>}
+      </div>
+    );
+  };
+
+  return (
+    <div className="max-w-4xl mx-auto px-4 sm:px-6 py-6 space-y-5 text-slate-200">
+      <header className="space-y-1">
+        <h1 className="text-2xl font-bold text-white tracking-tight flex items-center gap-2">
+          <Swords className="w-6 h-6 text-amber-400" />
+          Duell
+        </h1>
+        <p className="text-sm text-slate-400">
+          Sett to botter mot hverandre med fryste hjerner. Duellen endrer ingen rating og lagrer ingenting.
+        </p>
+      </header>
+
+      {labBots.length === 0 && (
+        <div className="rounded-2xl bg-slate-900 border border-slate-800 p-4 text-sm text-slate-400">
+          Ingen lab-botter er lastet ennå.
+        </div>
+      )}
+
+      {/* Konfigurasjon */}
+      <section className="rounded-2xl bg-slate-900 border border-slate-800 p-4 sm:p-5 space-y-5">
+        <h2 className="text-sm font-bold text-white uppercase tracking-wider">Konfigurasjon</h2>
+
+        <div className="space-y-2">
+          <div className="text-xs text-slate-400 font-semibold">Brett</div>
+          <div className="flex flex-wrap gap-2">
+            {boardOptions.map((opt) => (
+              <Pill
+                key={opt.id}
+                active={board === opt.id}
+                disabled={running || !opt.enabled}
+                title={opt.enabled ? undefined : 'Kommer senere'}
+                onClick={() => {
+                  if (opt.enabled) setBoard(opt.id as GameBoardFormat);
+                }}
+              >
+                {opt.label}
+              </Pill>
+            ))}
+          </div>
+        </div>
+
+        <div className="space-y-2">
+          <div className="text-xs text-slate-400 font-semibold">Antall partier</div>
+          <div className="flex flex-wrap items-center gap-2">
+            {COUNT_PRESETS.map((n) => (
+              <Pill key={n} active={clampedCount === n} disabled={running} onClick={() => setCountInput(n)}>
+                {n}
+              </Pill>
+            ))}
+            <input
+              type="number"
+              min={MIN_GAMES}
+              max={MAX_GAMES}
+              value={countInput}
+              disabled={running}
+              onChange={(e) => setCountInput(Number(e.target.value))}
+              className="w-24 bg-slate-950 border border-slate-700 rounded-lg px-2 py-1.5 text-sm font-mono text-slate-100 disabled:opacity-50"
+            />
+          </div>
+          <p className="text-xs text-slate-500 font-mono">
+            = {half} med A som hvit og {half} med A som svart ({total} partier totalt)
+          </p>
+        </div>
+
+        <div className="space-y-2">
+          <div className="text-xs text-slate-400 font-semibold">Partilengde</div>
+          <p className="text-sm text-slate-300 font-mono">
+            Partilengde: maks {maxPliesForBoard} halvtrekk (standard for brettet)
+          </p>
+        </div>
+
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+          {renderBotCard(
+            'Bot A',
+            aP,
+            aDepthPick,
+            setAKeyPick,
+            setADepthPick,
+            aD
+          )}
+          {renderBotCard(
+            'Bot B',
+            bP,
+            bDepthPick,
+            setBKeyPick,
+            setBDepthPick,
+            bD
+          )}
+        </div>
+
+        <div className="flex flex-wrap gap-2">
+          <button
+            type="button"
+            onClick={startDuel}
+            disabled={!canStart}
+            className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-amber-400 hover:bg-amber-300 text-slate-950 text-sm font-bold disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer"
+          >
+            <Play className="w-4 h-4" />
+            Start duell
+          </button>
+          {running && (
+            <button
+              type="button"
+              onClick={stopDuel}
+              className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-rose-500/80 hover:bg-rose-500 text-white text-sm font-bold cursor-pointer"
+            >
+              Stopp
+            </button>
+          )}
+        </div>
+      </section>
+
+      {/* Resultat */}
+      <section className="rounded-2xl bg-slate-900 border border-slate-800 p-4 sm:p-5 space-y-5">
+        <h2 className="text-sm font-bold text-white uppercase tracking-wider">Resultat</h2>
+
+        {runConfig ? (
+          <>
+            <div className="space-y-1">
+              <div className="text-base font-semibold text-white">
+                {`${runConfig.aLabel}-D${runConfig.aDepth} mot ${runConfig.bLabel}-D${runConfig.bDepth} · ${runConfig.board} · ${runConfig.total} partier · maks ${runConfig.maxPlies} halvtrekk`}
+              </div>
+              <div className="flex flex-wrap gap-x-4 gap-y-1 text-xs font-mono text-slate-400">
+                <span>
+                  {played} / {runTotal} partier
+                </span>
+                <span>Brukt tid: {formatSeconds(elapsedMs)}</span>
+                {running && etaMs !== null && <span>Anslått tid igjen: {formatSeconds(etaMs)}</span>}
+                {!running && endedAt !== null && played < runTotal && (
+                  <span className="text-amber-300">Stoppet etter {played} partier</span>
+                )}
+              </div>
+              <div className="h-2 rounded-full bg-slate-800 overflow-hidden">
+                <div
+                  className="h-full bg-emerald-400 transition-all"
+                  style={{ width: `${runTotal > 0 ? Math.round((played / runTotal) * 100) : 0}%` }}
+                />
+              </div>
+            </div>
+
+            <div className="overflow-x-auto">
+              <table className="w-full text-sm font-mono">
+                <thead>
+                  <tr className="text-left text-xs text-slate-400 border-b border-slate-800">
+                    <th className="py-2 pr-3 font-semibold">A</th>
+                    <th className="py-2 px-2 text-right font-semibold">Seire</th>
+                    <th className="py-2 px-2 text-right font-semibold">Remis</th>
+                    <th className="py-2 px-2 text-right font-semibold">Tap</th>
+                    <th className="py-2 px-2 text-right font-semibold">Poeng</th>
+                    <th className="py-2 pl-2 text-right font-semibold">Score %</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {(
+                    [
+                      ['Totalt', stats.total],
+                      ['A som hvit', stats.white],
+                      ['A som svart', stats.black],
+                    ] as const
+                  ).map(([label, t]) => (
+                    <tr key={label} className="border-b border-slate-800/60">
+                      <td className="py-2 pr-3 text-slate-200">{label}</td>
+                      <td className="py-2 px-2 text-right text-emerald-300">{t.w}</td>
+                      <td className="py-2 px-2 text-right text-sky-300">{t.d}</td>
+                      <td className="py-2 px-2 text-right text-rose-300">{t.l}</td>
+                      <td className="py-2 px-2 text-right">{t.pts.toLocaleString('nb-NO', { maximumFractionDigits: 1 })}</td>
+                      <td className="py-2 pl-2 text-right">
+                        {t.score === null ? '–' : `${(t.score * 100).toLocaleString('nb-NO', { maximumFractionDigits: 1 })} %`}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+
+            <div className="rounded-xl bg-slate-950/60 border border-slate-800 p-3 space-y-1">
+              <div className="text-[11px] uppercase tracking-wider text-slate-400 font-semibold">
+                Anslått ratingforskjell
+              </div>
+              {estimate ? (
+                <p className="text-sm text-white">
+                  {`${runConfig.aLabel}-D${runConfig.aDepth} er cirka ${Math.abs(Math.round(estimate.diff))} ratingpoeng ${
+                    Math.round(estimate.diff) >= 0 ? 'sterkere' : 'svakere'
+                  } (95 %: ${signed(estimate.low)} til ${signed(estimate.high)})`}
+                </p>
+              ) : (
+                <p className="text-sm text-slate-500">Ingen partier spilt ennå.</p>
+              )}
+              <p className="text-[11px] text-slate-500">
+                Ratingforskjellen er et anslag fra denne duellen og endrer ikke rating i tabellene.
+              </p>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div className="rounded-xl bg-slate-950/60 border border-slate-800 p-3 space-y-1.5">
+                <div className="text-[11px] uppercase tracking-wider text-slate-400 font-semibold">
+                  Slik endte partiene
+                </div>
+                {END_KINDS.map((k) => (
+                  <div key={k} className="flex justify-between text-sm">
+                    <span className="text-slate-300">{END_LABELS[k]}</span>
+                    <span className="font-mono text-slate-100">{endCounts[k]}</span>
+                  </div>
+                ))}
+              </div>
+              <div className="rounded-xl bg-slate-950/60 border border-slate-800 p-3 space-y-1.5">
+                <div className="text-[11px] uppercase tracking-wider text-slate-400 font-semibold">
+                  Gjennomsnittlig partilengde
+                </div>
+                <div className="text-sm font-mono text-slate-100">
+                  {avgPlies === null ? '–' : `${avgPlies.toLocaleString('nb-NO', { maximumFractionDigits: 1 })} halvtrekk`}
+                </div>
+              </div>
+            </div>
+          </>
+        ) : (
+          <p className="text-sm text-slate-400">Ingen duell kjørt ennå. Velg botter og trykk «Start duell».</p>
+        )}
+      </section>
+    </div>
+  );
+};

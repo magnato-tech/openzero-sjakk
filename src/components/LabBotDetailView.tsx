@@ -27,6 +27,12 @@ import {
 interface LabBotDetailViewProps {
   bot: LabTournamentBot;
   onBack: () => void;
+  /** Lager en D1-versjon av en D0-bot. Valgfri: uten prop vises ingen knapp. */
+  onCreateDepthVariant?: (bot: LabTournamentBot, depth: number) => void;
+  /** Eksisterende D1-versjon av denne D0-botten, hvis den finnes. */
+  existingDepthVariant?: LabTournamentBot;
+  /** Åpner en annen bot (brukes for å gå til D1-versjonen). */
+  onOpenBot?: (id: string) => void;
 }
 
 const FORMAT_LABEL: Record<RatingBoardFormat, string> = {
@@ -465,7 +471,21 @@ const StartPosition: React.FC<{ value: number | null }> = ({ value }) => {
 
 // ---------- Hovedkomponent ----------
 
-export const LabBotDetailView: React.FC<LabBotDetailViewProps> = ({ bot, onBack }) => {
+export const LabBotDetailView: React.FC<LabBotDetailViewProps> = ({
+  bot,
+  onBack,
+  onCreateDepthVariant,
+  existingDepthVariant,
+  onOpenBot,
+}) => {
+  const handleCreateDepthVariant = () => {
+    if (!onCreateDepthVariant) return;
+    const ok = window.confirm(
+      `Lage ${bot.mTag}-D1? Den får samme hjerne (vekter) som ${bot.mTag}-D0, ser ett halvtrekk lenger, og starter uten rating («Ikke målt»). ${bot.mTag}-D0 endres ikke.`
+    );
+    if (ok) onCreateDepthVariant(bot, 1);
+  };
+
   const analysis = React.useMemo(() => {
     const params = bot.weights?.params;
     if (!params || params.length !== TOTAL_PARAMS) return null;
@@ -528,6 +548,27 @@ export const LabBotDetailView: React.FC<LabBotDetailViewProps> = ({ bot, onBack 
               gi, og velger trekket der motpartens beste svar gjør minst skade. D-tallet er en del av
               botten: samme hjerne med en annen D er en egen bot med egen rating.
             </p>
+            {getBotSearchDepth(bot) === 0 && onCreateDepthVariant && (
+              <div className="mt-3">
+                {existingDepthVariant ? (
+                  <button
+                    type="button"
+                    onClick={() => onOpenBot?.(existingDepthVariant.id)}
+                    className="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-xs font-semibold text-slate-200 transition-colors cursor-pointer"
+                  >
+                    Åpne {formatBotDisplayTag(existingDepthVariant)}
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={handleCreateDepthVariant}
+                    className="px-3 py-1.5 rounded-lg bg-sky-500 hover:bg-sky-400 text-xs font-bold text-slate-950 transition-colors cursor-pointer"
+                  >
+                    Lag D1-versjon
+                  </button>
+                )}
+              </div>
+            )}
           </div>
           <InfoTile label="Modellversjon" value={bot.modelVersionId} mono />
           <InfoTile label="Type" value={typeLabel} />

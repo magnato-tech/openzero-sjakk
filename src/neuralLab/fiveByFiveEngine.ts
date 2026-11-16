@@ -47,7 +47,8 @@ export type TerminalReason =
   | 'hundred_halfmove_rule'
   | 'fifty_move_rule'
   | 'max_ply_200'
-  | 'max_length';
+  | 'max_length'
+  | 'insufficient_material';
 
 export interface Move5x5 {
   from: number; // 0..24
@@ -140,6 +141,26 @@ export function computePositionKey(board: Int8Array, turn: PlayerColor): string 
     s += v >= 0 ? `+${v}` : `${v}`;
   }
   return s;
+}
+
+/**
+ * For lite materiell til å sette matt (vanlig sjakkregel): bare to konger, eller konge og
+ * én løper eller springer mot konge. Ingen bønder, tårn eller dronninger på brettet.
+ * Virker for alle brettstørrelser med samme brikkekoder (5×5 og 6×6).
+ */
+export function isInsufficientMaterial(board: ArrayLike<number>): boolean {
+  let minors = 0;
+  for (let i = 0; i < board.length; i++) {
+    const p = Math.abs(board[i]);
+    if (p === PIECE_NONE || p === PIECE_KING) continue;
+    if (p === PIECE_BISHOP || p === PIECE_KNIGHT) {
+      minors++;
+      if (minors > 1) return false;
+      continue;
+    }
+    return false; // bonde, tårn eller dronning
+  }
+  return true;
 }
 
 export function createInitial5x5State(): FiveByFiveState {
@@ -608,6 +629,11 @@ export function applyMove5x5(state: FiveByFiveState, move: Move5x5): FiveByFiveS
       outcomeForSideToMove = 0.0;
       winner = 0;
     }
+  } else if (isInsufficientMaterial(nextBoard)) {
+    isTerminal = true;
+    terminalReason = 'insufficient_material';
+    outcomeForSideToMove = 0.0;
+    winner = 0;
   } else if (newOcc >= 3) {
     isTerminal = true;
     terminalReason = 'threefold_repetition';

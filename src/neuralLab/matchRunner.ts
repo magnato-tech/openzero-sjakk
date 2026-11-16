@@ -1,0 +1,283 @@
+import { Chess } from 'chess.js';
+import {
+  createInitial5x5State,
+  formatMove5x5,
+} from './fiveByFiveEngine';
+import { MlpValueNetwork } from './mlpNetwork';
+import { SeededRandom } from './prng';
+import { selectMoveForLabBot5x5WithDepth } from './depthSearch5x5';
+import {
+  createInitial6x6State,
+  selectMoveWith5x5Transfer6x6,
+  selectMoveWith5x5Transfer8x8,
+} from './multiBoardTransferEngine';
+
+export type GameBoardFormat = '5x5' | '6x6' | '8x8';
+
+export interface TournamentMove5x5 {
+  uci: string;
+  from: number;
+  to: number;
+  moverTurn: 1 | -1;
+  valueScore: number;
+  boardSnapshot: number[]; // length 25 (5x5), 36 (6x6), or 64 (8x8)
+  plyCount: number;
+  halfmoveClock: number;
+}
+
+/** Maks antall halvtrekk (plies) per brett før partiet stoppes og regnes som remis. */
+export const MAX_GAME_PLIES_BY_BOARD: Record<GameBoardFormat, number> = {
+  '5x5': 100,
+  '6x6': 150,
+  '8x8': 200,
+};
+
+export function defaultMaxPliesFor(board: GameBoardFormat): number {
+  return MAX_GAME_PLIES_BY_BOARD[board];
+}
+
+export type GameEndKind =
+  | 'checkmate'
+  | 'stalemate'
+  | 'threefold'
+  | 'halfmove100'
+  | 'max_plies'
+  | 'insufficient'
+  | 'other_draw';
+
+export interface PlayGameOptions {
+  board: GameBoardFormat;
+  whiteNet: MlpValueNetwork;
+  blackNet: MlpValueNetwork;
+  whiteDepth: number;
+  blackDepth: number;
+  rng: SeededRandom;
+  tempInput: Float32Array;
+  tieBreakNoise: number;
+  maxPlies: number;
+  recordMoves?: boolean;
+}
+
+export interface PlayGameResult {
+  result: '1-0' | '0-1' | '1/2-1/2';
+  reason: string;
+  endKind: GameEndKind;
+  plies: number;
+  moves: TournamentMove5x5[];
+  topCandidatesAtLastMove: { uci: string; score: number; isTerminal: boolean }[];
+}
+
+/** Oversetter engine-terminasjonsgrunn (5×5 og 6×6) til norsk tekst for UI. */
+export function formatTerminationReason(reason: string): string {
+  switch (reason) {
+    case 'checkmate':
+      return 'Sjakkmatt';
+    case 'stalemate':
+      return 'Patt (Remis)';
+    case 'threefold_repetition':
+      return '3× gjentakelse';
+    case 'hundred_halfmove_rule':
+    case 'fifty_move_rule':
+      return '100 halvtrekk uten bondetrekk eller slag (Remis)';
+    case 'max_ply_200':
+    case 'max_length':
+      return 'Maks lengde nådd (Remis)';
+    case 'insufficient_material':
+      return 'For lite materiell (Remis)';
+    default:
+      return reason || 'Remis';
+  }
+}
+
+function endKindFromEngineReason(reason: string): GameEndKind {
+  switch (reason) {
+    case 'checkmate':
+      return 'checkmate';
+    case 'stalemate':
+      return 'stalemate';
+    case 'threefold_repetition':
+      return 'threefold';
+    case 'hundred_halfmove_rule':
+    case 'fifty_move_rule':
+      return 'halfmove100';
+    case 'max_ply_200':
+    case 'max_length':
+      return 'max_plies';
+    case 'insufficient_material':
+      return 'insufficient';
+    default:
+      return 'other_draw';
+  }
+}
+
+function endKindFromSelector8x8(reason: string | null): GameEndKind {
+  switch (reason) {
+    case 'Sjakkmatt':
+      return 'checkmate';
+    case 'Patt (Remis)':
+      return 'stalemate';
+    case '3× gjentakelse':
+      return 'threefold';
+    case '50-trekksregel / Remis':
+      return 'halfmove100';
+    case 'Utilstrekkelig materiell':
+      return 'insufficient';
+    default:
+      return 'other_draw';
+  }
+}
+
+/**
+ * Spiller ett parti fra start til slutt med de frosne nettverkene. Samme logikk brukes av
+ * turneringen og av Duell-fanen. Stopper når partiet er avsluttet eller maxPlies er nådd.
+ */
+export function playOneGame(o: PlayGameOptions): PlayGameResult {
+  const recordMoves = o.recordMoves !== false;
+  const moves: TournamentMove5x5[] = [];
+  let plies = 0;
+  let lastCandidates: { uci: string; score: number; isTerminal: boolean }[] = [];
+
+  let terminal = false;
+  let winner: 1 | -1 | 0 | null = null;
+  let endKind: GameEndKind = 'other_draw';
+  let reason = 'Remis';
+
+  if (o.board === '6x6') {
+    let state6 = createInitial6x6State();
+    while (!state6.isTerminal && plies < o.maxPlies) {
+      const moverTurn = state6.turn;
+      const activeNet = moverTurn === 1 ? o.whiteNet : o.blackNet;
+      const sel = selectMoveWith5x5Transfer6x6(
+        state6,
+        activeNet,
+        o.rng,
+        o.tempInput,
+        o.tieBreakNoise
+      );
+      state6 = sel.nextState;
+      plies++;
+      lastCandidates = sel.allEvaluations.slice(0, 5);
+      if (recordMoves) {
+        moves.push({
+          uci: sel.move.uci,
+          from: sel.move.from,
+          to: sel.move.to,
+          moverTurn,
+          valueScore: sel.score,
+          boardSnapshot: Array.from(state6.board),
+          plyCount: state6.plyCount,
+          halfmoveClock: state6.halfmoveClock,
+        });
+      }
+    }
+    if (state6.isTerminal) {
+      terminal = true;
+      winner = state6.terminalWinner === 1 || state6.terminalWinner === -1
+        ? state6.terminalWinner
+        : 0;
+      endKind = endKindFromEngineReason(state6.terminationReason);
+      reason = formatTerminationReason(state6.terminationReason);
+    }
+  } else if (o.board === '8x8') {
+    const chess = new Chess();
+    let isTerm = false;
+    let termWinner: 1 | -1 | 0 | null = null;
+    let termReason: string | null = null;
+    while (!isTerm && plies < o.maxPlies) {
+      const moverTurn: 1 | -1 = chess.turn() === 'w' ? 1 : -1;
+      const activeNet = moverTurn === 1 ? o.whiteNet : o.blackNet;
+      const sel = selectMoveWith5x5Transfer8x8(
+        chess,
+        activeNet,
+        o.rng,
+        o.tempInput,
+        o.tieBreakNoise
+      );
+      plies++;
+      lastCandidates = sel.allEvaluations.slice(0, 5);
+      if (recordMoves) {
+        moves.push({
+          uci: sel.uci,
+          from: sel.fromSq,
+          to: sel.toSq,
+          moverTurn,
+          valueScore: sel.score,
+          boardSnapshot: sel.boardSnapshot,
+          plyCount: plies,
+          halfmoveClock: 0,
+        });
+      }
+      isTerm = sel.isTerminal;
+      termWinner = sel.terminalWinner;
+      termReason = sel.terminationReason;
+    }
+    if (isTerm) {
+      terminal = true;
+      winner = termWinner;
+      endKind = endKindFromSelector8x8(termReason);
+      reason = termReason || 'Remis';
+    }
+  } else {
+    let state = createInitial5x5State();
+    while (!state.isTerminal && plies < o.maxPlies) {
+      const moverTurn = state.turn;
+      const activeNet = moverTurn === 1 ? o.whiteNet : o.blackNet;
+      const depth = moverTurn === 1 ? o.whiteDepth : o.blackDepth;
+      const sel = selectMoveForLabBot5x5WithDepth(
+        depth,
+        state,
+        activeNet,
+        o.rng,
+        o.tempInput,
+        o.tieBreakNoise
+      );
+      state = sel.nextState;
+      plies++;
+      lastCandidates = sel.allEvaluations.slice(0, 5);
+      if (recordMoves) {
+        moves.push({
+          uci: formatMove5x5(sel.move),
+          from: sel.move.from,
+          to: sel.move.to,
+          moverTurn,
+          valueScore: sel.score,
+          boardSnapshot: Array.from(state.board),
+          plyCount: state.gamePly,
+          halfmoveClock: state.halfmoveClock,
+        });
+      }
+    }
+    if (state.isTerminal) {
+      terminal = true;
+      winner = state.terminalWinner === 1 || state.terminalWinner === -1
+        ? state.terminalWinner
+        : 0;
+      endKind = endKindFromEngineReason(state.terminationReason);
+      reason = formatTerminationReason(state.terminationReason);
+    }
+  }
+
+  if (!terminal) {
+    // Kun dersom løkken stoppet på maxPlies
+    return {
+      result: '1/2-1/2',
+      reason: `Maks lengde nådd (${o.maxPlies} halvtrekk) – remis`,
+      endKind: 'max_plies',
+      plies,
+      moves,
+      topCandidatesAtLastMove: lastCandidates,
+    };
+  }
+
+  const result: '1-0' | '0-1' | '1/2-1/2' =
+    winner === 1 ? '1-0' : winner === -1 ? '0-1' : '1/2-1/2';
+
+  return {
+    result,
+    reason,
+    endKind,
+    plies,
+    moves,
+    topCandidatesAtLastMove: lastCandidates,
+  };
+}

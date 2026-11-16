@@ -65,7 +65,11 @@ export const UNMEASURED_START_RATING = 100;
 
 /** Rating for en bot i en gitt brettstørrelse. null = ikke målt. 5x5 leses fra initialLabElo. */
 export function getBotFormatRating(bot: LabTournamentBot, fmt: RatingBoardFormat): number | null {
-  if (fmt === '5x5') return typeof bot.initialLabElo === 'number' ? bot.initialLabElo : null;
+  if (fmt === '5x5') {
+    // D1-versjon uten turneringspartier: initialLabElo er bare startverdien, ikke en måling.
+    if (getBotSearchDepth(bot) > 0 && getBotFormatGames(bot, '5x5') === 0) return null;
+    return typeof bot.initialLabElo === 'number' ? bot.initialLabElo : null;
+  }
   const v = bot.ratingByFormat?.[fmt];
   return typeof v === 'number' ? v : null;
 }
@@ -130,6 +134,28 @@ export function formatBotDepthTag(bot: Pick<LabTournamentBot, 'searchDepth'>): s
 /** Visningsmerke for bot med dybde, f.eks. 'M21-D0'. Kun visning. */
 export function formatBotDisplayTag(bot: Pick<LabTournamentBot, 'mTag' | 'searchDepth'>): string {
   return `${bot.mTag}-D${getBotSearchDepth(bot)}`;
+}
+
+/**
+ * Lager en D-variant av en bot: samme vekter, ny id og ny søkedybde.
+ * Starter uten måling (rating null i alle formater, se getBotFormatRating).
+ */
+export function buildDepthVariantBot(source: LabTournamentBot, depth: number): LabTournamentBot {
+  return {
+    ...source,
+    id: `${source.id}__D${depth}`,
+    searchDepth: depth,
+    weights: { params: [...source.weights.params] },
+    initialLabElo: UNMEASURED_START_RATING,
+    previousLabElo: undefined,
+    tournamentGamesPlayed: 0,
+    ratingByFormat: {},
+    gamesByFormat: {},
+    ratingCalibratedFromTournament: false,
+    calibrationFormulaUsed: undefined,
+    lastCalibratedAtIso: undefined,
+    createdAtIso: new Date().toISOString(),
+  };
 }
 
 /**
@@ -825,9 +851,12 @@ export async function loadOrInitializeEightLabTournamentBots(): Promise<LabTourn
           b.gamesByFormat = prev.gamesByFormat;
         }
       }
-      // Ta også med alle lagrede turneringsvarianter (M21.1, M21.2 osv.)
+      // Ta også med alle lagrede turneringsvarianter (M21.1, M21.2 osv.) og D-versjoner (f.eks. M21-D1)
       for (const saved of savedBots) {
-        if (!ckptIds.has(saved.id) && (saved.isTournamentTrainedVariant || saved.variantNumber)) {
+        if (
+          !ckptIds.has(saved.id) &&
+          (saved.isTournamentTrainedVariant || saved.variantNumber || getBotSearchDepth(saved) > 0)
+        ) {
           fromCkpt.push(saved);
         }
       }

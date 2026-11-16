@@ -27,23 +27,19 @@ import {
   INPUT_DIM,
   createInitial5x5State,
   formatMove5x5,
-  encodeStateToTensor,
 } from '../neuralLab/fiveByFiveEngine';
-import { MlpValueNetwork, AdamOptimizer } from '../neuralLab/mlpNetwork';
+import { MlpValueNetwork } from '../neuralLab/mlpNetwork';
 import { SeededRandom } from '../neuralLab/prng';
+import { selectMoveForLabBot5x5WithDepth } from '../neuralLab/depthSearch5x5';
 import {
   LabTournamentBot,
-  selectMoveForLabBot5x5,
   DEFAULT_TOURNAMENT_BOT_IDS,
   DEFAULT_16_TOURNAMENT_BOT_IDS,
   MAX_TOURNAMENT_BOTS,
   saveSelectedTournamentBotIds,
   saveTournamentBotsToIDB,
   computeBotFormatKFactor,
-  getNextVariantInfo,
-  evaluateVariantRatingSlot,
-  trainNetworkOnTournamentTrajectory,
-  buildTournamentTrainedVariantBot,
+  getBotSearchDepth,
   RatingBoardFormat,
   UNMEASURED_START_RATING,
   getBotFormatRating,
@@ -56,10 +52,15 @@ import {
   TOURNAMENT_BOARD_FORMATS,
   State6x6,
   createInitial6x6State,
-  selectMoveWith5x5Transfer6x6,
   extractInt8Board8x8FromChess,
-  selectMoveWith5x5Transfer8x8,
 } from '../neuralLab/multiBoardTransferEngine';
+import {
+  TournamentMove5x5,
+  formatTerminationReason,
+  playOneGame,
+  defaultMaxPliesFor,
+} from '../neuralLab/matchRunner';
+export type { TournamentMove5x5 } from '../neuralLab/matchRunner';
 import { BotProfile } from '../types/bot';
 import { AVA_BOT_RATING, createZeroWeightsLike } from '../services/avaBots';
 import { BotAvatar } from './BotAvatar';
@@ -67,7 +68,6 @@ import { soundEffects } from '../audio/soundFx';
 import { db } from '../firebase';
 import { doc, setDoc } from 'firebase/firestore';
 
-export const MAX_TOURNAMENT_MOVES = 50; // Stopper partiet etter 50 trekk og erklærer remis
 
 /**
  * Startrating for en deltaker i en brettstørrelse (brukes i standings, Elo og forhåndsvisninger).
@@ -110,17 +110,6 @@ interface TournamentViewProps {
 
 export type TournamentFormat = 'single' | 'double' | 'quad';
 export type PlaybackSpeed = 'slow' | 'normal' | 'fast' | 'instant';
-
-export interface TournamentMove5x5 {
-  uci: string;
-  from: number;
-  to: number;
-  moverTurn: 1 | -1;
-  valueScore: number;
-  boardSnapshot: number[]; // length 25 (5x5), 36 (6x6), or 64 (8x8)
-  plyCount: number;
-  halfmoveClock: number;
-}
 
 export interface TournamentMatch5x5 {
   id: string;
@@ -183,25 +172,6 @@ const USER_BOT_COLOR_HEX: Record<string, string> = {
   rose: '#fb7185',
   indigo: '#818cf8',
 };
-
-function formatTerminationReason(reason: string): string {
-  switch (reason) {
-    case 'checkmate':
-      return 'Sjakkmatt';
-    case 'stalemate':
-      return 'Patt (Remis)';
-    case 'threefold_repetition':
-      return '3× gjentakelse';
-    case 'hundred_halfmove_rule':
-    case 'fifty_move_rule':
-      return '50-trekksregel';
-    case 'max_ply_200':
-    case 'max_length':
-      return 'Stoppet etter 50 trekk (Remis)';
-    default:
-      return reason || 'Remis';
-  }
-}
 
 /**
  * Generates an official Berger round-robin schedule for 2..32 bots.
@@ -307,6 +277,9 @@ export const TournamentView: React.FC<TournamentViewProps> = ({
   // Board format state: 5x5 (Gardner), 6x6 (Transfer test), or 8x8 (Standard Chess)
   const [boardFormat, setBoardFormat] = useState<TournamentBoardFormat>('5x5');
 
+  // Partiet stoppes etter maks halvtrekk (5×5: 100, 6×6/8×8: 200) og regnes som remis.
+  const maxPlies = defaultMaxPliesFor(boardFormat);
+
   // Convert userBots («Mine botter») into ExtendedTournamentParticipant objects so they can participate alongside GenM bots
   const fallbackM0Bot = useMemo(
     () =>
@@ -348,20 +321,24 @@ export const TournamentView: React.FC<TournamentViewProps> = ({
     });
   }, [userBots, fallbackM0Bot]);
 
-  const userBotIdSet = useMemo(() => new Set(userBots.map((ub) => ub.id)), [userBots]);
-
   const allAvailableBots = useMemo<ExtendedTournamentParticipant[]>(() => {
     return [...labBots, ...userBotParticipants];
   }, [labBots, userBotParticipants]);
 
   // Support 2 to 32 participant bots (GenM bots + selected Mine botter bots)
+  // D1 spiller foreløpig bare 5×5: på 6×6 og 8×8 er D1-botter ikke med i partiene.
+  const isPlayableInFormat = useCallback(
+    (b: ExtendedTournamentParticipant) => boardFormat === '5x5' || getBotSearchDepth(b) === 0,
+    [boardFormat]
+  );
+
   const participantBots = useMemo<ExtendedTournamentParticipant[]>(() => {
     const valid: ExtendedTournamentParticipant[] = [];
     const used = new Set<string>();
 
     for (const id of selectedBotIds) {
       const found = allAvailableBots.find((b) => b.id === id);
-      if (found && !used.has(found.id)) {
+      if (found && !used.has(found.id) && isPlayableInFormat(found)) {
         valid.push(found);
         used.add(found.id);
       }
@@ -369,7 +346,7 @@ export const TournamentView: React.FC<TournamentViewProps> = ({
     if (valid.length < 2) {
       for (const b of labBots) {
         if (valid.length >= MAX_TOURNAMENT_BOTS) break;
-        if (!used.has(b.id)) {
+        if (!used.has(b.id) && isPlayableInFormat(b)) {
           valid.push(b);
           used.add(b.id);
         }
@@ -382,7 +359,7 @@ export const TournamentView: React.FC<TournamentViewProps> = ({
       }
       return a.generationIndex - b.generationIndex;
     });
-  }, [allAvailableBots, labBots, selectedBotIds]);
+  }, [allAvailableBots, labBots, selectedBotIds, isPlayableInFormat]);
 
   // Default to 'double' (everyone meets everyone twice: once as Black and once as White)
   const [format, setFormat] = useState<TournamentFormat>('double');
@@ -404,10 +381,8 @@ export const TournamentView: React.FC<TournamentViewProps> = ({
   // Melding etter oppdatering av rating fra turneringen
   const [calibrationSavedMsg, setCalibrationSavedMsg] = useState<string | null>(null);
 
-  // Tournament Training & Variant Creation state (e.g. M21 -> M21.1, M21.2)
-  const [trainingEnabledBotIds, setTrainingEnabledBotIds] = useState<string[]>([]);
+  // Filter for «Oppdater rating i hovedtabellen»: bare partall-ratinger som er unike i formatet
   const [onlySaveEvenUniqueRatings, setOnlySaveEvenUniqueRatings] = useState<boolean>(true);
-  const [trainingUpdateTick, setTrainingUpdateTick] = useState<number>(0);
 
   // Standings table sort mode (supports sorting by Turn-Elo, Points, Profile rating, or Generation)
   const [standingsSortMode, setStandingsSortMode] = useState<
@@ -434,22 +409,6 @@ export const TournamentView: React.FC<TournamentViewProps> = ({
   const tempInputRef = useRef<Float32Array>(new Float32Array(INPUT_DIM));
   const seriesSeedOffsetRef = useRef<number>(0);
 
-  // Live cloned networks & Adam optimizers for bots that have tournament training enabled
-  const trainingSessionsRef = useRef<
-    Map<
-      string,
-      {
-        botId: string;
-        net: MlpValueNetwork;
-        optimizer: AdamOptimizer;
-        addedSteps: number;
-        trainedGames: number;
-        trainedDecidedGames: number;
-        winsInTrainedGames: number;
-      }
-    >
-  >(new Map());
-
   // Cache instantiated MlpValueNetwork for every GenM bot AND every «Mine botter» participant
   const netById = useMemo(() => {
     const map = new Map<string, MlpValueNetwork>();
@@ -464,6 +423,15 @@ export const TournamentView: React.FC<TournamentViewProps> = ({
   const botById = useMemo(() => {
     const map = new Map<string, ExtendedTournamentParticipant>();
     for (const b of allAvailableBots) map.set(b.id, b);
+    return map;
+  }, [allAvailableBots]);
+
+  // Søkedybde (D) per bot. Kids-bots (isUserBot) har ingen searchDepth og er alltid D0.
+  const depthById = useMemo(() => {
+    const map = new Map<string, number>();
+    for (const bot of allAvailableBots) {
+      map.set(bot.id, bot.isUserBot ? 0 : getBotSearchDepth(bot));
+    }
     return map;
   }, [allAvailableBots]);
 
@@ -492,28 +460,6 @@ export const TournamentView: React.FC<TournamentViewProps> = ({
     }
   }, [participantSignature, participantBots, format]);
 
-  const getOrCreateTrainingSession = useCallback(
-    (botId: string) => {
-      let sess = trainingSessionsRef.current.get(botId);
-      if (!sess) {
-        const baseNet = netById.get(botId);
-        if (!baseNet) return null;
-        sess = {
-          botId,
-          net: baseNet.clone(),
-          optimizer: new AdamOptimizer(0.00025),
-          addedSteps: 0,
-          trainedGames: 0,
-          trainedDecidedGames: 0,
-          winsInTrainedGames: 0,
-        };
-        trainingSessionsRef.current.set(botId, sess);
-      }
-      return sess;
-    },
-    [netById]
-  );
-
   const handleResetTournament = useCallback(
     (newIds?: string[], newFormat?: TournamentFormat) => {
       setIsAutoPlaying(false);
@@ -522,8 +468,6 @@ export const TournamentView: React.FC<TournamentViewProps> = ({
       liveChess8x8Ref.current = null;
       liveMatchIdRef.current = null;
       setViewingMoveIndex(null);
-      trainingSessionsRef.current.clear();
-      setTrainingUpdateTick((t) => t + 1);
 
       const idsToUse = newIds || participantBots.map((b) => b.id);
       const fmtToUse = newFormat || format;
@@ -535,274 +479,42 @@ export const TournamentView: React.FC<TournamentViewProps> = ({
     [participantBots, format]
   );
 
-  // Toggle whether a single bot uses the tournament for training (to create e.g. M21.1)
-  const handleToggleBotTraining = useCallback(
-    (botId: string) => {
-      // Mine botter (user bots) are never trained in the tournament
-      if (userBots.some((ub) => ub.id === botId)) return;
-      setTrainingEnabledBotIds((prev) => {
-        if (prev.includes(botId)) {
-          return prev.filter((id) => id !== botId);
-        }
-        getOrCreateTrainingSession(botId);
-        return [...prev, botId];
-      });
-    },
-    [getOrCreateTrainingSession, userBots]
-  );
-
-  const handleSetAllBotsTraining = useCallback(
-    (enabled: boolean) => {
-      if (!enabled) {
-        setTrainingEnabledBotIds([]);
-      } else {
-        const allIds = participantBots.filter((b) => !b.isUserBot).map((b) => b.id);
-        for (const id of allIds) {
-          getOrCreateTrainingSession(id);
-        }
-        setTrainingEnabledBotIds(allIds);
-      }
-    },
-    [participantBots, getOrCreateTrainingSession]
-  );
-
-  // Simulate one full match between two participants on the active board format ('5x5', '6x6', or '8x8')
-  // Stops after MAX_TOURNAMENT_MOVES (50 moves) and declares a draw ('1/2-1/2')
+  // Simulerer ett komplett parti mellom to deltakere på valgt brett. Selve partilogikken ligger i
+  // playOneGame (src/neuralLab/matchRunner.ts), som også brukes av Duell-fanen.
+  // Partiet stoppes etter maxPlies halvtrekk (5×5: 100, 6×6: 150, 8×8: 200) og regnes som remis.
   const simulateCompleteMatchSync = useCallback(
-    (
-      match: TournamentMatch5x5,
-      matchIndexSeed: number,
-      allowTraining: boolean = true
-    ): TournamentMatch5x5 => {
-      const whiteTrains =
-        allowTraining &&
-        boardFormat === '5x5' &&
-        !userBotIdSet.has(match.whiteBotId) &&
-        trainingEnabledBotIds.includes(match.whiteBotId);
-      const blackTrains =
-        allowTraining &&
-        boardFormat === '5x5' &&
-        !userBotIdSet.has(match.blackBotId) &&
-        trainingEnabledBotIds.includes(match.blackBotId);
-
-      const whiteSession = whiteTrains ? getOrCreateTrainingSession(match.whiteBotId) : null;
-      const blackSession = blackTrains ? getOrCreateTrainingSession(match.blackBotId) : null;
-
-      const whiteNet = whiteSession?.net || netById.get(match.whiteBotId);
-      const blackNet = blackSession?.net || netById.get(match.blackBotId);
+    (match: TournamentMatch5x5, matchIndexSeed: number): TournamentMatch5x5 => {
+      // Turneringen måler bare: alle botter bruker de fryste vektene fra turneringsstart.
+      const whiteNet = netById.get(match.whiteBotId);
+      const blackNet = netById.get(match.blackBotId);
       if (!whiteNet || !blackNet) return match;
 
       const gameRng = new SeededRandom(
         10000 + seriesSeedOffsetRef.current + matchIndexSeed * 97 + match.round * 13
       );
-      const recordedMoves: TournamentMove5x5[] = [];
-      let lastCandidates: { uci: string; score: number; isTerminal: boolean }[] = [];
-
-      // FORMAT B: 6×6 OVERFØRINGSBRETT
-      if (boardFormat === '6x6') {
-        let state6 = createInitial6x6State();
-        while (!state6.isTerminal && recordedMoves.length < MAX_TOURNAMENT_MOVES) {
-          const moverTurn = state6.turn;
-          const activeNet = moverTurn === 1 ? whiteNet : blackNet;
-          const sel = selectMoveWith5x5Transfer6x6(
-            state6,
-            activeNet,
-            gameRng,
-            tempInputRef.current,
-            tieBreakNoise
-          );
-          state6 = sel.nextState;
-          lastCandidates = sel.allEvaluations.slice(0, 5);
-          recordedMoves.push({
-            uci: sel.move.uci,
-            from: sel.move.from,
-            to: sel.move.to,
-            moverTurn,
-            valueScore: sel.score,
-            boardSnapshot: Array.from(state6.board),
-            plyCount: state6.plyCount,
-            halfmoveClock: state6.halfmoveClock,
-          });
-        }
-
-        const stoppedBy50 = !state6.isTerminal && recordedMoves.length >= MAX_TOURNAMENT_MOVES;
-        const result: '1-0' | '0-1' | '1/2-1/2' = stoppedBy50
-          ? '1/2-1/2'
-          : state6.terminalWinner === 1
-          ? '1-0'
-          : state6.terminalWinner === -1
-          ? '0-1'
-          : '1/2-1/2';
-        const reason = stoppedBy50
-          ? '50 trekk nådd (Remis)'
-          : formatTerminationReason(state6.terminationReason);
-
-        return {
-          ...match,
-          status: 'completed',
-          result,
-          reason,
-          moves: recordedMoves,
-          topCandidatesAtLastMove: lastCandidates,
-        };
-      }
-
-      // FORMAT C: 8×8 ORDINÆR SJAKK
-      if (boardFormat === '8x8') {
-        const chess = new Chess();
-        let isTerm = false;
-        let termWinner: 1 | -1 | 0 | null = null;
-        let termReason: string | null = null;
-
-        while (!isTerm && recordedMoves.length < MAX_TOURNAMENT_MOVES) {
-          const moverTurn: 1 | -1 = chess.turn() === 'w' ? 1 : -1;
-          const activeNet = moverTurn === 1 ? whiteNet : blackNet;
-          const sel = selectMoveWith5x5Transfer8x8(
-            chess,
-            activeNet,
-            gameRng,
-            tempInputRef.current,
-            tieBreakNoise
-          );
-          lastCandidates = sel.allEvaluations.slice(0, 5);
-          recordedMoves.push({
-            uci: sel.uci,
-            from: sel.fromSq,
-            to: sel.toSq,
-            moverTurn,
-            valueScore: sel.score,
-            boardSnapshot: sel.boardSnapshot,
-            plyCount: recordedMoves.length + 1,
-            halfmoveClock: 0,
-          });
-          isTerm = sel.isTerminal;
-          termWinner = sel.terminalWinner;
-          termReason = sel.terminationReason;
-        }
-
-        const stoppedBy50 = !isTerm && recordedMoves.length >= MAX_TOURNAMENT_MOVES;
-        const result: '1-0' | '0-1' | '1/2-1/2' = stoppedBy50
-          ? '1/2-1/2'
-          : termWinner === 1
-          ? '1-0'
-          : termWinner === -1
-          ? '0-1'
-          : '1/2-1/2';
-        const reason = stoppedBy50
-          ? '50 trekk nådd (Remis)'
-          : termReason || 'Remis';
-
-        return {
-          ...match,
-          status: 'completed',
-          result,
-          reason,
-          moves: recordedMoves,
-          topCandidatesAtLastMove: lastCandidates,
-        };
-      }
-
-      // FORMAT A: 5×5 MINISJAKK (DIREKTE 335-INPUT NEVRALT NETTVERK)
-      let state = createInitial5x5State();
-
-      const recordTrajectory = Boolean(whiteSession || blackSession);
-      const encodedTrajectory: Float32Array[] = [];
-      const trajectoryTurns: (1 | -1)[] = [];
-
-      while (!state.isTerminal && recordedMoves.length < MAX_TOURNAMENT_MOVES) {
-        if (recordTrajectory) {
-          const encoded = new Float32Array(INPUT_DIM);
-          encodeStateToTensor(state, encoded);
-          encodedTrajectory.push(encoded);
-          trajectoryTurns.push(state.turn);
-        }
-
-        const moverTurn = state.turn;
-        const activeNet = moverTurn === 1 ? whiteNet : blackNet;
-        const sel = selectMoveForLabBot5x5(
-          state,
-          activeNet,
-          gameRng,
-          tempInputRef.current,
-          tieBreakNoise
-        );
-
-        state = sel.nextState;
-        lastCandidates = sel.allEvaluations.slice(0, 5);
-        recordedMoves.push({
-          uci: formatMove5x5(sel.move),
-          from: sel.move.from,
-          to: sel.move.to,
-          moverTurn,
-          valueScore: sel.score,
-          boardSnapshot: Array.from(state.board),
-          plyCount: state.gamePly,
-          halfmoveClock: state.halfmoveClock,
-        });
-      }
-
-      const stoppedBy50MoveCap =
-        !state.isTerminal && recordedMoves.length >= MAX_TOURNAMENT_MOVES;
-
-      const result: '1-0' | '0-1' | '1/2-1/2' = stoppedBy50MoveCap
-        ? '1/2-1/2'
-        : state.terminalWinner === 1
-        ? '1-0'
-        : state.terminalWinner === -1
-        ? '0-1'
-        : '1/2-1/2';
-
-      const reason = stoppedBy50MoveCap
-        ? `50 trekk nådd (Remis)`
-        : formatTerminationReason(state.terminationReason);
-
-      const isDecided = result === '1-0' || result === '0-1';
-
-      if (whiteSession && encodedTrajectory.length > 0) {
-        const steps = trainNetworkOnTournamentTrajectory(
-          whiteSession.net,
-          whiteSession.optimizer,
-          encodedTrajectory,
-          trajectoryTurns,
-          result
-        );
-        whiteSession.addedSteps += steps;
-        whiteSession.trainedGames += 1;
-        if (isDecided) whiteSession.trainedDecidedGames += 1;
-        if (result === '1-0') whiteSession.winsInTrainedGames += 1;
-      }
-
-      if (blackSession && encodedTrajectory.length > 0) {
-        const steps = trainNetworkOnTournamentTrajectory(
-          blackSession.net,
-          blackSession.optimizer,
-          encodedTrajectory,
-          trajectoryTurns,
-          result
-        );
-        blackSession.addedSteps += steps;
-        blackSession.trainedGames += 1;
-        if (isDecided) blackSession.trainedDecidedGames += 1;
-        if (result === '0-1') blackSession.winsInTrainedGames += 1;
-      }
+      const game = playOneGame({
+        board: boardFormat,
+        whiteNet,
+        blackNet,
+        whiteDepth: depthById.get(match.whiteBotId) ?? 0,
+        blackDepth: depthById.get(match.blackBotId) ?? 0,
+        rng: gameRng,
+        tempInput: tempInputRef.current,
+        tieBreakNoise,
+        maxPlies,
+        recordMoves: true,
+      });
 
       return {
         ...match,
         status: 'completed',
-        result,
-        reason,
-        moves: recordedMoves,
-        topCandidatesAtLastMove: lastCandidates,
+        result: game.result,
+        reason: game.reason,
+        moves: game.moves,
+        topCandidatesAtLastMove: game.topCandidatesAtLastMove,
       };
     },
-    [
-      boardFormat,
-      netById,
-      tieBreakNoise,
-      trainingEnabledBotIds,
-      userBotIdSet,
-      getOrCreateTrainingSession,
-    ]
+    [boardFormat, maxPlies, netById, depthById, tieBreakNoise]
   );
 
   // Compute standings, Sonneborn-Berger, Tournament ELO, and Strength Verification metrics
@@ -1212,6 +924,7 @@ export const TournamentView: React.FC<TournamentViewProps> = ({
             optimizerSteps: b.optimizerSteps,
             trainingGames: b.trainingGames,
             holdOutProbeScore: b.holdOutProbeScore,
+            searchDepth: getBotSearchDepth(b),
           },
           { merge: true }
         ).catch(() => {});
@@ -1242,192 +955,7 @@ export const TournamentView: React.FC<TournamentViewProps> = ({
     boardFormat,
   ]);
 
-  // Compute preview of trained variants (e.g. M21.1, M21.2) and their even/unique rating eligibility
-  const trainedVariantCandidates = useMemo(() => {
-    // Reference trainingUpdateTick and completedCount so this memo updates as matches finish
-    void trainingUpdateTick;
-    void completedCount;
-
-    const reservedBatchMap = new Map<number, number>();
-    const workingBotsForUniqueness = [...labBots];
-    // Treningsvarianter lages bare på 5x5 og får bare 5x5-rating
-    if (boardFormat !== '5x5') return [];
-    const items: {
-      sourceBot: LabTournamentBot;
-      proposedMTag: string;
-      proposedId: string;
-      addedSteps: number;
-      trainedGames: number;
-      finalRating: number;
-      isEven: boolean;
-      occupiedByBot: LabTournamentBot | null;
-      eligible: boolean;
-      reason: string;
-    }[] = [];
-
-    for (const row of standings) {
-      if (!trainingEnabledBotIds.includes(row.bot.id)) continue;
-      const sess = trainingSessionsRef.current.get(row.bot.id);
-      const addedSteps = sess?.addedSteps ?? 0;
-      const trainedGames = sess?.trainedGames ?? 0;
-      const varInfo = getNextVariantInfo(labBots, row.bot, reservedBatchMap);
-      const slotEval = evaluateVariantRatingSlot(
-        row.tournamentElo,
-        workingBotsForUniqueness,
-        onlySaveEvenUniqueRatings,
-        true
-      );
-
-      const eligible = addedSteps > 0 && slotEval.eligible;
-      const reason =
-        addedSteps === 0
-          ? 'Spill minst 1 parti i turneringen for å trene varianten'
-          : slotEval.reason;
-
-      if (eligible) {
-        workingBotsForUniqueness.push({
-          ...row.bot,
-          id: varInfo.id,
-          mTag: varInfo.mTag,
-          initialLabElo: slotEval.roundedRating,
-        });
-      }
-
-      items.push({
-        sourceBot: row.bot,
-        proposedMTag: varInfo.mTag,
-        proposedId: varInfo.id,
-        addedSteps,
-        trainedGames,
-        finalRating: slotEval.roundedRating,
-        isEven: slotEval.isEven,
-        occupiedByBot: slotEval.occupiedByBot,
-        eligible,
-        reason,
-      });
-    }
-
-    return items;
-  }, [
-    standings,
-    trainingEnabledBotIds,
-    labBots,
-    onlySaveEvenUniqueRatings,
-    trainingUpdateTick,
-    completedCount,
-    boardFormat,
-  ]);
-
-  // Save approved trained variants (e.g. M21.1, M21.2) that land on an unoccupied (even) rating slot
-  const handleSaveTrainedVariants = useCallback(async () => {
-    if (boardFormat !== '5x5') {
-      setCalibrationSavedMsg('Treningsvarianter kan bare lagres på 5×5-brettet.');
-      return;
-    }
-    const reservedBatchMap = new Map<number, number>();
-    const workingBots = [...labBots];
-    const createdVariants: LabTournamentBot[] = [];
-    const skippedTags: string[] = [];
-
-    for (const row of standings) {
-      if (!trainingEnabledBotIds.includes(row.bot.id)) continue;
-      const sess = trainingSessionsRef.current.get(row.bot.id);
-      if (!sess || sess.addedSteps === 0) {
-        skippedTags.push(`${row.bot.mTag} (ingen trekk trent)`);
-        continue;
-      }
-
-      const slotEval = evaluateVariantRatingSlot(
-        row.tournamentElo,
-        workingBots,
-        onlySaveEvenUniqueRatings,
-        true
-      );
-
-      if (!slotEval.eligible) {
-        skippedTags.push(`${row.bot.mTag} → ${slotEval.roundedRating} (${slotEval.reason})`);
-        continue;
-      }
-
-      const newVariant = buildTournamentTrainedVariantBot({
-        sourceBot: row.bot,
-        trainedNet: sess.net,
-        addedOptimizerSteps: sess.addedSteps,
-        addedGames: sess.trainedGames,
-        addedDecidedGames: sess.trainedDecidedGames,
-        winsInTournament: sess.winsInTrainedGames,
-        newRating: slotEval.roundedRating,
-        allBots: workingBots,
-        reservedBatchMap,
-      });
-
-      workingBots.push(newVariant);
-      createdVariants.push(newVariant);
-    }
-
-    if (createdVariants.length === 0) {
-      setCalibrationSavedMsg(
-        `Ingen nye varianter ble lagret (${
-          skippedTags.length > 0
-            ? skippedTags.join(' · ')
-            : 'ingen trente varianter på ledig partalls-rating'
-        }).`
-      );
-      return;
-    }
-
-    workingBots.sort((a, b) => a.generationIndex - b.generationIndex);
-    await saveTournamentBotsToIDB(workingBots);
-    if (onUpdateLabBots) {
-      onUpdateLabBots(workingBots);
-    }
-
-    try {
-      for (const v of createdVariants) {
-        setDoc(
-          doc(db, 'labBotGenerations', v.id),
-          {
-            id: v.id,
-            mTag: v.mTag,
-            generationIndex: v.generationIndex,
-            parentGenerationIndex: v.parentGenerationIndex ?? null,
-            variantNumber: v.variantNumber ?? null,
-            isTournamentTrainedVariant: true,
-            name: v.name,
-            initialLabElo: v.initialLabElo,
-            tournamentGamesPlayed: v.tournamentGamesPlayed ?? 0,
-            ratingCalibratedFromTournament: true,
-            lastCalibratedAtIso: v.lastCalibratedAtIso,
-            optimizerSteps: v.optimizerSteps,
-            trainingGames: v.trainingGames,
-            holdOutProbeScore: v.holdOutProbeScore,
-          },
-          { merge: true }
-        ).catch(() => {});
-      }
-    } catch {
-      // ignore
-    }
-
-    soundEffects.playGameOver(true);
-    const createdSummary = createdVariants
-      .map((v) => `${v.mTag} (Rating ${v.initialLabElo})`)
-      .join(', ');
-    const skippedSummary =
-      skippedTags.length > 0 ? ` · Hoppet over ${skippedTags.length} (oddetall/opptatt)` : '';
-    setCalibrationSavedMsg(
-      `Opprettet ${createdVariants.length} ny(e) treningsvariant(er) i Treningsbotter-listen: ${createdSummary}${skippedSummary}!`
-    );
-  }, [
-    standings,
-    trainingEnabledBotIds,
-    labBots,
-    onlySaveEvenUniqueRatings,
-    onUpdateLabBots,
-    boardFormat,
-  ]);
-
-  // Run multiple tournaments back-to-back (e.g. 3, 5, 10) for statistical precision (automatically disables training)
+  // Run multiple tournaments back-to-back (e.g. 3, 5, 10) for statistical precision
   const handleRunTournamentSeries = useCallback(
     async (countToRun: number) => {
       if (seriesProgress) return;
@@ -1435,10 +963,6 @@ export const TournamentView: React.FC<TournamentViewProps> = ({
       liveStateRef.current = null;
       liveMatchIdRef.current = null;
       setViewingMoveIndex(null);
-
-      // Deaktiver trening automatisk under seriekjøring slik at vi ikke genererer mange varianter
-      setTrainingEnabledBotIds([]);
-      trainingSessionsRef.current.clear();
 
       const pIds = participantBots.map((b) => b.id);
       const workingBotsMap = new Map<string, LabTournamentBot>();
@@ -1456,7 +980,7 @@ export const TournamentView: React.FC<TournamentViewProps> = ({
 
         const schedule = generateBergerSchedule5x5(pIds, format);
         const completedSchedule = schedule.map((m, idx) =>
-          simulateCompleteMatchSync(m, idx, false)
+          simulateCompleteMatchSync(m, idx)
         );
         lastTournamentMatches = completedSchedule;
         totalSeriesGames += completedSchedule.length;
@@ -1581,7 +1105,7 @@ export const TournamentView: React.FC<TournamentViewProps> = ({
               .join(', ')}${rejectedSeriesTags.length > 5 ? '…' : ''}`
           : '';
       setCalibrationSavedMsg(
-        `Fullførte serie på ${countToRun} turneringer (${totalSeriesGames} partier totalt · Trening deaktivert)! Godkjent og lagret ${approvedSeriesTags.length} bot(er) på ledige partalls-ratinger${
+        `Fullførte serie på ${countToRun} turneringer (${totalSeriesGames} partier totalt · botter fryst)! Godkjent og lagret ${approvedSeriesTags.length} bot(er) på ledige partalls-ratinger${
           approvedSeriesTags.length > 0 ? `: ${approvedSeriesTags.join(', ')}` : ''
         }${rejectedInfo}.`
       );
@@ -1612,7 +1136,6 @@ export const TournamentView: React.FC<TournamentViewProps> = ({
           return simulateCompleteMatchSync(m, idx);
         })
       );
-      setTrainingUpdateTick((t) => t + 1);
       setActiveMatchId(matchId);
       soundEffects.playMove();
     },
@@ -1635,7 +1158,6 @@ export const TournamentView: React.FC<TournamentViewProps> = ({
           return simulateCompleteMatchSync(m, idx);
         })
       );
-      setTrainingUpdateTick((t) => t + 1);
       if (lastId) setActiveMatchId(lastId);
       soundEffects.playCapture();
     },
@@ -1654,7 +1176,6 @@ export const TournamentView: React.FC<TournamentViewProps> = ({
         m.status === 'completed' ? m : simulateCompleteMatchSync(m, idx)
       )
     );
-    setTrainingUpdateTick((t) => t + 1);
     soundEffects.playGameOver(true);
   }, [simulateCompleteMatchSync]);
 
@@ -1740,7 +1261,9 @@ export const TournamentView: React.FC<TournamentViewProps> = ({
 
         const moverTurn = state.turn;
         const activeNet = moverTurn === 1 ? whiteNet : blackNet;
-        const sel = selectMoveForLabBot5x5(
+        const moverBotId = moverTurn === 1 ? targetMatch.whiteBotId : targetMatch.blackBotId;
+        const sel = selectMoveForLabBot5x5WithDepth(
+          depthById.get(moverBotId) ?? 0,
           state,
           activeNet,
           rngRef.current,
@@ -1765,10 +1288,10 @@ export const TournamentView: React.FC<TournamentViewProps> = ({
         const nextMoves = [...targetMatch.moves, newMove];
         const copy = [...prev];
 
-        const reached50Moves = !nextState.isTerminal && nextMoves.length >= MAX_TOURNAMENT_MOVES;
+        const reachedMaxPlies = !nextState.isTerminal && nextMoves.length >= maxPlies;
 
-        if (nextState.isTerminal || reached50Moves) {
-          const result: '1-0' | '0-1' | '1/2-1/2' = reached50Moves
+        if (nextState.isTerminal || reachedMaxPlies) {
+          const result: '1-0' | '0-1' | '1/2-1/2' = reachedMaxPlies
             ? '1/2-1/2'
             : nextState.terminalWinner === 1
             ? '1-0'
@@ -1779,8 +1302,8 @@ export const TournamentView: React.FC<TournamentViewProps> = ({
             ...targetMatch,
             status: 'completed',
             result,
-            reason: reached50Moves
-              ? '50 trekk nådd (Remis)'
+            reason: reachedMaxPlies
+              ? `Maks lengde nådd (${maxPlies} halvtrekk) – remis`
               : formatTerminationReason(nextState.terminationReason),
             moves: nextMoves,
             topCandidatesAtLastMove: sel.allEvaluations.slice(0, 5),
@@ -1807,8 +1330,10 @@ export const TournamentView: React.FC<TournamentViewProps> = ({
     showVisualBoard,
     matches,
     netById,
+    depthById,
     simulateCompleteMatchSync,
     tieBreakNoise,
+    maxPlies,
   ]);
 
   const activeMatch = useMemo(() => {
@@ -1901,6 +1426,7 @@ export const TournamentView: React.FC<TournamentViewProps> = ({
   // «Topp N»: de N botene med høyest rating i valgt brettstørrelse. Umålte botter havner sist.
   const selectTopRatedLabBotIds = (count: number): string[] =>
     [...labBots]
+      .filter((b) => isPlayableInFormat(b))
       .sort((a, b) => {
         const ra = getBotFormatRating(a, boardFormat);
         const rb = getBotFormatRating(b, boardFormat);
@@ -1931,7 +1457,7 @@ export const TournamentView: React.FC<TournamentViewProps> = ({
                 {currentBoardFormatInfo.label}: {numBots} Deltakere ({boardsPerRound} partier samtidig · Alle mot alle)
               </h1>
               <span className="text-xs font-mono text-emerald-300 bg-emerald-500/15 border border-emerald-400/30 px-2 py-0.5 rounded-md">
-                {boardFormat} · Maks {MAX_TOURNAMENT_MOVES} trekk = Remis
+                {boardFormat} · Maks {maxPlies} halvtrekk = remis
               </span>
             </div>
             <p className="text-xs text-slate-400 mt-0.5">
@@ -2166,11 +1692,15 @@ export const TournamentView: React.FC<TournamentViewProps> = ({
         <div className="flex flex-wrap items-center gap-1.5">
           {allAvailableBots.map((bot) => {
             const isSelected = participantBots.some((p) => p.id === bot.id);
+            // D1 kan bare velges på 5×5 foreløpig
+            const isDisabled = !isSelected && !isPlayableInFormat(bot);
             return (
               <button
                 key={bot.id}
                 type="button"
+                disabled={isDisabled}
                 onClick={() => {
+                  if (isDisabled) return;
                   const currentIds = participantBots.map((p) => p.id);
                   if (currentIds.includes(bot.id)) {
                     if (currentIds.length <= 2) return;
@@ -2183,7 +1713,9 @@ export const TournamentView: React.FC<TournamentViewProps> = ({
                     );
                   }
                 }}
-                className={`px-2.5 py-1 rounded-lg border text-xs font-mono tabular-nums flex items-center gap-1.5 transition cursor-pointer ${
+                className={`px-2.5 py-1 rounded-lg border text-xs font-mono tabular-nums flex items-center gap-1.5 transition ${
+                  isDisabled ? 'opacity-40 cursor-not-allowed' : 'cursor-pointer'
+                } ${
                   isSelected
                     ? bot.isUserBot
                       ? 'bg-purple-400 text-slate-950 border-purple-300 font-bold shadow'
@@ -2215,6 +1747,9 @@ export const TournamentView: React.FC<TournamentViewProps> = ({
             );
           })}
         </div>
+        {boardFormat !== '5x5' && allAvailableBots.some((b) => getBotSearchDepth(b) > 0) && (
+          <p className="text-[11px] text-slate-500">D1 spiller foreløpig bare 5×5.</p>
+        )}
       </div>
 
       {/* Progress, Speed & Series Format Bar */}
@@ -2233,7 +1768,7 @@ export const TournamentView: React.FC<TournamentViewProps> = ({
           </div>
           <span className="text-[11px] font-mono text-emerald-300 hidden sm:inline-flex items-center gap-1">
             <Zap className="w-3 h-3 text-amber-400" />
-            {boardsPerRound} partier/runde · 50-trekks remis
+            {boardsPerRound} partier/runde · maks {maxPlies} halvtrekk = remis
           </span>
         </div>
 
@@ -2301,9 +1836,9 @@ export const TournamentView: React.FC<TournamentViewProps> = ({
             </div>
           </div>
 
-          {/* Multi-Tournament Series Runner (Automatically disables training) */}
+          {/* Multi-Tournament Series Runner */}
           <div className="flex items-center gap-1.5">
-            <span className="text-xs text-slate-400">Flerserie (Trening AV):</span>
+            <span className="text-xs text-slate-400">Flerserie:</span>
             <div className="flex items-center gap-1 bg-slate-950 p-1 rounded-lg border border-slate-800">
               {[3, 5, 10].map((cnt) => (
                 <button
@@ -2404,7 +1939,7 @@ export const TournamentView: React.FC<TournamentViewProps> = ({
                   {activeMatch?.status === 'completed'
                     ? `${activeMatch.result} (${activeMatch.reason})`
                     : activeMatch?.status === 'playing'
-                    ? `Spiller (${activeMatch.moves.length} / ${MAX_TOURNAMENT_MOVES} trekk)`
+                    ? `Spiller (${activeMatch.moves.length} / ${maxPlies} halvtrekk)`
                     : 'Ikke startet'}
                 </span>
               </div>
@@ -2634,7 +2169,7 @@ export const TournamentView: React.FC<TournamentViewProps> = ({
                 </div>
 
                 <span className="text-xs font-mono text-slate-400 tabular-nums">
-                  Trekk {displayed5x5.plyCount} / {activeMatch?.moves.length || 0} (maks {MAX_TOURNAMENT_MOVES}) · V(s) ={' '}
+                  Halvtrekk {displayed5x5.plyCount} / {activeMatch?.moves.length || 0} (maks {maxPlies}) · V(s) ={' '}
                   <span className="text-sky-400 font-semibold">
                     {displayed5x5.valueScore >= 0
                       ? `+${displayed5x5.valueScore.toFixed(3)}`
@@ -2686,7 +2221,7 @@ export const TournamentView: React.FC<TournamentViewProps> = ({
                     </span>
                   </h2>
                   <p className="text-[11px] text-slate-400 mt-0.5">
-                    Seier = 1,0 poeng · Remis (inkl. {MAX_TOURNAMENT_MOVES} trekk nådd) = 0,5 poeng · Tap = 0,0 poeng ({gamesPerBot} kamper per deltaker)
+                    Seier = 1,0 poeng · Remis (inkl. {maxPlies} halvtrekk nådd) = 0,5 poeng · Tap = 0,0 poeng ({gamesPerBot} kamper per deltaker)
                   </p>
                 </div>
                 <div className="flex flex-wrap items-center gap-2">
@@ -2768,33 +2303,6 @@ export const TournamentView: React.FC<TournamentViewProps> = ({
                     </button>
                   )}
 
-                  {boardFormat === '5x5' && (
-                    <div className="flex items-center gap-1 bg-slate-950 border border-slate-800 p-1 rounded-lg">
-                      <span className="text-[11px] text-slate-400 px-1.5">Turneringstrening:</span>
-                      <button
-                        type="button"
-                        onClick={() => handleSetAllBotsTraining(true)}
-                        className={`px-2 py-0.5 rounded text-[11px] font-semibold cursor-pointer ${
-                          trainingEnabledBotIds.length === participantBots.length
-                            ? 'bg-emerald-400 text-slate-950 font-bold'
-                            : 'text-slate-300 hover:text-white bg-slate-900'
-                        }`}
-                      >
-                        PÅ for alle
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => handleSetAllBotsTraining(false)}
-                        className={`px-2 py-0.5 rounded text-[11px] font-semibold cursor-pointer ${
-                          trainingEnabledBotIds.length === 0
-                            ? 'bg-slate-700 text-white font-bold'
-                            : 'text-slate-400 hover:text-white bg-slate-900'
-                        }`}
-                      >
-                        AV for alle
-                      </button>
-                    </div>
-                  )}
                   <span className="text-xs font-mono text-slate-300 bg-slate-950 border border-slate-800 px-2.5 py-1 rounded-lg">
                     Spilte partier: <strong className="text-amber-400">{completedCount}</strong> / {totalCount}
                   </span>
@@ -2822,7 +2330,7 @@ export const TournamentView: React.FC<TournamentViewProps> = ({
                           ? '↑'
                           : ''}
                       </th>
-                      <th className="py-2.5 px-2 text-center font-mono">Trening / Hjernekilde</th>
+                      <th className="py-2.5 px-2 text-center font-mono">Hjernekilde</th>
                       <th className="py-2.5 px-2 text-center font-mono">Spilte kamper</th>
                       <th className="py-2.5 px-2 text-center font-mono text-emerald-400">Seire</th>
                       <th className="py-2.5 px-2 text-center font-mono text-amber-300">Remis</th>
@@ -2888,9 +2396,6 @@ export const TournamentView: React.FC<TournamentViewProps> = ({
                         (activeMatch.whiteBotId === row.bot.id ||
                           activeMatch.blackBotId === row.bot.id);
 
-                      const isTraining = trainingEnabledBotIds.includes(row.bot.id);
-                      const trainSess = trainingSessionsRef.current.get(row.bot.id);
-                      const nextVarPreview = getNextVariantInfo(labBots, row.bot);
                       const saveEligibility = ratingSaveEligibilityByBotId.get(row.bot.id);
                       const scorePct =
                         row.played > 0 ? Math.round((row.points / row.played) * 100) : 0;
@@ -2959,32 +2464,8 @@ export const TournamentView: React.FC<TournamentViewProps> = ({
                               <span className="px-2 py-1 rounded-lg text-[11px] font-bold bg-purple-500/15 border border-purple-400/30 text-purple-200">
                                 Kopi av {row.bot.attachedBrainMTag || 'M0'}
                               </span>
-                            ) : boardFormat !== '5x5' ? (
-                              <span className="text-[11px] text-slate-500">
-                                Kun 5×5
-                              </span>
                             ) : (
-                              <button
-                                type="button"
-                                onClick={() => handleToggleBotTraining(row.bot.id)}
-                                className={`px-2 py-1 rounded-lg text-[11px] font-bold border transition-colors cursor-pointer whitespace-nowrap ${
-                                  isTraining
-                                    ? 'bg-emerald-500/20 border-emerald-400/50 text-emerald-300'
-                                    : 'bg-slate-900 border-slate-800 text-slate-500 hover:text-slate-300'
-                                }`}
-                                title={`Bruk turneringen som trening for ${row.bot.mTag} og opprett variant ${nextVarPreview.mTag}`}
-                              >
-                                {isTraining ? (
-                                  <span>
-                                    Trener → {nextVarPreview.mTag}
-                                    {trainSess && trainSess.addedSteps > 0
-                                      ? ` (+${trainSess.addedSteps})`
-                                      : ''}
-                                  </span>
-                                ) : (
-                                  <span>AV (→ {nextVarPreview.mTag})</span>
-                                )}
-                              </button>
+                              <span className="text-[11px] text-slate-500">–</span>
                             )}
                           </td>
                           <td className="py-2.5 px-2 text-center font-mono tabular-nums">
@@ -3099,9 +2580,7 @@ export const TournamentView: React.FC<TournamentViewProps> = ({
                       <td className="py-2 px-3 font-bold text-slate-300" colSpan={2}>
                         Totalt ({numBots} valgte deltakere · {boardFormat})
                       </td>
-                      <td className="py-2 px-2 text-center text-emerald-300">
-                        {trainingEnabledBotIds.length} trener
-                      </td>
+                      <td className="py-2 px-2 text-center text-slate-500">–</td>
                       <td className="py-2 px-2 text-center text-slate-300 font-semibold">
                         {completedCount} / {totalCount} partier
                       </td>
@@ -3147,6 +2626,9 @@ export const TournamentView: React.FC<TournamentViewProps> = ({
                   </tfoot>
                 </table>
               </div>
+              <p className="px-4 pt-3 text-[11px] text-slate-400">
+                Turneringen måler bare. Alle botter er fryst og lærer ikke underveis.
+              </p>
 
               {/* POST-TOURNAMENT ELO UPDATE & VARIANT CREATION PANEL WITH EVEN/UNIQUE FILTER */}
               <div className="p-4 bg-slate-950/90 border-t border-slate-800 flex flex-col gap-3">
@@ -3201,76 +2683,8 @@ export const TournamentView: React.FC<TournamentViewProps> = ({
                       </span>
                     </div>
 
-                    {trainingEnabledBotIds.length > 0 && (
-                      <button
-                        type="button"
-                        onClick={handleSaveTrainedVariants}
-                        disabled={completedCount === 0}
-                        className={`px-4 py-2.5 rounded-xl text-xs font-bold shadow-lg transition-all flex items-center gap-1.5 cursor-pointer whitespace-nowrap shrink-0 ${
-                          completedCount > 0
-                            ? 'bg-amber-400 hover:bg-amber-300 text-slate-950 shadow-amber-400/20'
-                            : 'bg-slate-800 text-slate-500 cursor-not-allowed'
-                        }`}
-                      >
-                        <Zap className="w-4 h-4" />
-                        <span>
-                          Lagre treningsvarianter (
-                          {trainedVariantCandidates.filter((c) => c.eligible).length} /{' '}
-                          {trainedVariantCandidates.length} godkjente)
-                        </span>
-                      </button>
-                    )}
-
                   </div>
                 </div>
-
-                {/* Preview of trained variants (e.g. M21.1, M21.2) when training is enabled */}
-                {trainedVariantCandidates.length > 0 && (
-                  <div className="rounded-xl border border-amber-400/30 bg-slate-900/90 p-3 space-y-2">
-                    <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-                      <span className="font-bold text-amber-300">
-                        Kandidater til nye treningsvarianter ({trainedVariantCandidates.length} valgt for trening):
-                      </span>
-                      <span className="text-[11px] font-mono text-slate-400">
-                        Kun varianter på ledig partalls-rating lagres i bot-arkivet
-                      </span>
-                    </div>
-                    <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2">
-                      {trainedVariantCandidates.map((cand) => (
-                        <div
-                          key={cand.sourceBot.id}
-                          className={`rounded-lg border p-2 text-xs font-mono flex flex-col gap-1 ${
-                            cand.eligible
-                              ? 'bg-emerald-500/10 border-emerald-400/40 text-emerald-200'
-                              : 'bg-slate-950/80 border-slate-800 text-slate-400'
-                          }`}
-                        >
-                          <div className="flex items-center justify-between">
-                            <span className="font-bold text-white">
-                              {cand.sourceBot.mTag} → {cand.proposedMTag}
-                            </span>
-                            <span className="text-sky-300 font-bold">
-                              Rating {cand.finalRating}
-                            </span>
-                          </div>
-                          <div className="text-[10px] flex items-center justify-between">
-                            <span>+{cand.addedSteps} Adam-steg ({cand.trainedGames}k)</span>
-                            <span
-                              className={
-                                cand.eligible ? 'text-emerald-400 font-bold' : 'text-rose-400'
-                              }
-                            >
-                              {cand.eligible ? '✓ Godkjent' : '✕ Avvist'}
-                            </span>
-                          </div>
-                          <div className="text-[10px] text-slate-400 truncate" title={cand.reason}>
-                            {cand.reason}
-                          </div>
-                        </div>
-                      ))}
-                    </div>
-                  </div>
-                )}
 
                 {calibrationSavedMsg && (
                   <div className="rounded-xl bg-emerald-500/15 border border-emerald-400/40 px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs text-emerald-200">
@@ -3357,8 +2771,8 @@ export const TournamentView: React.FC<TournamentViewProps> = ({
                           <span>Bord #{match.boardNumber}</span>
                           <span>
                             {match.moves.length > 0
-                              ? `${match.moves.length}/${MAX_TOURNAMENT_MOVES} trekk`
-                              : `Maks ${MAX_TOURNAMENT_MOVES} trekk`}
+                              ? `${match.moves.length}/${maxPlies} halvtrekk`
+                              : `Maks ${maxPlies} halvtrekk`}
                           </span>
                         </div>
 

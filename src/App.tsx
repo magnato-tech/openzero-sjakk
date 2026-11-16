@@ -21,6 +21,7 @@ import {
   Puzzle,
   Shield,
   Trophy,
+  Swords,
   Layers,
   SlidersHorizontal,
 } from 'lucide-react';
@@ -50,6 +51,7 @@ import { NeuralTrainingLabView } from './components/NeuralTrainingLabView';
 import { TournamentView } from './components/TournamentView';
 import { LabBotsManagerView } from './components/LabBotsManagerView';
 import { AvaKonfigView } from './components/AvaKonfigView';
+import { DuelView } from './components/DuelView';
 import {
   LabTournamentBot,
   loadOrInitializeEightLabTournamentBots,
@@ -95,7 +97,8 @@ type ActiveView =
   | 'neural-lab'
   | 'lab-bots'
   | 'tournament'
-  | 'ava-config';
+  | 'ava-config'
+  | 'duel';
 
 export default function App() {
   const [currentView, setCurrentView] = useState<ActiveView>(() => {
@@ -111,7 +114,8 @@ export default function App() {
           saved === 'neural-lab' ||
           saved === 'lab-bots' ||
           saved === 'tournament' ||
-          saved === 'ava-config')
+          saved === 'ava-config' ||
+          saved === 'duel')
       ) {
         return saved;
       }
@@ -879,6 +883,19 @@ export default function App() {
 
             <button
               type="button"
+              onClick={() => setCurrentView('duel')}
+              className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold transition-all cursor-pointer ${
+                currentView === 'duel'
+                  ? 'bg-amber-400 text-slate-950 shadow-sm font-bold'
+                  : 'text-slate-300 hover:text-white'
+              }`}
+            >
+              <Swords className="w-3.5 h-3.5" />
+              <span>Duell</span>
+            </button>
+
+            <button
+              type="button"
               onClick={() => setCurrentView('ava-config')}
               className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold transition-all cursor-pointer ${
                 currentView === 'ava-config'
@@ -1048,6 +1065,9 @@ export default function App() {
             onTrainBotInLab={handleSendBotToTrainingLab}
           />
         )}
+
+        {/* VIEW 4F: Duell (to botter mot hverandre med fryste hjerner, endrer ingen rating) */}
+        {currentView === 'duel' && <DuelView labBots={labTournamentBots} userBots={bots} />}
 
         {/* VIEW 4E: AvaKonfig (barnebotter og eksport av hjernebiblioteket) */}
         {currentView === 'ava-config' && (
