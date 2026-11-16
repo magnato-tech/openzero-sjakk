@@ -14,6 +14,7 @@ import {
 } from '../neuralLab/labTournamentBots';
 import { loadLatestValidCheckpointFromIDB } from '../neuralLab/checkpointStore';
 import { LabBotDetailView } from './LabBotDetailView';
+import { getProvisionalStartRating } from '../neuralLab/provisionalRating';
 import type { BotProfile } from '../types/bot';
 import { AVA_BOT_RATING, AVA_BOT_PLAYSTYLE_LABEL } from '../services/avaBots';
 import {
@@ -161,6 +162,7 @@ export const LabBotsManagerView: React.FC<LabBotsManagerViewProps> = ({
     return (
       <LabBotDetailView
         bot={detailBot}
+        allBots={labBots}
         onBack={() => setDetailBotId(null)}
         onCreateDepthVariant={(b, depth) => {
           void handleCreateDepthVariant(b, depth);
@@ -418,6 +420,8 @@ export const LabBotsManagerView: React.FC<LabBotsManagerViewProps> = ({
                   {RATING_BOARD_FORMATS.map((fmt) => {
                     const rating = getRegisteredRating(bot, fmt);
                     const games = getBotFormatGames(bot, fmt);
+                    const provisional =
+                      rating === null ? getProvisionalStartRating(bot, labBots, fmt) : null;
                     return (
                       <td key={fmt} className="py-2.5 px-3">
                         {rating === null ? (
@@ -426,6 +430,14 @@ export const LabBotsManagerView: React.FC<LabBotsManagerViewProps> = ({
                             {games > 0 && (
                               <div className="text-[10px] text-slate-500">
                                 {games}/{MIN_RATING_GAMES} partier
+                              </div>
+                            )}
+                            {provisional && (
+                              <div
+                                className="text-[10px] text-amber-400/90"
+                                title={provisional.explanation}
+                              >
+                                start ≈ {provisional.rating} (foreløpig)
                               </div>
                             )}
                           </>

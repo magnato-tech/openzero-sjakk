@@ -10,6 +10,7 @@ import {
 } from '../neuralLab/labTournamentBots';
 import { buildDepthComparisonRows } from '../neuralLab/depthComparison';
 import { LabBotDetailView } from './LabBotDetailView';
+import { getProvisionalStartRating } from '../neuralLab/provisionalRating';
 import {
   MIN_RATING_GAMES,
   getRegisteredRating,
@@ -58,7 +59,9 @@ export const DepthComparisonView: React.FC<DepthComparisonViewProps> = ({ labBot
   // Må ligge etter alle hooks i komponenten
   const detailBot = detailBotId ? labBots.find((b) => b.id === detailBotId) : undefined;
   if (detailBot) {
-    return <LabBotDetailView bot={detailBot} onBack={() => setDetailBotId(null)} />;
+    return (
+      <LabBotDetailView bot={detailBot} allBots={labBots} onBack={() => setDetailBotId(null)} />
+    );
   }
 
   const { rows, depths, excluded } = comparison;
@@ -198,6 +201,17 @@ export const DepthComparisonView: React.FC<DepthComparisonViewProps> = ({ labBot
                                     {games}/{MIN_RATING_GAMES} partier
                                   </div>
                                 )}
+                                {(() => {
+                                  const provisional = getProvisionalStartRating(bot, labBots, format);
+                                  return provisional ? (
+                                    <div
+                                      className="text-[10px] text-amber-400/90 mt-0.5 font-mono"
+                                      title={provisional.explanation}
+                                    >
+                                      start ≈ {provisional.rating} (foreløpig)
+                                    </div>
+                                  ) : null;
+                                })()}
                               </>
                             ) : (
                               <>

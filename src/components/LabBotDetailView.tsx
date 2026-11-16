@@ -11,6 +11,7 @@ import {
   formatBotDisplayTag,
 } from '../neuralLab/labTournamentBots';
 import { TOTAL_PARAMS } from '../neuralLab/mlpNetwork';
+import { getProvisionalStartRating } from '../neuralLab/provisionalRating';
 import {
   computeLayerStats,
   computeTotalL2,
@@ -37,6 +38,8 @@ interface LabBotDetailViewProps {
   existingDepthVariant?: LabTournamentBot;
   /** Åpner en annen bot (brukes for å gå til D1-versjonen). */
   onOpenBot?: (id: string) => void;
+  /** Alle botter i listen. Brukes for foreløpig startrating. Uten prop vises ingen foreløpig verdi. */
+  allBots?: LabTournamentBot[];
 }
 
 const FORMAT_LABEL: Record<RatingBoardFormat, string> = {
@@ -152,11 +155,17 @@ const InfoTile: React.FC<{ label: string; value: React.ReactNode; mono?: boolean
 
 // ---------- Seksjon 2: rating ----------
 
-const RatingCard: React.FC<{ bot: LabTournamentBot; fmt: RatingBoardFormat }> = ({ bot, fmt }) => {
+const RatingCard: React.FC<{
+  bot: LabTournamentBot;
+  fmt: RatingBoardFormat;
+  allBots: LabTournamentBot[];
+}> = ({ bot, fmt, allBots }) => {
   const rating = getRegisteredRating(bot, fmt);
   const games = getBotFormatGames(bot, fmt);
   const badge = STATUS_BADGE[ratingStatusFor(bot, fmt)];
   const tierCls = RATING_TIER_TEXT_CLASS[ratingTierForGames(games)];
+  // Foreløpig startrating vises kun når botten ikke har ratingpartier i formatet (lagres aldri).
+  const provisional = rating === null ? getProvisionalStartRating(bot, allBots, fmt) : null;
   return (
     <div className="bg-slate-950/70 border border-slate-800 rounded-xl p-4 flex flex-col gap-2 min-w-0">
       <div className="flex items-center justify-between gap-2">
@@ -172,6 +181,12 @@ const RatingCard: React.FC<{ bot: LabTournamentBot; fmt: RatingBoardFormat }> = 
       >
         {rating === null ? 'Ikke målt' : nb(rating)}
       </div>
+      {provisional && (
+        <div className="text-xs font-mono text-amber-400/90" title={provisional.explanation}>
+          start ≈ {nb(provisional.rating)} (foreløpig)
+          <div className="text-[11px] text-slate-500 mt-0.5">{provisional.explanation}</div>
+        </div>
+      )}
       <div className="text-xs text-slate-400 font-mono">
         Ratingpartier: {nb(games)}
         {games < MIN_RATING_GAMES && ` (${games}/${MIN_RATING_GAMES} før rating registreres)`}
@@ -489,6 +504,7 @@ export const LabBotDetailView: React.FC<LabBotDetailViewProps> = ({
   onCreateDepthVariant,
   existingDepthVariant,
   onOpenBot,
+  allBots,
 }) => {
   // Bekreftelse vises på siden (ikke window.confirm, som nettleserpanelet i appen ikke viser).
   const [confirmingDepthVariant, setConfirmingDepthVariant] = React.useState(false);
@@ -631,7 +647,7 @@ export const LabBotDetailView: React.FC<LabBotDetailViewProps> = ({
       <Section title="2. Rating per brettformat">
         <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4 gap-4">
           {RATING_BOARD_FORMATS.map((fmt) => (
-            <RatingCard key={fmt} bot={bot} fmt={fmt} />
+            <RatingCard key={fmt} bot={bot} fmt={fmt} allBots={allBots ?? [bot]} />
           ))}
         </div>
         <p className="text-xs text-slate-500 italic leading-relaxed">

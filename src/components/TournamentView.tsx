@@ -34,12 +34,12 @@ import {
   computeBotFormatKFactor,
   getBotSearchDepth,
   RatingBoardFormat,
-  UNMEASURED_START_RATING,
   getBotFormatRating,
   getBotFormatGames,
   withBotFormatRating,
   formatBotDisplayTag,
 } from '../neuralLab/labTournamentBots';
+import { getTournamentStartRating } from '../neuralLab/provisionalRating';
 import {
   TournamentBoardFormat,
   TOURNAMENT_BOARD_FORMATS,
@@ -64,14 +64,16 @@ import { doc, setDoc } from 'firebase/firestore';
 
 /**
  * Startrating for en deltaker i en brettstørrelse (brukes i standings, Elo og forhåndsvisninger).
- * Brukerbotter er fast på AVA_BOT_RATING. GenM-botter uten måling i størrelsen starter provisorisk på 100.
+ * Brukerbotter er fast på AVA_BOT_RATING. GenM-botter uten ratingpartier i størrelsen får en
+ * foreløpig startrating (se provisionalRating.ts). Den lagres aldri som rating.
  */
 function formatStartRating(
   bot: LabTournamentBot & { isUserBot?: boolean },
-  fmt: RatingBoardFormat
+  fmt: RatingBoardFormat,
+  allBots: LabTournamentBot[]
 ): number {
   if (bot.isUserBot) return AVA_BOT_RATING;
-  return getBotFormatRating(bot, fmt) ?? UNMEASURED_START_RATING;
+  return getTournamentStartRating(bot, allBots, fmt).rating;
 }
 
 /** Tekst for rating i UI: «Ikke målt» dersom botten ikke har rating i valgt størrelse. */
@@ -548,7 +550,7 @@ export const TournamentView: React.FC<TournamentViewProps> = ({
       const seriesSeed = seriesStartRatings?.get(bot.id);
       const profileRating = seriesSeed
         ? Math.max(10, Math.round(seriesSeed.elo || 100))
-        : Math.max(10, Math.round(formatStartRating(bot, boardFormat) || 100));
+        : Math.max(10, Math.round(formatStartRating(bot, boardFormat, labBots) || 100));
       const priorFormatGames = seriesSeed
         ? Math.max(0, seriesSeed.games)
         : Math.max(0, getBotFormatGames(bot, boardFormat));
@@ -700,7 +702,7 @@ export const TournamentView: React.FC<TournamentViewProps> = ({
       completedCount: doneCount,
       totalCount: matches.length,
     };
-  }, [matches, participantBots, boardFormat, seriesStartRatings]);
+  }, [matches, participantBots, boardFormat, seriesStartRatings, labBots]);
 
   // Sorted standings according to user's selected column sort (default: Turn-Elo descending)
   const displayedStandings = useMemo(() => {
@@ -903,7 +905,7 @@ export const TournamentView: React.FC<TournamentViewProps> = ({
           const isKid = participantBots.find((p) => p.id === id)?.isUserBot;
           if (!botObj || isKid) continue;
           tournamentSeed.set(id, {
-            elo: Math.max(10, Math.round(formatStartRating(botObj, boardFormat) || 100)),
+            elo: Math.max(10, Math.round(formatStartRating(botObj, boardFormat, labBots) || 100)),
             games: Math.max(0, getBotFormatGames(botObj, boardFormat)),
           });
         }
@@ -953,7 +955,7 @@ export const TournamentView: React.FC<TournamentViewProps> = ({
           const botObj = workingBotsMap.get(id);
           if (botObj) {
             eloMap.set(id, {
-              elo: Math.max(10, Math.round(formatStartRating(botObj, boardFormat) || 100)),
+              elo: Math.max(10, Math.round(formatStartRating(botObj, boardFormat, labBots) || 100)),
               games: Math.max(0, getBotFormatGames(botObj, boardFormat)),
             });
           }
@@ -1015,9 +1017,9 @@ export const TournamentView: React.FC<TournamentViewProps> = ({
           const simulatedBot = workingBotsMap.get(originalBot.id);
           if (!simulatedBot) return originalBot;
 
-          const candidateRating = Math.round(formatStartRating(simulatedBot, boardFormat));
+          const candidateRating = Math.round(formatStartRating(simulatedBot, boardFormat, labBots));
           approvedSeriesTags.push(
-            `${formatBotDisplayTag(originalBot)} (${formatStartRating(originalBot, boardFormat)} → ${candidateRating})`
+            `${formatBotDisplayTag(originalBot)} (${formatStartRating(originalBot, boardFormat, labBots)} → ${candidateRating})`
           );
 
           return {
@@ -2434,7 +2436,21 @@ export const TournamentView: React.FC<TournamentViewProps> = ({
                             </span>
                           </td>
                           <td className="py-2.5 px-2 text-right font-mono tabular-nums text-amber-300 font-bold">
-                            {row.initialElo}
+                            {(() => {
+                              const prov =
+                                row.bot.isUserBot || seriesStartRatings?.has(row.bot.id)
+                                  ? null
+                                  : getTournamentStartRating(row.bot, labBots, boardFormat).provisional;
+                              if (!prov) return row.initialElo;
+                              return (
+                                <span title={prov.explanation}>
+                                  ≈ {row.initialElo}{' '}
+                                  <span className="text-[10px] font-sans font-normal text-amber-400">
+                                    foreløpig
+                                  </span>
+                                </span>
+                              );
+                            })()}
                           </td>
                           <td
                             className="py-2.5 px-2 text-center font-mono tabular-nums text-[11px] text-slate-400"

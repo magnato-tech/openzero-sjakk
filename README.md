@@ -109,6 +109,13 @@ npm run lint
 - Vi tildeler aldri en bot en vilkårlig verdi (for eksempel 800 eller 1000) og behandler den som målt rating.
 - Nye botversjoner har **ukjent rating** («Ikke målt») til de er kalibrert i en ratingturnering.
 - Hvis beregningen trenger en startverdi for en bot uten rating, er dette en **foreløpig startverdi**. Den skal holdes tydelig adskilt fra bekreftet rating og aldri vises eller eksporteres som målt rating.
+- **Foreløpig startrating** gjelder bare botter med **0 ratingpartier** i brettstørrelsen. Den regnes ut slik:
+  - En D0-bot som har slått en tidligere versjon, starter på ratingen til versjonen den slo, pluss gjennomsnittlig økning per versjon. Økningen er stigningstallet gjennom de målte D0-bottene (minst 3, ellers standard 12 poeng per versjon). Har den slåtte versjonen ingen rating, går regelen et steg lenger tilbake.
+  - En D1-versjon starter på D0-versjonens rating pluss gjennomsnittlig D-gevinst fra Dybde-tabellen. Finnes ingen målte par ennå, brukes D0-versjonens rating.
+  - Botter uten grunnlag, for eksempel 6×6 og 8×8 der ingen er målt, starter på 100.
+  - Barnebotter (kids) står alltid fast på 100.
+  - Den foreløpige verdien lagres aldri som rating, regnes ut på nytt hver gang og eksporteres aldri. Eksporten krever fortsatt 10 ratingpartier.
+  - Etter første turnering med lagring har botten ekte ratingpartier og følger reglene over.
 - En rating skal kunne underbygges av kampresultatene den bygger på.
 - Under tidligere trening fikk de beste bottene beregnet rating over 300. Det tilsvarer omtrent 200 poeng framgang fra utgangspunktet 100, men bare dersom målingene brukte samme kalibrering. Disse tallene regnes ikke som bekreftet før de er målt på nytt etter reglene her.
 
