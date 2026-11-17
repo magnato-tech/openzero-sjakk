@@ -41,7 +41,8 @@ import {
   isSixBySixBrainBot,
   isEightByEightBrainBot,
   getBotBrainFormat,
-  createNetForBot,
+  createNetForBotOnBoard,
+  canBotPlayOnBoard,
 } from '../neuralLab/labTournamentBots';
 import { getTournamentStartRating } from '../neuralLab/provisionalRating';
 import {
@@ -327,15 +328,10 @@ export const TournamentView: React.FC<TournamentViewProps> = ({
   }, [labBots, userBotParticipants]);
 
   // Support 2 to 32 participant bots (GenM bots + selected Mine botter bots)
-  // D1 spiller foreløpig ikke på 6×6: der er D1-botter ikke med i partiene.
-  // 6×6-hjerner spiller bare på 6×6 og bare på D0.
-  // 8×8-hjerner (842 inntak) spiller bare på 8×8 og bare på D0. 5×5-botter som før.
+  // Regler per brett og hjerne i canBotPlayOnBoard (labTournamentBots.ts): 5×5-botter som før,
+  // 6M spiller 6×6 og 8×8 (bare D0), 8M spiller bare 8×8 (bare D0).
   const isPlayableInFormat = useCallback(
-    (b: ExtendedTournamentParticipant) => {
-      if (getBotBrainFormat(b) === '6x6') return boardFormat === '6x6' && getBotSearchDepth(b) === 0;
-      if (isEightByEightBrainBot(b)) return boardFormat === '8x8' && getBotSearchDepth(b) === 0;
-      return boardFormat !== '6x6' || getBotSearchDepth(b) === 0;
-    },
+    (b: ExtendedTournamentParticipant) => canBotPlayOnBoard(b, boardFormat),
     [boardFormat]
   );
 
@@ -456,14 +452,15 @@ export const TournamentView: React.FC<TournamentViewProps> = ({
   // Settes true ved Start i «Se partiene»: ratingen lagres automatisk når turneringen er ferdig
   const autoSaveWhenFinishedRef = useRef<boolean>(false);
 
-  // Cache instantiated MlpValueNetwork for every GenM bot AND every «Mine botter» participant
+  // Nett per bot for valgt brett. 6M på 8×8 får det utvidede 842-nettet (mellomlagret i labTournamentBots.ts)
   const netById = useMemo(() => {
     const map = new Map<string, MlpValueNetwork>();
     for (const bot of allAvailableBots) {
-      map.set(bot.id, createNetForBot(bot));
+      if (!canBotPlayOnBoard(bot, boardFormat)) continue;
+      map.set(bot.id, createNetForBotOnBoard(bot, boardFormat, labBots));
     }
     return map;
-  }, [allAvailableBots]);
+  }, [allAvailableBots, boardFormat, labBots]);
 
   const botById = useMemo(() => {
     const map = new Map<string, ExtendedTournamentParticipant>();
@@ -1634,6 +1631,11 @@ export const TournamentView: React.FC<TournamentViewProps> = ({
                 >
                   {formatRatingDisplay(bot, boardFormat)}
                 </span>
+                {boardFormat === '8x8' && isSixBySixBrainBot(bot) && (
+                  <span className={`text-[10px] ${isSelected ? 'text-slate-900' : 'text-sky-300'}`}>
+                    {bot.mTag} · spiller 8×8 utvidet
+                  </span>
+                )}
                 {isSelected && <span className="text-[10px]">✓</span>}
               </button>
             );
@@ -1642,7 +1644,7 @@ export const TournamentView: React.FC<TournamentViewProps> = ({
         {boardFormat === '6x6' && allAvailableBots.some((b) => getBotSearchDepth(b) > 0) && (
           <p className="text-[11px] text-slate-500">D1 spiller foreløpig ikke på 6×6.</p>
         )}
-        {boardFormat !== '6x6' && allAvailableBots.some((b) => isSixBySixBrainBot(b)) && (
+        {boardFormat === '5x5' && allAvailableBots.some((b) => isSixBySixBrainBot(b)) && (
           <p className="text-[11px] text-slate-500">Spiller bare på 6×6</p>
         )}
         {boardFormat !== '8x8' && allAvailableBots.some((b) => isEightByEightBrainBot(b)) && (

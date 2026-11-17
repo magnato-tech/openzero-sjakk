@@ -184,11 +184,11 @@ export const HumanVsBotView: React.FC<HumanVsBotViewProps> = ({ participants, ne
   const temp8Ref = useRef<Float32Array>(new Float32Array(INPUT_DIM_8X8));
   const repRef = useRef<Map<string, number>>(new Map());
 
-  // 5×5-brett: bare 5×5-hjerner. 8×8-brett: 5×5-hjerner, og 8×8-hjerner bare som D0.
+  // 5×5-brett: bare 5×5-hjerner. 8×8-brett: 5×5-hjerner, og 6M- og 8M-hjerner bare som D0 (6M spiller 842-nettet).
   const available: Participant[] = participants.filter((p) =>
     fmt === '5x5'
       ? p.brainFormat === '5x5'
-      : p.brainFormat === '5x5' || (p.brainFormat === '8x8' && p.searchDepth === 0)
+      : p.brainFormat === '5x5' || ((p.brainFormat === '8x8' || p.brainFormat === '6x6') && p.searchDepth === 0)
   );
   const bot: Participant | undefined =
     available.find((p) => p.key === botPick) ??
@@ -203,6 +203,7 @@ export const HumanVsBotView: React.FC<HumanVsBotViewProps> = ({ participants, ne
   let depthNote: string | null = null;
   if (bot?.isKids) depthNote = 'Barnebotter er alltid D0.';
   else if (bot?.brainFormat === '8x8') depthNote = '8×8-hjerner spiller alltid D0.';
+  else if (bot?.brainFormat === '6x6') depthNote = '6×6-hjerner spiller på 8×8 alltid D0.';
 
   // Bottens trekk: kjøres etter en kort pause når det er bottens tur
   useEffect(() => {

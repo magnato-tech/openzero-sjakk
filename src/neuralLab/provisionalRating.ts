@@ -180,6 +180,11 @@ function provisionalFor(
     };
   }
 
+  // 6M-bot på 8×8 uten målt rating: 6×6-ratingen overføres ikke (ulike skalaer), så den er ikke målt (100).
+  if (isSixBySixBrainBot(bot) && ctx.fmt === '8x8') {
+    return fallback('Utvidet 6M på 8×8 (ikke målt)');
+  }
+
   // 6×6-hjerne uten egen slåtte-referanse: bygges på 5×5-botten den ble utvidet fra.
   if (isSixBySixBrainBot(bot) && ctx.fmt === '6x6' && !bot.defeatedRefId) {
     const source =

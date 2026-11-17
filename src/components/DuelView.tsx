@@ -10,6 +10,8 @@ import {
   getBotBrainFormat,
   formatBotDisplayTag,
   createNetForBot,
+  createNetForBotOnBoard,
+  canBotPlayOnBoard,
 } from '../neuralLab/labTournamentBots';
 import { playOneGame, defaultMaxPliesFor } from '../neuralLab/matchRunner';
 import type { GameBoardFormat, GameEndKind } from '../neuralLab/matchRunner';
@@ -195,18 +197,25 @@ export const DuelView: React.FC<DuelViewProps> = ({ labBots, userBots }) => {
     return list;
   }, [labSorted, userBots]);
 
-  // Nettet lages etter botens hjernetype: 5×5 (335), 6×6 (478) eller 8×8 (842 inntak)
-  const netByKey = useMemo(() => {
+  // Nett per bot for brettet som er valgt i duellen (nettene bygges på nytt når brettet endres).
+  // 6M på 8×8 får det utvidede 842-nettet. Barnebotter har alltid nullvekter og 5×5-nett.
+  const netByKeyForBoard = (board: GameBoardFormat): Map<string, MlpValueNetwork> => {
     const map = new Map<string, MlpValueNetwork>();
+    for (const b of labSorted) {
+      if (!canBotPlayOnBoard(b, board)) continue;
+      map.set(`lab:${b.id}`, createNetForBotOnBoard(b, board, labSorted));
+    }
     for (const p of participants) {
-      map.set(p.key, createNetForBot({ brainFormat: p.brainFormat, weights: p.weights }));
+      if (p.isKids) map.set(p.key, createNetForBot({ brainFormat: p.brainFormat, weights: p.weights }));
     }
     return map;
-  }, [participants]);
+  };
+  // «Meg mot bot» har eget brettvalg (5×5 og 8×8). Nettene der bygges for 8×8, så 6M-botter (D0) spiller 842-nettet.
+  const humanNetByKey = useMemo(() => netByKeyForBoard('8x8'), [labSorted, participants]);
 
-  // «Meg mot bot» har bare 5×5 og 8×8, så 6×6-hjerner sendes ikke dit
+  // 6M-botter (D0) vises i «Meg mot bot»; HumanVsBotView velger selv brett og filtrerer på hjerne
   const humanParticipants = useMemo<Participant[]>(
-    () => participants.filter((p) => p.brainFormat !== '6x6'),
+    () => participants.filter((p) => p.brainFormat !== '6x6' || p.searchDepth === 0),
     [participants]
   );
 
@@ -217,6 +226,7 @@ export const DuelView: React.FC<DuelViewProps> = ({ labBots, userBots }) => {
 
   // Konfigurasjon
   const [board, setBoard] = useState<GameBoardFormat>('5x5');
+  const netByKey = useMemo(() => netByKeyForBoard(board), [labSorted, participants, board]);
   const [countInput, setCountInput] = useState<number>(100);
   const [aKeyPick, setAKeyPick] = useState<string | null>(null);
   const [bKeyPick, setBKeyPick] = useState<string | null>(null);
@@ -263,7 +273,10 @@ export const DuelView: React.FC<DuelViewProps> = ({ labBots, userBots }) => {
     if (board === '6x6') {
       return p.brainFormat === '6x6' || (p.brainFormat === '5x5' && (p.isKids || p.searchDepth === 0));
     }
-    return p.brainFormat === '5x5' || (p.brainFormat === '8x8' && p.searchDepth === 0);
+    return (
+      p.brainFormat === '5x5' ||
+      ((p.brainFormat === '8x8' || p.brainFormat === '6x6') && p.searchDepth === 0)
+    );
   });
   const pickAvailable = (key: string | null): Participant | undefined =>
     availableParticipants.find((p) => p.key === key) ??
@@ -271,9 +284,9 @@ export const DuelView: React.FC<DuelViewProps> = ({ labBots, userBots }) => {
   const aP = pickAvailable(aKeyPick ?? defaultAKey) ?? availableParticipants[0];
   const bP = pickAvailable(bKeyPick ?? defaultBKey) ?? availableParticipants[0];
 
-  // D1 på 5×5 og 8×8 for 5×5-lab-botter. 8×8-hjerner er alltid D0, barnebotter er alltid D0.
+  // D1 på 5×5 og 8×8 for 5×5-lab-botter. 6M- og 8M-hjerner er alltid D0, barnebotter er alltid D0.
   const depthAllowed = (p: Participant | undefined) =>
-    !!p && !p.isKids && board !== '6x6' && p.brainFormat !== '8x8';
+    !!p && !p.isKids && board !== '6x6' && p.brainFormat === '5x5';
   const effDepth = (p: Participant | undefined, pick: number | null): number => {
     if (!p || !depthAllowed(p)) return 0;
     return pick ?? (p.searchDepth === 1 ? 1 : 0);
@@ -486,7 +499,7 @@ export const DuelView: React.FC<DuelViewProps> = ({ labBots, userBots }) => {
       {modeSwitch}
 
       {mode === 'meg-mot-bot' ? (
-        <HumanVsBotView participants={humanParticipants} netByKey={netByKey} />
+        <HumanVsBotView participants={humanParticipants} netByKey={humanNetByKey} />
       ) : (
         <>
       {labBots.length === 0 && (

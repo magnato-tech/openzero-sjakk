@@ -13,6 +13,7 @@ import {
   RatingBoardFormat,
   getBotBrainFormat,
   getBotSearchDepth,
+  isRatingApplicable,
 } from '../neuralLab/labTournamentBots';
 import { loadLatestValidCheckpointFromIDB } from '../neuralLab/checkpointStore';
 import { LabBotDetailView } from './LabBotDetailView';
@@ -597,8 +598,8 @@ export const LabBotsManagerView: React.FC<LabBotsManagerViewProps> = ({
                     const games = getBotFormatGames(bot, fmt);
                     const provisional =
                       rating === null ? getProvisionalStartRating(bot, labBots, fmt) : null;
-                    // En 6×6- eller 8×8-hjerne har bare rating på sitt eget brett
-                    const notApplicable = getBotBrainFormat(bot) !== '5x5' && fmt !== getBotBrainFormat(bot);
+                    // 6M har rating på 6×6 og 8×8, 8M bare på 8×8, 5×5-botter på alle (plan 014)
+                    const notApplicable = !isRatingApplicable(bot, fmt);
                     return (
                       <td key={fmt} className="py-2.5 px-3">
                         {notApplicable ? (

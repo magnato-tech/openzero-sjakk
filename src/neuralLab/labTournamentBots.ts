@@ -72,10 +72,20 @@ export const RATING_BOARD_FORMATS: RatingBoardFormat[] = ['5x5', '6x6', '7x7', '
 /** Tilfeldig spill = 100 på alle brettstørrelser. Brukes som provisorisk startrating der en bot ikke er målt ennå. */
 export const UNMEASURED_START_RATING = 100;
 
+/**
+ * Om en rating i brettstørrelsen gjelder for botten. 5×5-botter: alle brett. 6M: 6×6 og 8×8 (egne ratinger,
+ * 8×8-ratingen er ikke 6×6-ratingen). 8M: bare 8×8. Andre brett er ikke aktuelle for hjernen.
+ */
+export function isRatingApplicable(bot: Pick<LabTournamentBot, 'brainFormat'>, fmt: RatingBoardFormat): boolean {
+  const brain = getBotBrainFormat(bot);
+  if (brain === '5x5') return true;
+  if (brain === '6x6') return fmt === '6x6' || fmt === '8x8';
+  return fmt === '8x8';
+}
+
 /** Rating for en bot i en gitt brettstørrelse. null = ikke målt. 5x5 leses fra initialLabElo. */
 export function getBotFormatRating(bot: LabTournamentBot, fmt: RatingBoardFormat): number | null {
-  const brain = getBotBrainFormat(bot);
-  if (brain !== '5x5' && brain !== fmt) return null; // En 6×6-hjerne har bare rating på 6×6, en 8×8-hjerne på 8×8
+  if (!isRatingApplicable(bot, fmt)) return null;
   if (fmt === '5x5') {
     // D1-versjon uten turneringspartier: initialLabElo er bare startverdien, ikke en måling.
     if (getBotSearchDepth(bot) > 0 && getBotFormatGames(bot, '5x5') === 0) return null;
@@ -121,7 +131,8 @@ export function withBotFormatRating(
  */
 export function normalizeBotFormatRatings(bot: LabTournamentBot): LabTournamentBot {
   if (getBotBrainFormat(bot) !== '5x5') {
-    // 6×6- og 8×8-hjerner har ingen 5×5-rating å speile
+    // 6×6- og 8×8-hjerner har ingen 5×5-rating å speile. Ratingene per brett kopieres uendret,
+    // og 6M-botens 6×6-rating speiles aldri inn i 8×8 (plan 014).
     return {
       ...bot,
       ratingByFormat: { ...(bot.ratingByFormat ?? {}) },
@@ -177,6 +188,67 @@ export function createNetForBot(bot: Pick<LabTournamentBot, 'brainFormat' | 'wei
   const net5 = new MlpValueNetwork();
   net5.restoreWeights(bot.weights);
   return net5;
+}
+
+/** Brettene som kan ha nett og partier. */
+export type PlayableBoardFormat = '5x5' | '6x6' | '8x8';
+
+/**
+ * Om botten kan spille på brettet. 5×5-botter: alle brett (D1 bare utenom 6×6, som før).
+ * 6M-botter: 6×6 og 8×8, bare D0. 8M-botter: bare 8×8, bare D0.
+ * Dybden er botens egen hvis den ikke er gitt.
+ */
+export function canBotPlayOnBoard(
+  bot: Pick<LabTournamentBot, 'brainFormat' | 'searchDepth'>,
+  board: PlayableBoardFormat,
+  depth?: number
+): boolean {
+  const d = depth ?? getBotSearchDepth(bot);
+  const brain = getBotBrainFormat(bot);
+  if (brain === '5x5') return board !== '6x6' || d === 0;
+  if (brain === '6x6') return (board === '6x6' || board === '8x8') && d === 0;
+  return board === '8x8' && d === 0;
+}
+
+/** Utvidede 8×8-nett per bot og vektsum (plan 014). Bygges én gang per økt, ikke per parti. */
+const expandedEightNetCache = new Map<string, MlpValueNetwork>();
+
+/** Referanse for fylling av 6M-utvidelsen: 6M0 hvis den finnes i listen, ellers null. */
+function findSixBy6ReferenceBot(allBots: LabTournamentBot[] | undefined): LabTournamentBot | null {
+  if (!allBots) return null;
+  return allBots.find((b) => b.id === 'lab_6M0' || b.mTag === '6M0') ?? null;
+}
+
+/**
+ * Nett for en bot på et gitt brett.
+ * 5×5-bot: som createNetForBot på alle brett. 6M på 6×6: som createNetForBot.
+ * 6M på 8×8: 842-nett utvidet fra 6M-vektene (fylling mot 6M0 og innstillingene i EIGHT_FROM_SIX_OPTIONS).
+ * 8M på 8×8: som createNetForBot. Andre kombinasjoner kaster en feil.
+ * Den utvidede 6M-hjernen mellomlagres per bot.id og vektsum, og 6M0 er med i nøkkelen.
+ */
+export function createNetForBotOnBoard(
+  bot: Pick<LabTournamentBot, 'id' | 'brainFormat' | 'weights' | 'weightsChecksum'>,
+  board: PlayableBoardFormat,
+  allBots?: LabTournamentBot[]
+): MlpValueNetwork {
+  const brain = getBotBrainFormat(bot);
+  if (brain === '5x5') return createNetForBot(bot);
+  if (brain === '6x6') {
+    if (board === '6x6') return createNetForBot(bot);
+    if (board === '8x8') {
+      const ref = findSixBy6ReferenceBot(allBots);
+      const key = `${bot.id}|${bot.weightsChecksum}|${ref ? ref.weightsChecksum : 'uten-6M0'}`;
+      const cached = expandedEightNetCache.get(key);
+      if (cached) return cached;
+      const built = buildEightFromSixStartWeights(bot.weights, ref ? ref.weights : null);
+      const net = createEightByEightNet(built.weights);
+      expandedEightNetCache.set(key, net);
+      return net;
+    }
+    throw new Error(`6M-hjerne (${bot.id}) kan ikke spille på ${board}`);
+  }
+  if (board === '8x8') return createNetForBot(bot);
+  throw new Error(`8M-hjerne (${bot.id}) kan bare spille på 8×8, ikke ${board}`);
 }
 
 /** Neste ledige indeks for 6M-botter: høyeste 6M-nummer + 1, eller 0 hvis ingen finnes. */

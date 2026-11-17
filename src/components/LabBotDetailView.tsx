@@ -11,6 +11,7 @@ import {
   formatBotDepthTag,
   formatBotDisplayTag,
   getBotBrainFormat,
+  isRatingApplicable,
 } from '../neuralLab/labTournamentBots';
 import { TOTAL_PARAMS } from '../neuralLab/mlpNetwork';
 import { getProvisionalStartRating } from '../neuralLab/provisionalRating';
@@ -167,8 +168,8 @@ const RatingCard: React.FC<{
   const badge = STATUS_BADGE[ratingStatusFor(bot, fmt)];
   const tierCls = RATING_TIER_TEXT_CLASS[ratingTierForGames(games)];
   // Foreløpig startrating vises kun når botten ikke har ratingpartier i formatet (lagres aldri).
-  // En 6×6- eller 8×8-hjerne har bare rating på sitt eget brett
-  const notApplicable = getBotBrainFormat(bot) !== '5x5' && fmt !== getBotBrainFormat(bot);
+  // 6M har rating på 6×6 og 8×8, 8M bare på 8×8 (plan 014)
+  const notApplicable = !isRatingApplicable(bot, fmt);
   const provisional =
     rating === null && !notApplicable ? getProvisionalStartRating(bot, allBots, fmt) : null;
   return (
