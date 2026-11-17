@@ -1,6 +1,6 @@
 # Plan 025: Trend per kategori og anslåtte ratinger i karusellen
 
-**Status:** Utkast 17.11.2026, venter på godkjenning
+**Status:** Del 1 (trendtabellen) er godkjent 17.11.2026 og bygges nå. Del 2 (publisere anslåtte ratinger med ≈) er utsatt til du ber om den
 **Dato:** 17. november 2026
 **Gjelder:** `RatingRunPanel.tsx`, `ratingRunner.ts` (trendberegning og publisering), `labTournamentBots.ts` (merke for anslått rating), visning av «≈» i Treningsbotter, Turnering, Duell og labene. Ingen endring i selve ratingregningen eller trekningen.
 

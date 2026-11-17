@@ -9,6 +9,7 @@ import {
   type RunnerStatus,
 } from '../neuralLab/ratingRunner';
 import { displayBotName } from '../neuralLab/botDisplayName';
+import { computeCategoryTrends, type TrendComment } from '../neuralLab/ratingTrend';
 import type { ConvergenceReport } from '../neuralLab/ratingEngine';
 import type { CycleProgress } from '../neuralLab/ratingRunner';
 import {
@@ -92,6 +93,29 @@ function phaseLabel(status: RunnerStatus): string {
     default:
       return 'Klar';
   }
+}
+
+/** Stigning i Elo per generasjon, med fortegn og heltall. «–» når den ikke kan regnes ut. */
+function formatSlope(slope: number | null): string {
+  if (slope === null || !Number.isFinite(slope)) return '–';
+  const r = Math.round(slope);
+  if (r === 0) return '0 Elo';
+  return `${r > 0 ? '+' : '–'}${Math.abs(r)} Elo`;
+}
+
+const TREND_PILL: Record<TrendComment, string> = {
+  jevn: 'border-emerald-400/40 bg-emerald-400/10 text-emerald-300',
+  'flater ut': 'border-yellow-400/40 bg-yellow-400/10 text-yellow-200',
+  faller: 'border-red-500/40 bg-red-500/10 text-red-300',
+  'for få målte': 'border-slate-600 bg-slate-800 text-slate-400',
+};
+
+function TrendPill({ comment }: { comment: TrendComment }) {
+  return (
+    <span className={`text-[10px] px-1.5 py-0.5 rounded-full border whitespace-nowrap ${TREND_PILL[comment]}`}>
+      {comment}
+    </span>
+  );
 }
 
 function statusOf(row: BotRow): StatusLabel {
@@ -300,6 +324,7 @@ export const RatingRunPanel: React.FC<RatingRunPanelProps> = ({ labBots, userBot
   const convergence: ConvergenceReport | null = runner.getConvergence();
   const anchor = useMemo(() => runner.anchorCheck(), [runner, status.gamesTotal]);
   const rowById = useMemo(() => new Map(rows.map((r) => [r.botId, r])), [rows]);
+  const trends = useMemo(() => computeCategoryTrends(rows), [rows]);
 
   const busy = status.running;
   const canStart = loaded && !busy;
@@ -825,6 +850,45 @@ export const RatingRunPanel: React.FC<RatingRunPanelProps> = ({ labBots, userBot
           </div>
         )}
       </section>
+
+      {/* e2) Trend per kategori */}
+      {trends.length > 0 && (
+        <section className="flex flex-col gap-2">
+          <h3 className="text-xs font-semibold text-slate-300">Trend per kategori</h3>
+          <div className="overflow-x-auto rounded-xl border border-slate-800">
+            <table className="w-full text-xs">
+              <thead className="bg-slate-900 border-b border-slate-800">
+                <tr>
+                  <th className={thClass}>Kategori</th>
+                  <th className={thClass}>Målte botter</th>
+                  <th className={thClass}>Snitt per generasjon</th>
+                  <th className={thClass}>Siste 5 generasjoner</th>
+                  <th className={thClass}>Kommentar</th>
+                </tr>
+              </thead>
+              <tbody>
+                {trends.map((t) => (
+                  <tr key={t.category} className="border-b border-slate-800/70">
+                    <td className="px-2 py-1.5 text-slate-100">{t.category}</td>
+                    <td className="px-2 py-1.5 text-slate-300 tabular-nums">
+                      {t.measured} av {t.inSample}
+                    </td>
+                    <td className="px-2 py-1.5 text-slate-300 tabular-nums">{formatSlope(t.slopeAll)}</td>
+                    <td className="px-2 py-1.5 text-slate-300 tabular-nums">{formatSlope(t.slopeRecent)}</td>
+                    <td className="px-2 py-1.5">
+                      <TrendPill comment={t.comment} />
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+          <p className="text-[11px] text-slate-500">
+            Snitt per generasjon er stigningen i en rett linje gjennom de målte botene i kategorien. Siste 5 bruker de
+            fem nyeste målte. Bare informasjon: påvirker ikke ratingene.
+          </p>
+        </section>
+      )}
 
       {/* f) Live tabell */}
       <section className="flex flex-col gap-3">
