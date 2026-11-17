@@ -15,6 +15,7 @@ import {
 import type { FiveByFiveState, Move5x5, PlayerColor } from '../neuralLab/fiveByFiveEngine';
 import { selectMoveForLabBot5x5WithDepth } from '../neuralLab/depthSearch5x5';
 import { selectMoveWith5x5Transfer8x8WithDepth } from '../neuralLab/depthSearch8x8';
+import { INPUT_DIM_8X8, positionKey8x8, selectMoveNative8x8 } from '../neuralLab/eightByEightBrain';
 import { defaultMaxPliesFor, formatTerminationReason } from '../neuralLab/matchRunner';
 import { Chessboard } from './Chessboard';
 import { PromotionModal } from './PromotionModal';
@@ -179,20 +180,29 @@ export const HumanVsBotView: React.FC<HumanVsBotViewProps> = ({ participants, ne
   const chessRef = useRef<Chess>(new Chess());
   const rngRef = useRef<SeededRandom>(new SeededRandom(1));
   const tempRef = useRef<Float32Array>(new Float32Array(INPUT_DIM));
+  // Inntak for 8×8-hjerner (842) og repetisjonsmappen for partiet (som i matchRunner)
+  const temp8Ref = useRef<Float32Array>(new Float32Array(INPUT_DIM_8X8));
+  const repRef = useRef<Map<string, number>>(new Map());
 
-  // D1 finnes på 5×5 og 8×8. Alle botter (også D1-versjoner) er tilgjengelige her.
-  const available: Participant[] = participants;
+  // 5×5-brett: bare 5×5-hjerner. 8×8-brett: 5×5-hjerner, og 8×8-hjerner bare som D0.
+  const available: Participant[] = participants.filter((p) =>
+    fmt === '5x5'
+      ? p.brainFormat === '5x5'
+      : p.brainFormat === '5x5' || (p.brainFormat === '8x8' && p.searchDepth === 0)
+  );
   const bot: Participant | undefined =
     available.find((p) => p.key === botPick) ??
     (botPick ? available.find((p) => p.key === botPick.replace(/__D\d+$/, '')) : undefined) ??
     available[0];
 
   const running = !!game && !game.result;
-  const d1Allowed = !!bot && !bot.isKids;
+  // D1 bare for 5×5-hjerner (ikke barnebotter, ikke 8×8-hjerner som alltid er D0)
+  const d1Allowed = !!bot && !bot.isKids && bot.brainFormat === '5x5';
   const effDepth: 0 | 1 = d1Allowed && depthPick === 1 ? 1 : 0;
 
   let depthNote: string | null = null;
   if (bot?.isKids) depthNote = 'Barnebotter er alltid D0.';
+  else if (bot?.brainFormat === '8x8') depthNote = '8×8-hjerner spiller alltid D0.';
 
   // Bottens trekk: kjøres etter en kort pause når det er bottens tur
   useEffect(() => {
@@ -223,15 +233,27 @@ export const HumanVsBotView: React.FC<HumanVsBotViewProps> = ({ participants, ne
         });
       } else {
         const c = chessRef.current;
-        // Velgeren bruker og oppdaterer chess-instansen (samme som turneringen)
-        const sel = selectMoveWith5x5Transfer8x8WithDepth(
-          game.config.botDepth,
-          c,
-          net,
-          rngRef.current,
-          tempRef.current,
-          TIE_BREAK_NOISE
-        );
+        // Velgeren bruker og oppdaterer chess-instansen (samme som turneringen).
+        // 8×8-hjerner (842 inntak) spiller med selectMoveNative8x8 og repetisjonsmappe, som i matchRunner
+        const sel =
+          net.inputDim === INPUT_DIM_8X8
+            ? selectMoveNative8x8(
+                c,
+                net,
+                rngRef.current,
+                temp8Ref.current,
+                TIE_BREAK_NOISE,
+                repRef.current
+              )
+            : selectMoveWith5x5Transfer8x8WithDepth(
+                game.config.botDepth,
+                c,
+                net,
+                rngRef.current,
+                tempRef.current,
+                TIE_BREAK_NOISE
+              );
+        noteRepetition8x8(c);
         const plies = game.moves.length + 1;
         setGame({
           ...game,
@@ -299,8 +321,15 @@ export const HumanVsBotView: React.FC<HumanVsBotViewProps> = ({ participants, ne
     };
   }
 
+  // Teller stillingen i repetisjonsmappen (brukes av 8×8-hjerner). Startstillingen teller som én forekomst.
+  function noteRepetition8x8(c: Chess) {
+    const key = positionKey8x8(c);
+    repRef.current.set(key, (repRef.current.get(key) ?? 0) + 1);
+  }
+
   function startGame(cfg: GameConfig) {
     chessRef.current = new Chess();
+    repRef.current = new Map<string, number>([[positionKey8x8(chessRef.current), 1]]);
     rngRef.current = new SeededRandom(Date.now() % 1000000000);
     setSel5(null);
     setSel8(null);
@@ -402,6 +431,7 @@ export const HumanVsBotView: React.FC<HumanVsBotViewProps> = ({ participants, ne
       setPromo8(null);
       return;
     }
+    noteRepetition8x8(c);
     const plies = game.moves.length + 1;
     setGame({
       ...game,

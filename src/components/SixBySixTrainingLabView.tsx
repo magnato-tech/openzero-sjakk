@@ -9,7 +9,7 @@ import {
   getBotFormatRating,
   getBotFormatGames,
   getBotSearchDepth,
-  isSixBySixBrainBot,
+  getBotBrainFormat,
   getNextSixBySixIndex,
   buildSixBySixStartBot,
   saveTournamentBotsToIDB,
@@ -23,8 +23,6 @@ export interface SixBySixTrainingLabViewProps {
   onOpenTournament?: () => void;
   // Melder til wrapper-siden når treningen starter og stopper
   onRunningChange?: (running: boolean) => void;
-  // '6x6' er laben fra plan 008. 'design8x8' er bare et låst design uten trening.
-  variant?: '6x6' | 'design8x8';
 }
 
 const PIECE_UNICODE: Record<number, string> = {
@@ -45,30 +43,8 @@ const PIECE_UNICODE: Record<number, string> = {
 const FILES_ALL = ['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h'];
 const BOARD_GRID_CLASS: Record<number, string> = {
   6: 'grid-cols-6 grid-rows-6',
-  8: 'grid-cols-8 grid-rows-8',
 };
 
-// Standard startstilling på 8×8 (kun til visning i design-varianten)
-const START_8X8_BOARD: number[] = (() => {
-  const b: number[] = new Array<number>(64).fill(0);
-  const back: number[] = [
-    PieceType.Rook,
-    PieceType.Knight,
-    PieceType.Bishop,
-    PieceType.Queen,
-    PieceType.King,
-    PieceType.Bishop,
-    PieceType.Knight,
-    PieceType.Rook,
-  ];
-  for (let f = 0; f < 8; f++) {
-    b[f] = back[f];
-    b[8 + f] = PieceType.Pawn;
-    b[48 + f] = -PieceType.Pawn;
-    b[56 + f] = -back[f];
-  }
-  return b;
-})();
 // Maksimalt antall halvtrekk per parti på 6×6 (vises i brettets footer)
 const MAX_PLIES_6X6 = 150;
 
@@ -145,7 +121,6 @@ export const SixBySixTrainingLabView: React.FC<SixBySixTrainingLabViewProps> = (
   onUpdateTournamentBots,
   onGoToLabBots,
   onRunningChange,
-  variant = '6x6',
 }) => {
   // Treningslaben lages først når treningen startes
   const labRef = useRef<SixBySixTrainingLab | null>(null);
@@ -157,9 +132,6 @@ export const SixBySixTrainingLabView: React.FC<SixBySixTrainingLabViewProps> = (
   // Indeks for neste 6M-bot (vises som «Fryses som 6M…»)
   const nextTagRef = useRef<number | null>(null);
   const startingRef = useRef<boolean>(false);
-  const isDesign = variant === 'design8x8';
-  // I design-varianten vises ingen botter (ingen lesing av lagrede botter)
-  const botsForLab: LabTournamentBot[] = isDesign ? [] : labTournamentBots;
 
   const [status, setStatus] = useState<'stopped' | 'running'>('stopped');
   const [uiTick, setUiTick] = useState<number>(0);
@@ -205,11 +177,12 @@ export const SixBySixTrainingLabView: React.FC<SixBySixTrainingLabViewProps> = (
     }, 6500);
   }, []);
 
-  // 5×5-botter (D0) som kan utvides til 6×6, sortert etter 6×6-rating (høyest først, ikke målt sist)
+  // 5×5-botter (D0) som kan utvides til 6×6, sortert etter 6×6-rating (høyest først, ikke målt sist).
+  // Bare ekte 5×5-hjerner: 6×6- og 8×8-botter tilbys aldri som utgangspunkt for en ny 6×6-rekke
   const fiveStartOptions = useMemo(
     () =>
-      botsForLab
-        .filter((b) => !isSixBySixBrainBot(b) && getBotSearchDepth(b) === 0)
+      labTournamentBots
+        .filter((b) => getBotBrainFormat(b) === '5x5' && getBotSearchDepth(b) === 0)
         .sort((a, b) => {
           const ra = getBotFormatRating(a, '6x6');
           const rb = getBotFormatRating(b, '6x6');
@@ -221,11 +194,11 @@ export const SixBySixTrainingLabView: React.FC<SixBySixTrainingLabViewProps> = (
     [labTournamentBots]
   );
 
-  // 6×6-botter, nyeste først
+  // 6×6-botter, nyeste først. 8M-botter tas aldri med her
   const sixBotsNewest = useMemo(
     () =>
-      botsForLab
-        .filter((b) => isSixBySixBrainBot(b))
+      labTournamentBots
+        .filter((b) => getBotBrainFormat(b) === '6x6')
         .sort((a, b) => b.generationIndex - a.generationIndex),
     [labTournamentBots]
   );
@@ -235,19 +208,19 @@ export const SixBySixTrainingLabView: React.FC<SixBySixTrainingLabViewProps> = (
   const startBotObj: LabTournamentBot | null =
     [...sixBotsNewest, ...fiveStartOptions].find((b) => b.id === trainStartChoice) ??
     defaultStartBot;
-  const startIsFive = startBotObj !== null && !isSixBySixBrainBot(startBotObj);
+  const startIsFive = startBotObj !== null && getBotBrainFormat(startBotObj) === '5x5';
   const opponentBotObj: LabTournamentBot | null = startIsFive
     ? null
     : sixBotsNewest.find((b) => b.id === trainOpponentChoice) ?? startBotObj;
 
   const isRunning = status === 'running';
-  // Alt som stilles inn er låst mens treningen går, og alltid i design-varianten
-  const isLocked = isRunning || isDesign;
+  // Alt som stilles inn er låst mens treningen går
+  const isLocked = isRunning;
   const runMadeCount = newBotsThisRun.length;
   const runEndMs = runInfo ? (runInfo.endedAtMs ?? Date.now()) : 0;
 
   const handleStartTraining = async () => {
-    if (isDesign || isRunning || startingRef.current || !startBotObj) return;
+    if (isRunning || startingRef.current || !startBotObj) return;
     startingRef.current = true;
     try {
       let runStart: LabTournamentBot;
@@ -260,7 +233,8 @@ export const SixBySixTrainingLabView: React.FC<SixBySixTrainingLabViewProps> = (
         const source = startBotObj;
         const m0 =
           botsRef.current.find(
-            (b) => b.mTag === 'M0' && !isSixBySixBrainBot(b) && getBotSearchDepth(b) === 0
+            (b) =>
+              b.mTag === 'M0' && getBotBrainFormat(b) === '5x5' && getBotSearchDepth(b) === 0
           ) ?? null;
         const { weights, filledCount } = buildSixBySixStartWeights(
           source.weights,
@@ -319,7 +293,6 @@ export const SixBySixTrainingLabView: React.FC<SixBySixTrainingLabViewProps> = (
   };
 
   const handleStopTraining = () => {
-    if (isDesign) return;
     const sess = runSessionRef.current;
     const madeCount = sess ? sess.made.length : newBotsThisRun.length;
     runSessionRef.current = null;
@@ -336,7 +309,7 @@ export const SixBySixTrainingLabView: React.FC<SixBySixTrainingLabViewProps> = (
 
   // Treningsløkken: kjører partier i batcher og hviler mellom batchene, så siden forblir responsiv
   useEffect(() => {
-    if (status !== 'running' || isDesign) return;
+    if (status !== 'running') return;
 
     let cancelled = false;
     let lastTime = performance.now();
@@ -484,12 +457,11 @@ export const SixBySixTrainingLabView: React.FC<SixBySixTrainingLabViewProps> = (
   const snap = lab ? lab.latestLiveSnapshot : null;
   const displayedState: State6x6 = snap ? snap.state : createInitial6x6State();
   const lastMove = snap ? snap.lastMove : null;
-  // I design-varianten vises alltid brettet
-  const showLiveBoard = isDesign || trainViewMode === 'partiene';
-  const boardSize = isDesign ? 8 : 6;
+  const showLiveBoard = trainViewMode === 'partiene';
+  const boardSize = 6;
   const boardRanksDesc = Array.from({ length: boardSize }, (_, i) => boardSize - 1 - i);
   const boardFilesIdx = Array.from({ length: boardSize }, (_, i) => i);
-  const displayedBoard: ArrayLike<number> = isDesign ? START_8X8_BOARD : displayedState.board;
+  const displayedBoard: ArrayLike<number> = displayedState.board;
 
   // Oppsummering i konfigurasjonen
   const summaryCountText = targetNewBots === 1 ? '1 ny bot' : `${targetNewBots} nye botter`;
@@ -498,9 +470,7 @@ export const SixBySixTrainingLabView: React.FC<SixBySixTrainingLabViewProps> = (
   )} % av ${paramDraft.decidedGamesPerBlock} avgjorte partier · sikkerhetsstopp etter ${safetyStopGames.toLocaleString(
     'nb-NO'
   )} partier uten ny bot`;
-  const summaryText = isDesign
-    ? 'Ny 8×8-rekke utvidet fra en 5×5-bot · D0 · lager 1 ny bot · ny bot ved ≥ 60 % av 100 avgjorte partier · sikkerhetsstopp etter 20 000 partier uten ny bot'
-    : !startBotObj
+  const summaryText = !startBotObj
     ? 'Fant ingen bot å trene fra.'
     : startIsFive
     ? `Ny 6×6-rekke utvidet fra ${startBotObj.mTag} · D0 · lager ${summaryCountText} · ${summaryRuleText}`
@@ -524,12 +494,6 @@ export const SixBySixTrainingLabView: React.FC<SixBySixTrainingLabViewProps> = (
         </div>
       )}
 
-      {isDesign && (
-        <div className="rounded-xl border border-amber-400/50 bg-amber-500/15 px-4 py-3 text-xs sm:text-sm font-semibold text-amber-200">
-          8×8 er bare et design foreløpig. Treningen lages i en egen plan.
-        </div>
-      )}
-
       {/* TOP WORKSPACE BAR */}
       <div className="bg-[#111726]/95 border border-white/15 rounded-2xl p-3 sm:p-4 shadow-xl flex flex-col lg:flex-row lg:items-center justify-between gap-3">
         <div className="flex flex-wrap items-center gap-2">
@@ -538,7 +502,7 @@ export const SixBySixTrainingLabView: React.FC<SixBySixTrainingLabViewProps> = (
             className="flex items-center gap-2 px-4 py-2.5 rounded-xl text-xs sm:text-sm font-bold transition cursor-pointer bg-emerald-500 text-slate-950 shadow-lg shadow-emerald-500/25"
           >
             <Play className="w-4 h-4 fill-current" />
-            <span>{isDesign ? '8×8 Aktiv trening' : '6×6 Aktiv trening'}</span>
+            <span>6×6 Aktiv trening</span>
           </button>
         </div>
 
@@ -556,10 +520,10 @@ export const SixBySixTrainingLabView: React.FC<SixBySixTrainingLabViewProps> = (
                 status === 'running' ? 'bg-emerald-400 animate-pulse' : 'bg-amber-400'
               }`}
             />
-            {isDesign ? 'DESIGN' : status === 'running' ? 'TRENER NÅ' : 'KLAR / STOPPET'}
+            {status === 'running' ? 'TRENER NÅ' : 'KLAR / STOPPET'}
           </span>
           <span className="px-2.5 py-1 rounded-lg bg-slate-900 border border-white/10 text-sky-300">
-            Motstander: <strong>{isDesign ? '—' : activeRefId}</strong>
+            Motstander: <strong>{activeRefId}</strong>
           </span>
           <span className="px-2.5 py-1 rounded-lg bg-slate-900 border border-white/10 text-amber-300">
             Mål: <strong>&ge; {thresholdPct} % seier</strong>
@@ -568,9 +532,7 @@ export const SixBySixTrainingLabView: React.FC<SixBySixTrainingLabViewProps> = (
       </div>
 
       <p className="text-xs text-slate-400 px-1">
-        {isDesign
-          ? 'Slik blir 8×8-laben: en 5×5-bot utvides til 8×8 og trenes videre. Ingenting trenes eller lagres ennå.'
-          : 'Trener 6×6-hjerner (478 inntak) som starter som en utvidet kopi av en 5×5-bot. 5×5-bottene og ratingene deres røres ikke.'}
+        Trener 6×6-hjerner (478 inntak) som starter som en utvidet kopi av en 5×5-bot. 5×5-bottene og ratingene deres røres ikke.
       </p>
 
       {/* KONFIGURASJON: ALT SOM STILLES INN FØR TRENINGEN STARTES */}
@@ -591,9 +553,7 @@ export const SixBySixTrainingLabView: React.FC<SixBySixTrainingLabViewProps> = (
                 <span className="font-bold text-white">Utgangspunkt</span>
               </div>
               <p className="text-[11px] text-slate-400">
-                {isDesign
-                  ? 'Ny rekke: en 5×5-bot utvides til 8×8.'
-                  : 'Ny rekke: en 5×5-bot utvides til 6×6. Fortsett rekke: en 6×6-bot trenes videre.'}
+                Ny rekke: en 5×5-bot utvides til 6×6. Fortsett rekke: en 6×6-bot trenes videre.
               </p>
               <select
                 value={startBotObj?.id ?? ''}
@@ -602,9 +562,7 @@ export const SixBySixTrainingLabView: React.FC<SixBySixTrainingLabViewProps> = (
                 className="w-full bg-slate-900 border border-white/15 rounded-lg px-2.5 py-1.5 font-mono text-xs text-white disabled:opacity-50"
               >
                 {fiveStartOptions.length === 0 && sixBotsNewest.length === 0 && (
-                  <option value="">
-                    {isDesign ? 'Velg en 5×5-bot som utvides til 8×8' : 'Ingen botter tilgjengelig'}
-                  </option>
+                  <option value="">Ingen botter tilgjengelig</option>
                 )}
                 {fiveStartOptions.length > 0 && (
                   <optgroup label="Ny rekke: utvid en 5×5-bot til 6×6">
@@ -641,9 +599,7 @@ export const SixBySixTrainingLabView: React.FC<SixBySixTrainingLabViewProps> = (
               </div>
               {startIsFive || !startBotObj ? (
                 <div className="rounded-lg border border-white/10 bg-slate-900/80 p-2.5 text-[11px] text-slate-300 leading-relaxed">
-                  {isDesign
-                    ? 'Den nye 8×8-botten (kopien av utgangspunktet). Etter hver ny bot blir den nye versjonen neste motstander.'
-                    : 'Den nye 6×6-botten (kopien av utgangspunktet). Etter hver ny bot blir den nye versjonen neste motstander.'}
+                  Den nye 6×6-botten (kopien av utgangspunktet). Etter hver ny bot blir den nye versjonen neste motstander.
                 </div>
               ) : (
                 <>
@@ -908,13 +864,8 @@ export const SixBySixTrainingLabView: React.FC<SixBySixTrainingLabViewProps> = (
               <button
                 type="button"
                 onClick={handleStartTraining}
-                disabled={isDesign || !startBotObj}
-                title={isDesign ? 'Kommer i egen plan' : undefined}
-                className={`flex items-center justify-center gap-2 px-6 py-3 rounded-xl font-bold text-base shrink-0 ${
-                  isDesign
-                    ? 'bg-slate-700 text-slate-400 cursor-not-allowed'
-                    : 'bg-amber-400 hover:bg-amber-300 disabled:opacity-40 text-slate-950 shadow-lg shadow-amber-400/25 cursor-pointer disabled:cursor-not-allowed'
-                }`}
+                disabled={!startBotObj}
+                className="flex items-center justify-center gap-2 px-6 py-3 rounded-xl font-bold text-base shrink-0 bg-amber-400 hover:bg-amber-300 disabled:opacity-40 text-slate-950 shadow-lg shadow-amber-400/25 cursor-pointer disabled:cursor-not-allowed"
               >
                 <Play className="w-4 h-4 fill-current" />
                 <span>Start</span>
@@ -922,7 +873,7 @@ export const SixBySixTrainingLabView: React.FC<SixBySixTrainingLabViewProps> = (
             )}
           </div>
 
-          {!isDesign && !startBotObj && (
+          {!startBotObj && (
             <p className="text-[11px] text-amber-300">Fant ingen bot å trene fra.</p>
           )}
 
@@ -963,7 +914,7 @@ export const SixBySixTrainingLabView: React.FC<SixBySixTrainingLabViewProps> = (
                   <div className="flex items-center gap-2">
                     <Eye className="w-4 h-4 text-sky-400" />
                     <h2 className="text-sm font-bold text-white">
-                      {isDesign ? '8×8 (design)' : `Kandidat mot Frossen ${activeRefId} (6×6)`}
+                      {`Kandidat mot Frossen ${activeRefId} (6×6)`}
                     </h2>
                   </div>
                 </div>
@@ -1029,10 +980,10 @@ export const SixBySixTrainingLabView: React.FC<SixBySixTrainingLabViewProps> = (
 
                 <div className="bg-slate-900/90 rounded-xl p-2.5 border border-white/5 text-xs font-mono flex items-center justify-between">
                   <span className="text-slate-400">
-                    Halvtrekk: <strong className="text-white">{isDesign ? '0/200' : `${displayedState.plyCount}/${MAX_PLIES_6X6}`}</strong>
+                    Halvtrekk: <strong className="text-white">{`${displayedState.plyCount}/${MAX_PLIES_6X6}`}</strong>
                   </span>
                   <span className="text-sky-300 font-bold">
-                    {isDesign ? 'Hvit i trekket' : displayedState.isTerminal
+                    {displayedState.isTerminal
                       ? displayedState.terminalWinner === 1
                         ? 'Hvit vant'
                         : displayedState.terminalWinner === -1
@@ -1167,7 +1118,7 @@ export const SixBySixTrainingLabView: React.FC<SixBySixTrainingLabViewProps> = (
                   <div className="bg-slate-900/90 border border-white/5 rounded-xl p-2.5">
                     <span className="text-[10px] text-slate-400 block">{`Neste versjon ved ≥ ${thresholdPct} %`}</span>
                     <span className="font-bold text-emerald-300 mt-0.5 block">
-                      {isDesign ? '—' : `Fryses som 6M${nextTagIndex}`}
+                      {`Fryses som 6M${nextTagIndex}`}
                     </span>
                   </div>
                   <div className="bg-slate-900/90 border border-white/5 rounded-xl p-2.5">

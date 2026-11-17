@@ -6,15 +6,22 @@ import {
 import { MlpValueNetwork } from './mlpNetwork';
 import { SeededRandom } from './prng';
 import { selectMoveForLabBot5x5WithDepth } from './depthSearch5x5';
-import { selectMoveWith5x5Transfer8x8WithDepth } from './depthSearch8x8';
+import { selectMoveWith5x5Transfer8x8WithDepth, Move8x8Selection } from './depthSearch8x8';
 import {
   createInitial6x6State,
   selectMoveWith5x5Transfer6x6,
 } from './multiBoardTransferEngine';
 import { INPUT_DIM_6X6, selectMoveNative6x6 } from './sixBySixBrain';
+import {
+  INPUT_DIM_8X8,
+  positionKey8x8,
+  selectMoveNative8x8,
+} from './eightByEightBrain';
 
 // Gjenbrukt buffer for 6×6-hjerner (478 inntak), så hver trekkvalg slipper ny allokering
 const native6x6Input = new Float32Array(INPUT_DIM_6X6);
+// Gjenbrukt buffer for 8×8-hjerner (842 inntak)
+const native8x8Input = new Float32Array(INPUT_DIM_8X8);
 
 export type GameBoardFormat = '5x5' | '6x6' | '8x8';
 
@@ -142,6 +149,12 @@ export function playOneGame(o: PlayGameOptions): PlayGameResult {
   ) {
     throw new Error('En 6×6-hjerne kan bare spille på 6×6');
   }
+  if (
+    o.board !== '8x8' &&
+    (o.whiteNet.inputDim === INPUT_DIM_8X8 || o.blackNet.inputDim === INPUT_DIM_8X8)
+  ) {
+    throw new Error('En 8×8-hjerne (842 inntak) kan bare spille på 8×8');
+  }
   const recordMoves = o.recordMoves !== false;
   const moves: TournamentMove5x5[] = [];
   let plies = 0;
@@ -192,6 +205,8 @@ export function playOneGame(o: PlayGameOptions): PlayGameResult {
     }
   } else if (o.board === '8x8') {
     const chess = new Chess();
+    // Repetisjonsmappen for 8×8-hjerner (842 inntak). Startstillingen teller som én forekomst.
+    const repetitionCounts = new Map<string, number>([[positionKey8x8(chess), 1]]);
     let isTerm = false;
     let termWinner: 1 | -1 | 0 | null = null;
     let termReason: string | null = null;
@@ -199,14 +214,29 @@ export function playOneGame(o: PlayGameOptions): PlayGameResult {
       const moverTurn: 1 | -1 = chess.turn() === 'w' ? 1 : -1;
       const activeNet = moverTurn === 1 ? o.whiteNet : o.blackNet;
       const activeDepth = moverTurn === 1 ? o.whiteDepth : o.blackDepth;
-      const sel = selectMoveWith5x5Transfer8x8WithDepth(
-        activeDepth,
-        chess,
-        activeNet,
-        o.rng,
-        o.tempInput,
-        o.tieBreakNoise
-      );
+      let sel: Move8x8Selection;
+      if (activeNet.inputDim === INPUT_DIM_8X8) {
+        // 842-hjerner spiller alltid D0 (ingen dybde)
+        sel = selectMoveNative8x8(
+          chess,
+          activeNet,
+          o.rng,
+          native8x8Input,
+          o.tieBreakNoise,
+          repetitionCounts
+        );
+      } else {
+        sel = selectMoveWith5x5Transfer8x8WithDepth(
+          activeDepth,
+          chess,
+          activeNet,
+          o.rng,
+          o.tempInput,
+          o.tieBreakNoise
+        );
+      }
+      const newKey = positionKey8x8(chess);
+      repetitionCounts.set(newKey, (repetitionCounts.get(newKey) || 0) + 1);
       plies++;
       lastCandidates = sel.allEvaluations.slice(0, 5);
       if (recordMoves) {

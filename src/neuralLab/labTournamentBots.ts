@@ -11,6 +11,7 @@ import {
 import { MlpValueNetwork, AdamOptimizer, SerializedMlpWeights } from './mlpNetwork';
 import { SeededRandom } from './prng';
 import { createSixBySixNet } from './sixBySixBrain';
+import { createEightByEightNet } from './eightByEightBrain';
 import {
   FiveByFiveTrainingLab,
   FrozenGenerationModel,
@@ -57,9 +58,11 @@ export interface LabTournamentBot {
   searchDepth?: number; // D: antall ekstra halvtrekk botten ser frem. Mangler = 0 (D0)
   colorHex: string;
   createdAtIso: string;
-  brainFormat?: '5x5' | '6x6'; // Hvilket brett hjernen er laget for. Mangler = '5x5'
+  brainFormat?: '5x5' | '6x6' | '8x8'; // Hvilket brett hjernen er laget for. Mangler = '5x5'
   sixBySixSourceTag?: string; // mTag til 5×5-botten 6×6-rekken ble utvidet fra (f.eks. 'M26')
   sixBySixParentId?: string; // id til 5×5-botten en 6M-startbot ble utvidet fra
+  eightByEightSourceTag?: string; // mTag til botten 8×8-rekken ble utvidet fra (f.eks. 'M35')
+  eightByEightParentId?: string; // id til botten en 8M-startbot ble utvidet fra
   weights: SerializedMlpWeights;
 }
 
@@ -70,7 +73,8 @@ export const UNMEASURED_START_RATING = 100;
 
 /** Rating for en bot i en gitt brettstørrelse. null = ikke målt. 5x5 leses fra initialLabElo. */
 export function getBotFormatRating(bot: LabTournamentBot, fmt: RatingBoardFormat): number | null {
-  if (isSixBySixBrainBot(bot) && fmt !== '6x6') return null; // En 6×6-hjerne har bare rating på 6×6
+  const brain = getBotBrainFormat(bot);
+  if (brain !== '5x5' && brain !== fmt) return null; // En 6×6-hjerne har bare rating på 6×6, en 8×8-hjerne på 8×8
   if (fmt === '5x5') {
     // D1-versjon uten turneringspartier: initialLabElo er bare startverdien, ikke en måling.
     if (getBotSearchDepth(bot) > 0 && getBotFormatGames(bot, '5x5') === 0) return null;
@@ -115,8 +119,8 @@ export function withBotFormatRating(
  * 6x6/7x7/8x8 lar vi være som de er (manglende = ikke målt).
  */
 export function normalizeBotFormatRatings(bot: LabTournamentBot): LabTournamentBot {
-  if (isSixBySixBrainBot(bot)) {
-    // 6×6-hjerner har ingen 5×5-rating å speile
+  if (getBotBrainFormat(bot) !== '5x5') {
+    // 6×6- og 8×8-hjerner har ingen 5×5-rating å speile
     return {
       ...bot,
       ratingByFormat: { ...(bot.ratingByFormat ?? {}) },
@@ -145,8 +149,10 @@ export function getBotSearchDepth(bot: Pick<LabTournamentBot, 'searchDepth'>): n
 }
 
 /** Hvilket brett botens hjerne er laget for. Mangler brainFormat = '5x5'. */
-export function getBotBrainFormat(bot: Pick<LabTournamentBot, 'brainFormat'>): '5x5' | '6x6' {
-  return bot.brainFormat === '6x6' ? '6x6' : '5x5';
+export function getBotBrainFormat(bot: Pick<LabTournamentBot, 'brainFormat'>): '5x5' | '6x6' | '8x8' {
+  if (bot.brainFormat === '6x6') return '6x6';
+  if (bot.brainFormat === '8x8') return '8x8';
+  return '5x5';
 }
 
 /** True for botter med 6×6-hjerne (478 inntak). */
@@ -154,10 +160,18 @@ export function isSixBySixBrainBot(bot: Pick<LabTournamentBot, 'brainFormat'>): 
   return bot.brainFormat === '6x6';
 }
 
+/** True for botter med 8×8-hjerne (842 inntak). */
+export function isEightByEightBrainBot(bot: Pick<LabTournamentBot, 'brainFormat'>): boolean {
+  return bot.brainFormat === '8x8';
+}
+
 /** Lager nettverket som hører til botens hjernetype og laster inn botens vekter. */
 export function createNetForBot(bot: Pick<LabTournamentBot, 'brainFormat' | 'weights'>): MlpValueNetwork {
   if (isSixBySixBrainBot(bot)) {
     return createSixBySixNet(bot.weights);
+  }
+  if (isEightByEightBrainBot(bot)) {
+    return createEightByEightNet(bot.weights);
   }
   const net5 = new MlpValueNetwork();
   net5.restoreWeights(bot.weights);
@@ -210,6 +224,55 @@ export function buildSixBySixStartBot(
     brainFormat: '6x6',
     sixBySixSourceTag: source.mTag,
     sixBySixParentId: source.id,
+  };
+}
+
+/** Neste ledige indeks for 8M-botter: høyeste 8M-nummer + 1, eller 0 hvis ingen finnes. */
+export function getNextEightByEightIndex(bots: LabTournamentBot[]): number {
+  let highest = -1;
+  for (const b of bots) {
+    if (!isEightByEightBrainBot(b)) continue;
+    const m = /^8M(\d+)/.exec(b.mTag);
+    if (m) highest = Math.max(highest, Number(m[1]));
+  }
+  return highest + 1;
+}
+
+/** Lager en ny 8M-startbot fra vekter for 8×8-hjernen, utvidet fra en 5×5-bot. */
+export function buildEightByEightStartBot(
+  source: LabTournamentBot,
+  weights8: SerializedMlpWeights,
+  index: number
+): LabTournamentBot {
+  const net8 = createEightByEightNet(weights8);
+  return {
+    id: `lab_8M${index}`,
+    mTag: `8M${index}`,
+    generationIndex: index,
+    name: `8M${index} (fra ${source.mTag})`,
+    modelVersionId: `eightbyeight_start_fra_${source.mTag}`,
+    source: 'lab_frozen_ref',
+    trainingGames: source.trainingGames,
+    decidedGames: source.decidedGames,
+    optimizerSteps: source.optimizerSteps,
+    trainingMs: source.trainingMs,
+    qualifyingWinRate: null,
+    defeatedRefId: null,
+    holdOutProbeScore: 0,
+    weightNormL2: net8.getWeightNormL2(),
+    weightsChecksum: net8.getWeightsChecksum(),
+    initialLabElo: UNMEASURED_START_RATING,
+    tournamentGamesPlayed: 0,
+    ratingByFormat: {},
+    gamesByFormat: {},
+    ratingUpdatedAtByFormat: {},
+    searchDepth: 0,
+    colorHex: getColorForGeneration(index),
+    createdAtIso: new Date().toISOString(),
+    weights: weights8,
+    brainFormat: '8x8',
+    eightByEightSourceTag: source.mTag,
+    eightByEightParentId: source.id,
   };
 }
 
@@ -944,15 +1007,19 @@ export async function loadOrInitializeEightLabTournamentBots(): Promise<LabTourn
       for (const saved of savedBots) {
         if (
           !ckptIds.has(saved.id) &&
-          (saved.isTournamentTrainedVariant || saved.variantNumber || getBotSearchDepth(saved) > 0 || isSixBySixBrainBot(saved))
+          (saved.isTournamentTrainedVariant || saved.variantNumber || getBotSearchDepth(saved) > 0 || isSixBySixBrainBot(saved) || isEightByEightBrainBot(saved))
         ) {
           fromCkpt.push(saved);
         }
       }
-      // 6×6-hjernebotter sorteres etter alle 5×5-hjernebotter, deretter etter generasjon
+      // 6×6-hjernebotter sorteres etter alle 5×5-hjernebotter, 8×8-hjernebotter etter 6×6, så etter generasjon
+      const brainGroup = (b: LabTournamentBot): number => {
+        const f = getBotBrainFormat(b);
+        return f === '8x8' ? 2 : f === '6x6' ? 1 : 0;
+      };
       fromCkpt.sort((a, b) => {
-        const groupA = isSixBySixBrainBot(a) ? 1 : 0;
-        const groupB = isSixBySixBrainBot(b) ? 1 : 0;
+        const groupA = brainGroup(a);
+        const groupB = brainGroup(b);
         if (groupA !== groupB) return groupA - groupB;
         return a.generationIndex - b.generationIndex;
       });

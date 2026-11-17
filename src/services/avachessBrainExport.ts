@@ -2,8 +2,8 @@ import {
   LabTournamentBot,
   getBotFormatRating,
   getBotFormatGames,
+  getBotBrainFormat,
   getBotSearchDepth,
-  isSixBySixBrainBot,
 } from '../neuralLab/labTournamentBots';
 import { TOTAL_PARAMS } from '../neuralLab/mlpNetwork';
 import {
@@ -47,8 +47,12 @@ export function planShelf(bots: LabTournamentBot[], options: ShelfPlanOptions): 
   const bySlot = new Map<number, ShelfCandidate[]>();
 
   for (const bot of bots) {
-    if (isSixBySixBrainBot(bot)) {
-      excluded.push({ bot, reason: '6×6-hjerne kan ikke eksporteres ennå' });
+    const brain = getBotBrainFormat(bot);
+    if (brain !== '5x5') {
+      excluded.push({
+        bot,
+        reason: brain === '8x8' ? '8×8-hjerne kan ikke eksporteres ennå' : '6×6-hjerne kan ikke eksporteres ennå',
+      });
       continue;
     }
     const depth = getBotSearchDepth(bot);

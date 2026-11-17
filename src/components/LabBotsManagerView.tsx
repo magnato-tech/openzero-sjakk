@@ -11,7 +11,7 @@ import {
   buildDepthVariantBot,
   RATING_BOARD_FORMATS,
   RatingBoardFormat,
-  isSixBySixBrainBot,
+  getBotBrainFormat,
 } from '../neuralLab/labTournamentBots';
 import { loadLatestValidCheckpointFromIDB } from '../neuralLab/checkpointStore';
 import { LabBotDetailView } from './LabBotDetailView';
@@ -386,9 +386,12 @@ export const LabBotsManagerView: React.FC<LabBotsManagerViewProps> = ({
                   <td className="py-2.5 px-3">
                     <div className="font-bold text-white font-sans flex flex-wrap items-center gap-1.5">
                       <span>{bot.name}</span>
-                      {isSixBySixBrainBot(bot) && (
+                      {getBotBrainFormat(bot) !== '5x5' && (
                         <span className="px-1.5 py-0.5 rounded bg-sky-500/15 border border-sky-500/40 text-[10px] font-mono text-sky-300">
-                          6×6-hjerne
+                          {getBotBrainFormat(bot) === '8x8' ? '8×8-hjerne' : '6×6-hjerne'}
+                          {(bot.sixBySixSourceTag ?? bot.eightByEightSourceTag)
+                            ? ` · fra ${bot.sixBySixSourceTag ?? bot.eightByEightSourceTag}`
+                            : ''}
                         </span>
                       )}
                       {bot.isTournamentTrainedVariant && (
@@ -428,8 +431,8 @@ export const LabBotsManagerView: React.FC<LabBotsManagerViewProps> = ({
                     const games = getBotFormatGames(bot, fmt);
                     const provisional =
                       rating === null ? getProvisionalStartRating(bot, labBots, fmt) : null;
-                    // 6×6-hjerner har bare rating på 6×6
-                    const notApplicable = isSixBySixBrainBot(bot) && fmt !== '6x6';
+                    // En 6×6- eller 8×8-hjerne har bare rating på sitt eget brett
+                    const notApplicable = getBotBrainFormat(bot) !== '5x5' && fmt !== getBotBrainFormat(bot);
                     return (
                       <td key={fmt} className="py-2.5 px-3">
                         {notApplicable ? (

@@ -5,6 +5,7 @@ import {
   formatBotDisplayTag,
   getBotFormatGames,
   getBotFormatRating,
+  getBotBrainFormat,
   getBotSearchDepth,
   isSixBySixBrainBot,
 } from './labTournamentBots';
@@ -47,7 +48,7 @@ export function computeAverageStepPerVersion(
   const points: { x: number; y: number }[] = [];
   for (const bot of bots) {
     if (getBotSearchDepth(bot) !== 0) continue;
-    if (isSixBySixBrainBot(bot)) continue; // generationIndex er ikke sammenlignbar med 5×5-versjonene
+    if (getBotBrainFormat(bot) !== '5x5') continue; // generationIndex er ikke sammenlignbar med 5×5-versjonene
     const r = getRegisteredRating(bot, fmt);
     if (r === null) continue;
     points.push({ x: bot.generationIndex, y: r });
@@ -187,7 +188,7 @@ function provisionalFor(
         (b) =>
           b.mTag === bot.sixBySixSourceTag &&
           getBotSearchDepth(b) === 0 &&
-          !isSixBySixBrainBot(b)
+          getBotBrainFormat(b) === '5x5'
       );
     if (source && source.id !== bot.id) {
       const sourceRating = effectiveRating(source, ctx, guard, nextVisited);
@@ -195,6 +196,28 @@ function provisionalFor(
         rating: Math.round(sourceRating),
         explanation: `Utvidet fra ${source.mTag} (${sourceRating})`,
       };
+    }
+  }
+
+  // 8×8-hjerne uten egen slåtte-referanse: bygges på kildebotten, hvis kilden er målt på 8×8.
+  // Ellers faller den til standardverdien (ikke målt).
+  if (getBotBrainFormat(bot) === '8x8' && ctx.fmt === '8x8' && !bot.defeatedRefId) {
+    const source =
+      ctx.allBots.find((b) => b.id === bot.eightByEightParentId) ??
+      ctx.allBots.find(
+        (b) =>
+          b.mTag === bot.eightByEightSourceTag &&
+          getBotSearchDepth(b) === 0 &&
+          getBotBrainFormat(b) === '5x5'
+      );
+    if (source && source.id !== bot.id && getBotFormatGames(source, '8x8') > 0) {
+      const sourceRating = getBotFormatRating(source, '8x8');
+      if (sourceRating !== null) {
+        return {
+          rating: Math.round(sourceRating),
+          explanation: `Utvidet fra ${source.mTag} (${Math.round(sourceRating)})`,
+        };
+      }
     }
   }
 

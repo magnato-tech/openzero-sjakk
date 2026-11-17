@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { NeuralTrainingLabView, NeuralTrainingLabViewProps } from './NeuralTrainingLabView';
 import { SixBySixTrainingLabView } from './SixBySixTrainingLabView';
+import { EightByEightTrainingLabView } from './EightByEightTrainingLabView';
 
 type TrainingBoard = '5x5' | '6x6' | '8x8';
 
@@ -48,7 +49,7 @@ export const TrainingLabView: React.FC<TrainingLabViewProps> = ({
     pendingTrainingSetup ? '5x5' : readStoredBoard()
   );
   // Hvilket brett som har en trening i gang (null = ingen)
-  const [runningBoard, setRunningBoard] = useState<null | '5x5' | '6x6'>(null);
+  const [runningBoard, setRunningBoard] = useState<null | TrainingBoard>(null);
 
   // Ber om et bestemt brett (først), og et ventende oppsett fra Bot-siden vinner over det
   useEffect(() => {
@@ -99,11 +100,6 @@ export const TrainingLabView: React.FC<TrainingLabViewProps> = ({
                   } ${blocked ? 'opacity-40 cursor-not-allowed' : 'cursor-pointer'}`}
                 >
                   <span>{BOARD_LABELS[b]}</span>
-                  {b === '8x8' && (
-                    <span className="px-1.5 py-0.5 rounded bg-slate-600 text-slate-200 text-[10px] font-semibold">
-                      design
-                    </span>
-                  )}
                 </button>
               );
             })}
@@ -138,10 +134,12 @@ export const TrainingLabView: React.FC<TrainingLabViewProps> = ({
         />
       )}
       {board === '8x8' && (
-        <SixBySixTrainingLabView
-          variant="design8x8"
+        <EightByEightTrainingLabView
           labTournamentBots={labTournamentBots}
-          onUpdateTournamentBots={() => {}}
+          onUpdateTournamentBots={(next) => onUpdateTournamentBots?.(next)}
+          onGoToLabBots={onGoToLabBots}
+          onOpenTournament={onOpenTournament}
+          onRunningChange={(r) => setRunningBoard(r ? '8x8' : null)}
         />
       )}
     </div>

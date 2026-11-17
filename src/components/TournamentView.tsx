@@ -39,6 +39,8 @@ import {
   withBotFormatRating,
   formatBotDisplayTag,
   isSixBySixBrainBot,
+  isEightByEightBrainBot,
+  getBotBrainFormat,
   createNetForBot,
 } from '../neuralLab/labTournamentBots';
 import { getTournamentStartRating } from '../neuralLab/provisionalRating';
@@ -325,9 +327,11 @@ export const TournamentView: React.FC<TournamentViewProps> = ({
   // Support 2 to 32 participant bots (GenM bots + selected Mine botter bots)
   // D1 spiller foreløpig ikke på 6×6: der er D1-botter ikke med i partiene.
   // 6×6-hjerner spiller bare på 6×6 og bare på D0.
+  // 8×8-hjerner (842 inntak) spiller bare på 8×8 og bare på D0. 5×5-botter som før.
   const isPlayableInFormat = useCallback(
     (b: ExtendedTournamentParticipant) => {
-      if (isSixBySixBrainBot(b)) return boardFormat === '6x6' && getBotSearchDepth(b) === 0;
+      if (getBotBrainFormat(b) === '6x6') return boardFormat === '6x6' && getBotSearchDepth(b) === 0;
+      if (isEightByEightBrainBot(b)) return boardFormat === '8x8' && getBotSearchDepth(b) === 0;
       return boardFormat !== '6x6' || getBotSearchDepth(b) === 0;
     },
     [boardFormat]
@@ -1320,7 +1324,7 @@ export const TournamentView: React.FC<TournamentViewProps> = ({
   const handleStart = () => {
     if (participantBots.length < 2 || isRunning) return;
     setCalibrationSavedMsg(null);
-    if (viewMode === 'watch' && seriesCountToRun === 1) {
+    if (viewMode === 'watch' && seriesCountToRun === 1 && boardFormat !== '8x8') {
       handleResetTournament();
       setShowVisualBoard(true);
       autoSaveWhenFinishedRef.current = true;
@@ -1443,6 +1447,11 @@ export const TournamentView: React.FC<TournamentViewProps> = ({
                 onClick={() => {
                   if (boardFormat !== fmt.id) {
                     setBoardFormat(fmt.id);
+                    // «Se partiene» er ikke klart for 8×8 ennå: gå tilbake til resultat
+                    if (fmt.id === '8x8') {
+                      setViewMode('result');
+                      setShowVisualBoard(false);
+                    }
                     setIsAutoPlaying(false);
                     liveStateRef.current = null;
                     liveMatchIdRef.current = null;
@@ -1592,6 +1601,9 @@ export const TournamentView: React.FC<TournamentViewProps> = ({
         {boardFormat !== '6x6' && allAvailableBots.some((b) => isSixBySixBrainBot(b)) && (
           <p className="text-[11px] text-slate-500">Spiller bare på 6×6</p>
         )}
+        {boardFormat !== '8x8' && allAvailableBots.some((b) => isEightByEightBrainBot(b)) && (
+          <p className="text-[11px] text-slate-500">Spiller bare på 8×8</p>
+        )}
           </section>
 
           {/* 3. Møter */}
@@ -1686,7 +1698,11 @@ export const TournamentView: React.FC<TournamentViewProps> = ({
               {(
                 [
                   { id: 'result', label: 'Bare resultat (raskt)', disabled: false },
-                  { id: 'watch', label: 'Se partiene', disabled: seriesCountToRun !== 1 },
+                  {
+                    id: 'watch',
+                    label: 'Se partiene',
+                    disabled: seriesCountToRun !== 1 || boardFormat === '8x8',
+                  },
                 ] as { id: 'result' | 'watch'; label: string; disabled: boolean }[]
               ).map((opt) => {
                 const isSelected = viewMode === opt.id;
@@ -1695,7 +1711,13 @@ export const TournamentView: React.FC<TournamentViewProps> = ({
                     key={opt.id}
                     type="button"
                     disabled={opt.disabled}
-                    title={opt.disabled ? 'Velg 1 turnering for å se partiene' : undefined}
+                    title={
+                      opt.disabled
+                        ? boardFormat === '8x8'
+                          ? 'Se partiene er ikke klart for 8×8 ennå'
+                          : 'Velg 1 turnering for å se partiene'
+                        : undefined
+                    }
                     onClick={() => {
                       setViewMode(opt.id);
                       setShowVisualBoard(opt.id === 'watch');

@@ -10,7 +10,7 @@ import {
   getBotSearchDepth,
   formatBotDepthTag,
   formatBotDisplayTag,
-  isSixBySixBrainBot,
+  getBotBrainFormat,
 } from '../neuralLab/labTournamentBots';
 import { TOTAL_PARAMS } from '../neuralLab/mlpNetwork';
 import { getProvisionalStartRating } from '../neuralLab/provisionalRating';
@@ -167,8 +167,8 @@ const RatingCard: React.FC<{
   const badge = STATUS_BADGE[ratingStatusFor(bot, fmt)];
   const tierCls = RATING_TIER_TEXT_CLASS[ratingTierForGames(games)];
   // Foreløpig startrating vises kun når botten ikke har ratingpartier i formatet (lagres aldri).
-  // 6×6-hjerner har bare rating på 6×6
-  const notApplicable = isSixBySixBrainBot(bot) && fmt !== '6x6';
+  // En 6×6- eller 8×8-hjerne har bare rating på sitt eget brett
+  const notApplicable = getBotBrainFormat(bot) !== '5x5' && fmt !== getBotBrainFormat(bot);
   const provisional =
     rating === null && !notApplicable ? getProvisionalStartRating(bot, allBots, fmt) : null;
   return (
@@ -508,8 +508,8 @@ const ExportBrainCard: React.FC<{ bot: LabTournamentBot }> = ({ bot }) => {
   const [message, setMessage] = React.useState<{ ok: boolean; lines: string[] } | null>(null);
 
   let blocked: string | null = null;
-  if (isSixBySixBrainBot(bot)) {
-    blocked = '6×6-hjerner kan ikke eksporteres ennå.';
+  if (getBotBrainFormat(bot) !== '5x5') {
+    blocked = `${getBotBrainFormat(bot) === '8x8' ? '8×8' : '6×6'}-hjerner kan ikke eksporteres ennå.`;
   } else if (getBotSearchDepth(bot) > 0) {
     blocked = 'D1 eksporteres når AvaChess støtter D1';
   } else if (getRegisteredRating(bot, '5x5') === null) {
@@ -597,8 +597,8 @@ export const LabBotDetailView: React.FC<LabBotDetailViewProps> = ({
   };
 
   const analysis = React.useMemo(() => {
-    // 5×5-analysen (335 inndata) gjelder ikke 6×6-hjerner
-    if (isSixBySixBrainBot(bot)) return null;
+    // 5×5-analysen (335 inndata) gjelder ikke 6×6- eller 8×8-hjerner
+    if (getBotBrainFormat(bot) !== '5x5') return null;
     const params = bot.weights?.params;
     if (!params || params.length !== TOTAL_PARAMS) return null;
     return {
@@ -760,9 +760,11 @@ export const LabBotDetailView: React.FC<LabBotDetailViewProps> = ({
 
       {/* 4. Hjernen */}
       <Section title="4. Under panseret: hjernen">
-        {isSixBySixBrainBot(bot) ? (
+        {getBotBrainFormat(bot) !== '5x5' ? (
           <div className="bg-sky-500/10 border border-sky-500/30 rounded-xl p-4 text-sm text-sky-200 leading-relaxed">
-            6×6-hjerne (478 inntak). Detaljert hjerneinspeksjon finnes foreløpig bare for 5×5-hjernen.
+            {getBotBrainFormat(bot) === '8x8'
+              ? '8×8-hjerne (842 inntak). Detaljert hjerneinspeksjon finnes foreløpig bare for 5×5-hjernen.'
+              : '6×6-hjerne (478 inntak). Detaljert hjerneinspeksjon finnes foreløpig bare for 5×5-hjernen.'}
           </div>
         ) : (
           <div className="flex flex-col gap-2">
@@ -771,13 +773,13 @@ export const LabBotDetailView: React.FC<LabBotDetailViewProps> = ({
           </div>
         )}
 
-        {!isSixBySixBrainBot(bot) && !analysis && (
+        {getBotBrainFormat(bot) === '5x5' && !analysis && (
           <div className="bg-rose-950/40 border border-rose-500/40 rounded-xl p-4 text-sm text-rose-200">
             Vektene mangler eller har feil lengde ({nb(weightLength)} av {nb(TOTAL_PARAMS)}).
           </div>
         )}
 
-        {!isSixBySixBrainBot(bot) && analysis && (
+        {getBotBrainFormat(bot) === '5x5' && analysis && (
           <>
             <div className="flex flex-col gap-2">
               <SubTitle>4b Hva botten ser (335 inndata)</SubTitle>

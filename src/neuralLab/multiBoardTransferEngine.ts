@@ -17,9 +17,9 @@ import {
   formatMove5x5,
   isInsufficientMaterial,
 } from './fiveByFiveEngine';
-import { MlpValueNetwork } from './mlpNetwork';
+import { MlpValueNetwork, TOTAL_PARAMS } from './mlpNetwork';
 import { SeededRandom } from './prng';
-import { LabTournamentBot, selectMoveForLabBot5x5 } from './labTournamentBots';
+import { LabTournamentBot, selectMoveForLabBot5x5, getBotBrainFormat } from './labTournamentBots';
 import { BotBrainConfig, BotProfile } from '../types/bot';
 
 export type TournamentBoardFormat = '5x5' | '6x6' | '8x8';
@@ -1057,7 +1057,19 @@ export function verifyBrainCloneIdentity(
   sourceGenMBot: LabTournamentBot,
   boardFormat: TournamentBoardFormat
 ): BrainCloneVerificationReport {
+  // Klonetesten bruker 5×5-nettverk (335 inntak) for begge botene. En 6×6- eller 8×8-hjerne har egne
+  // vektlengder og sendes ikke hit: vi kaster en tydelig feil i stedet for å gi feil tall.
+  if (getBotBrainFormat(sourceGenMBot) !== '5x5') {
+    throw new Error(
+      'Klonetesten støtter bare 5×5-hjerner som kilde (6×6- og 8×8-hjerner har egne vektlengder).'
+    );
+  }
   const brain = userBot.attachedBrain;
+  if (brain && brain.weights?.params?.length > 0 && brain.weights.params.length !== TOTAL_PARAMS) {
+    throw new Error(
+      `Hjernen fra ${brain.sourceMTag} har ${brain.weights.params.length} vekter. Klonetesten støtter bare 5×5-hjerner (${TOTAL_PARAMS}).`
+    );
+  }
   const userNet = new MlpValueNetwork();
   if (brain && brain.weights?.params?.length > 0) {
     userNet.restoreWeights(brain.weights);

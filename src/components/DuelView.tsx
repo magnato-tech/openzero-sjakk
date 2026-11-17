@@ -9,8 +9,8 @@ import {
   getBotSearchDepth,
   getBotBrainFormat,
   formatBotDisplayTag,
+  createNetForBot,
 } from '../neuralLab/labTournamentBots';
-import { createSixBySixNet } from '../neuralLab/sixBySixBrain';
 import { playOneGame, defaultMaxPliesFor } from '../neuralLab/matchRunner';
 import type { GameBoardFormat, GameEndKind } from '../neuralLab/matchRunner';
 import { BotProfile } from '../types/bot';
@@ -31,7 +31,7 @@ export interface Participant {
   isKids: boolean;
   weights: SerializedMlpWeights;
   searchDepth: number; // native søkedybde (kun lab-botter); barnebotter er alltid D0
-  brainFormat: '5x5' | '6x6'; // hvilket brett hjernen er laget for; barnebotter er '5x5'
+  brainFormat: '5x5' | '6x6' | '8x8'; // hvilket brett hjernen er laget for; barnebotter er '5x5'
 }
 
 interface GameRec {
@@ -195,16 +195,11 @@ export const DuelView: React.FC<DuelViewProps> = ({ labBots, userBots }) => {
     return list;
   }, [labSorted, userBots]);
 
+  // Nettet lages etter botens hjernetype: 5×5 (335), 6×6 (478) eller 8×8 (842 inntak)
   const netByKey = useMemo(() => {
     const map = new Map<string, MlpValueNetwork>();
     for (const p of participants) {
-      if (p.brainFormat === '6x6') {
-        map.set(p.key, createSixBySixNet(p.weights));
-        continue;
-      }
-      const net = new MlpValueNetwork();
-      net.restoreWeights(p.weights);
-      map.set(p.key, net);
+      map.set(p.key, createNetForBot({ brainFormat: p.brainFormat, weights: p.weights }));
     }
     return map;
   }, [participants]);
@@ -260,20 +255,25 @@ export const DuelView: React.FC<DuelViewProps> = ({ labBots, userBots }) => {
     return () => window.clearInterval(h);
   }, [running]);
 
-  // D1 finnes ikke på 6×6. Der vises bare D0-botter og barnebotter, pluss 6×6-hjerner.
-  // 6×6-hjerner vises bare på 6×6.
-  const availableParticipants: Participant[] =
-    board !== '6x6'
-      ? participants.filter((p) => p.brainFormat !== '6x6')
-      : participants.filter((p) => p.isKids || p.searchDepth === 0 || p.brainFormat === '6x6');
+  // Hvilke botter som er med per brett:
+  // 5×5: bare 5×5-hjerner. 6×6: D0-5×5-botter, barnebotter og 6×6-hjerner (bare D0).
+  // 8×8: 5×5-hjerner (D1 tillatt) og 8×8-hjerner (bare D0).
+  const availableParticipants: Participant[] = participants.filter((p) => {
+    if (board === '5x5') return p.brainFormat === '5x5';
+    if (board === '6x6') {
+      return p.brainFormat === '6x6' || (p.brainFormat === '5x5' && (p.isKids || p.searchDepth === 0));
+    }
+    return p.brainFormat === '5x5' || (p.brainFormat === '8x8' && p.searchDepth === 0);
+  });
   const pickAvailable = (key: string | null): Participant | undefined =>
     availableParticipants.find((p) => p.key === key) ??
     (key ? availableParticipants.find((p) => p.key === key.replace(/__D\d+$/, '')) : undefined);
   const aP = pickAvailable(aKeyPick ?? defaultAKey) ?? availableParticipants[0];
   const bP = pickAvailable(bKeyPick ?? defaultBKey) ?? availableParticipants[0];
 
-  // D1 på 5×5 og 8×8 for lab-botter. Ellers D0.
-  const depthAllowed = (p: Participant | undefined) => !!p && !p.isKids && board !== '6x6';
+  // D1 på 5×5 og 8×8 for 5×5-lab-botter. 8×8-hjerner er alltid D0, barnebotter er alltid D0.
+  const depthAllowed = (p: Participant | undefined) =>
+    !!p && !p.isKids && board !== '6x6' && p.brainFormat !== '8x8';
   const effDepth = (p: Participant | undefined, pick: number | null): number => {
     if (!p || !depthAllowed(p)) return 0;
     return pick ?? (p.searchDepth === 1 ? 1 : 0);
