@@ -152,7 +152,9 @@ export const RatingRunInfo: React.FC = () => {
               <li>
                 Ekstern runde: 8 botter spiller alle mot alle (hvit og svart). Det er 2 barnebotter, én representant
                 fra hver kategori (5M-D0, 6M og 8M, og 5M-D1 hvis D1 er med), og de siste plassene går til de største
-                kategoriene. Slik knyttes alle kategoriene til barnebottene.
+                kategoriene. Slik knyttes alle kategoriene til barnebottene. Runden gjentas med de samme
+                representantene til hver kategori har minst ett brohode med usikkerhet ±50 eller bedre, så blir
+                resultatet godt nok til å brukes som fast punkt. Først da starter interne runder.
               </li>
               <li>
                 Interne runder: Representantene fra den eksterne runden blir faste punkter (brohoder). I hver intern
@@ -532,6 +534,28 @@ export const RatingRunPanel: React.FC<RatingRunPanelProps> = ({ labBots, userBot
             </span>
           </span>
         </div>
+
+        {status.bridgeheads.length > 0 && (
+          <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-slate-400">
+            <span>
+              Brohoder: {status.bridgeheads.filter((c) => c.ready).length} av {status.bridgeheads.length} kategorier er
+              klare (±{Math.round(status.bridgeMaxSe)})
+            </span>
+            {status.bridgeheads.map((c) => (
+              <span
+                key={c.category}
+                title={c.ready ? `${c.category}: har brohode` : `${c.category}: mangler brohode`}
+                className={`text-[10px] px-1.5 py-0.5 rounded-full border ${
+                  c.ready
+                    ? 'border-emerald-400/40 bg-emerald-500/15 text-emerald-300'
+                    : 'border-slate-600 bg-slate-800 text-slate-500'
+                }`}
+              >
+                {c.category}
+              </span>
+            ))}
+          </div>
+        )}
 
         <div className="flex flex-wrap gap-1.5">
           {status.currentParticipants.length === 0 && <span className="text-[11px] text-slate-500">Ingen deltakere ennå</span>}

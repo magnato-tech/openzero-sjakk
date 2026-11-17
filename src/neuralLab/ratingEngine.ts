@@ -44,12 +44,19 @@ export interface EngineOptions {
   estimatedMinSe: number;
 }
 
+/**
+ * Høyeste usikkerhet (±Elo) for brohode. Eneste kilde for verdien: standardinnstillingene,
+ * testene og ratingløpet bruker denne. Endres her hvis kravet må løsnes (for eksempel til 60),
+ * eller overstyres per løp med RunnerConfig.bridgeMaxSe.
+ */
+export const BRIDGE_MAX_SE = 50;
+
 export const DEFAULT_ENGINE_OPTIONS: EngineOptions = {
   anchorRating: 100,
   minGamesMeasured: 20,
   maxSeMeasured: 40,
-  bridgeMinGames: 14,
-  bridgeMaxSe: 90,
+  bridgeMinGames: 40,
+  bridgeMaxSe: BRIDGE_MAX_SE,
   bandCount: 3,
   tournamentSize: 8,
   anchorsPerExternal: 2,
@@ -600,11 +607,17 @@ export interface RatingState {
   gamesCount: Map<string, number>;
   cycleIndex: number;
   firstExternalDone: boolean;
+  /** Ankerne i forrige ekstern turnering. Settes av planleggeren. */
+  previousAnchors?: string[];
+  /** Botene som har spilt ekstern turnering. Kandidater til gjengangere. Settes av planleggeren. */
+  externalPlayed?: string[];
 }
 
 export interface ExternalPlan {
   kind: 'external';
   ids: string[];
+  /** Nummer på ekstern runde på rad (1 = første). Settes av planleggeren. */
+  repeat: number;
 }
 
 export interface InternalPlan {
@@ -612,6 +625,34 @@ export interface InternalPlan {
   category: string;
   ids: string[];
   fixed: string[];
+  /** True når det faste punktet er et midlertidig (svakt) brohode uten brohode i kategorien. */
+  weak: boolean;
+}
+
+/** Minst så mange botter må en kategori ha før den må ha brohode. */
+export const BRIDGE_CATEGORY_MIN = 4;
+/** Høyst så mange ekstern-runder på rad før svake brohoder tas i bruk. */
+export const MAX_EXTERNAL_REPEATS = 8;
+
+export interface BridgeheadCategory {
+  category: string;
+  /** Kategorien har minst ett brohode. */
+  ready: boolean;
+}
+
+/** Brohodestatus per kategori (kategorier med minst BRIDGE_CATEGORY_MIN botter). */
+export function bridgeheadStatus(
+  bots: RatingBotInfo[],
+  estimates: Map<string, RatingEstimate>,
+  partial: Partial<EngineOptions> = {},
+): BridgeheadCategory[] {
+  const o = merge(partial);
+  return buildCategories(bots, o.bandCount)
+    .filter((c) => c.members.length >= BRIDGE_CATEGORY_MIN)
+    .map((c) => ({
+      category: c.name,
+      ready: c.members.some((b) => estimates.get(b.id)?.bridgehead === true),
+    }));
 }
 
 export type TournamentPlan = ExternalPlan | InternalPlan;
@@ -704,9 +745,18 @@ export function planExternal(
   const o = merge(partial);
   const ids: string[] = [];
 
+  // Ankere: de med færrest partier. De samme som sist velges igjen hvis de fortsatt har færrest (eller like mange).
   const anchors = state.bots.filter((b) => b.isAnchor).map((b) => b.id).sort();
   const nAnchors = Math.min(o.anchorsPerExternal, anchors.length);
-  for (let i = 0; i < nAnchors; i++) ids.push(takeWeighted(anchors, state, rng));
+  const anchorGames = (id: string): number => state.gamesCount.get(id) ?? state.estimates.get(id)?.playedTotal ?? 0;
+  const byFewest = [...anchors].sort((a, b) => anchorGames(a) - anchorGames(b) || (a < b ? -1 : a > b ? 1 : 0));
+  const cutoff = nAnchors > 0 ? anchorGames(byFewest[nAnchors - 1]) : 0;
+  const prevAnchors = state.previousAnchors ?? [];
+  const keepPrev =
+    nAnchors > 0 &&
+    prevAnchors.length === nAnchors &&
+    prevAnchors.every((id) => anchors.includes(id) && anchorGames(id) <= cutoff);
+  ids.push(...(keepPrev ? prevAnchors : byFewest.slice(0, nAnchors)));
 
   const restrict = !state.firstExternalDone;
   const maxAllowedBand = Math.max(1, o.bandCount - 1);
@@ -741,6 +791,8 @@ export function planExternal(
   }
 
   const isBro = (id: string): boolean => state.estimates.get(id)?.bridgehead === true;
+  const played = new Set(state.externalPlayed ?? []);
+  const ratedGames = (id: string): number => state.estimates.get(id)?.games ?? 0;
   for (const c of cats) {
     const k = counts.get(c.name) ?? 0;
     if (k === 0) continue;
@@ -748,14 +800,25 @@ export function planExternal(
     const bro = eligible.filter(isBro);
     const nonBro = eligible.filter((id) => !isBro(id));
     const picks: string[] = [];
-    const returning = Math.min(Math.ceil(k / 2), bro.length);
-    for (let i = 0; i < returning; i++) picks.push(takeWeighted(bro, state, rng));
-    picks.push(...spreadPick(nonBro, c.bandOf, o.bandCount, k - returning, state, rng));
-    while (picks.length < k && bro.length > 0) picks.push(takeWeighted(bro, state, rng));
+    if (bro.length === 0) {
+      // Ingen brohode ennå: kandidater (har spilt ekstern før, flest partier) først, så nye botter
+      const cand = nonBro
+        .filter((id) => played.has(id))
+        .sort((x, y) => ratedGames(y) - ratedGames(x) || (x < y ? -1 : x > y ? 1 : 0));
+      picks.push(...cand.slice(0, k));
+      const fresh = nonBro.filter((id) => !picks.includes(id));
+      picks.push(...spreadPick(fresh, c.bandOf, o.bandCount, k - picks.length, state, rng));
+    } else {
+      // Har brohode: omtrent halvparten gjengangere fra brohodene, resten nye
+      const returning = Math.min(Math.ceil(k / 2), bro.length);
+      for (let i = 0; i < returning; i++) picks.push(takeWeighted(bro, state, rng));
+      picks.push(...spreadPick(nonBro, c.bandOf, o.bandCount, k - returning, state, rng));
+      while (picks.length < k && bro.length > 0) picks.push(takeWeighted(bro, state, rng));
+    }
     ids.push(...picks);
   }
 
-  return { kind: 'external', ids };
+  return { kind: 'external', ids, repeat: 1 };
 }
 
 /**
@@ -767,6 +830,7 @@ export function planInternal(
   state: RatingState,
   rng: SeededRandom,
   partial: Partial<EngineOptions> = {},
+  opts: { allowWeak?: boolean } = {},
 ): InternalPlan | null {
   const o = merge(partial);
   const cat = buildCategories(
@@ -775,21 +839,33 @@ export function planInternal(
   )[0];
   if (!cat || cat.members.length < 4) return null;
 
-  const brohoder = cat.members
-    .filter((b) => state.estimates.get(b.id)?.bridgehead === true)
-    .sort((a, b) => {
-      const sa = state.estimates.get(a.id)!.se;
-      const sb = state.estimates.get(b.id)!.se;
-      return sa - sb || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
-    });
-  if (brohoder.length === 0) return null;
+  const bySe = (a: RatingBotInfo, b: RatingBotInfo): number => {
+    const sa = state.estimates.get(a.id)!.se;
+    const sb = state.estimates.get(b.id)!.se;
+    return sa - sb || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
+  };
+  let brohoder = cat.members.filter((b) => state.estimates.get(b.id)?.bridgehead === true).sort(bySe);
+  let weak = false;
+  if (brohoder.length === 0) {
+    // Svakt brohode (bare når løpet har gitt opp å vente): den tilkoblede botten med lavest usikkerhet
+    if (!opts.allowWeak) return null;
+    const candidates = cat.members
+      .filter((b) => {
+        const e = state.estimates.get(b.id);
+        return e !== undefined && e.connected && e.games > 0 && Number.isFinite(e.se) && e.se > 0;
+      })
+      .sort(bySe);
+    if (candidates.length === 0) return null;
+    brohoder = [candidates[0]];
+    weak = true;
+  }
 
   const fixed = brohoder.slice(0, 2).map((b) => b.id);
   const total = Math.min(o.tournamentSize, cat.members.length);
   const need = total - fixed.length;
   const pool = cat.members.filter((b) => !fixed.includes(b.id)).map((b) => b.id);
   const picks = spreadPick(pool, cat.bandOf, o.bandCount, need, state, rng);
-  return { kind: 'internal', category, ids: [...fixed, ...picks], fixed };
+  return { kind: 'internal', category, ids: [...fixed, ...picks], fixed, weak };
 }
 
 export interface RatingScheduler {
@@ -802,46 +878,94 @@ export interface SchedulerPosition {
   started: boolean;
   queue: string[];
   idx: number;
+  /** Ekstern-runder på rad. Nullstilles av en intern turnering og ved ny syklus. */
+  externalRun: number;
+  /** Brohode mangler fortsatt etter MAX_EXTERNAL_REPEATS: svake brohoder brukes i denne syklusen. */
+  relaxed: boolean;
+  /** Ankerne i forrige ekstern turnering. */
+  lastAnchors: string[];
+  /** Botene som har spilt ekstern turnering (kandidater til gjengangere). */
+  externalPlayed: string[];
+}
+
+function freshPosition(): SchedulerPosition {
+  return { started: false, queue: [], idx: 0, externalRun: 0, relaxed: false, lastAnchors: [], externalPlayed: [] };
 }
 
 /**
  * Syklus: ekstern, deretter interne per kategori (i navnerekkefølge, med
  * max(1, round(størrelse / internalPerSixteen)) per kategori). Kategorier uten
  * brohode hoppes over.
+ *
+ * Før hver intern turnering: mangler noen kategori (med minst BRIDGE_CATEGORY_MIN botter)
+ * brohode, planlegges ekstern turnering igjen, opptil MAX_EXTERNAL_REPEATS på rad. Etter det
+ * brukes svake brohoder (planInternal med allowWeak) i den gjeldende syklusen.
  */
 export function createScheduler(): RatingScheduler {
-  let pos: SchedulerPosition = { started: false, queue: [], idx: 0 };
+  let pos: SchedulerPosition = freshPosition();
 
-  const startCycle = (state: RatingState, rng: SeededRandom, o: EngineOptions): TournamentPlan => {
+  const external = (state: RatingState, rng: SeededRandom, o: EngineOptions): TournamentPlan => {
+    // Ny syklus når forrige er ferdig. En gjentatt ekstern runde midt i syklusen teller ikke som ny.
+    const newCycle = !pos.started || pos.idx >= pos.queue.length;
+    if (newCycle) {
+      state.cycleIndex++;
+      pos.externalRun = 0;
+      pos.relaxed = false;
+    }
+    state.previousAnchors = [...pos.lastAnchors];
+    state.externalPlayed = [...pos.externalPlayed];
     const plan = planExternal(state, rng, o);
-    state.cycleIndex++;
     state.firstExternalDone = true;
+    pos.externalRun++;
+    const anchorIds = new Set(state.bots.filter((b) => b.isAnchor).map((b) => b.id));
+    pos.lastAnchors = plan.ids.filter((id) => anchorIds.has(id));
+    pos.externalPlayed = Array.from(new Set([...pos.externalPlayed, ...plan.ids]));
     const queue: string[] = [];
     for (const cat of buildCategories(state.bots, o.bandCount)) {
       const n = Math.max(1, Math.round(cat.members.length / o.internalPerSixteen));
       for (let i = 0; i < n; i++) queue.push(cat.name);
     }
-    pos = { started: true, queue, idx: 0 };
-    return plan;
+    pos = { ...pos, started: true, queue, idx: 0 };
+    return { ...plan, repeat: pos.externalRun };
   };
 
   return {
     next(state, rng, partial = {}) {
       const o = merge(partial);
-      if (!pos.started) return startCycle(state, rng, o);
+      if (!pos.started) return external(state, rng, o);
       while (pos.idx < pos.queue.length) {
+        const missing = bridgeheadStatus(state.bots, state.estimates, o).filter((c) => !c.ready);
+        if (missing.length === 0) pos.relaxed = false;
+        if (missing.length > 0 && !pos.relaxed) {
+          if (pos.externalRun < MAX_EXTERNAL_REPEATS) return external(state, rng, o);
+          pos.relaxed = true;
+        }
         const cat = pos.queue[pos.idx];
         pos.idx++;
-        const plan = planInternal(cat, state, rng, o);
-        if (plan) return plan;
+        const plan = planInternal(cat, state, rng, o, { allowWeak: pos.relaxed });
+        if (plan) {
+          pos.externalRun = 0;
+          return plan;
+        }
       }
-      return startCycle(state, rng, o);
+      return external(state, rng, o);
     },
     getState() {
-      return { started: pos.started, queue: [...pos.queue], idx: pos.idx };
+      return {
+        ...pos,
+        queue: [...pos.queue],
+        lastAnchors: [...pos.lastAnchors],
+        externalPlayed: [...pos.externalPlayed],
+      };
     },
     setState(position) {
-      pos = { started: position.started, queue: [...position.queue], idx: position.idx };
+      pos = {
+        ...freshPosition(),
+        ...position,
+        queue: [...position.queue],
+        lastAnchors: [...(position.lastAnchors ?? [])],
+        externalPlayed: [...(position.externalPlayed ?? [])],
+      };
     },
   };
 }

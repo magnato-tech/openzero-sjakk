@@ -18,6 +18,14 @@ import type { GameBoardFormat, GameEndKind } from '../neuralLab/matchRunner';
 import { BotProfile } from '../types/bot';
 import { createZeroWeightsLike } from '../services/avaBots';
 import { HumanVsBotView } from './HumanVsBotView';
+import { BotListFilterBar } from './BotListFilterBar';
+import {
+  canPlayD1,
+  countByBrain,
+  countByDepth,
+  effectiveDepth,
+  visibleBots,
+} from '../neuralLab/botListFilter';
 
 interface DuelViewProps {
   labBots: LabTournamentBot[];
@@ -141,6 +149,14 @@ function formatSeconds(ms: number): string {
   return m > 0 ? `${m} min ${rest} s` : `${rest} s`;
 }
 
+/** Kopi av et sett der ett element er slått av eller på (brukes av hjernefilteret). */
+function toggleSetItem(current: Set<string>, item: string): Set<string> {
+  const next = new Set(current);
+  if (next.has(item)) next.delete(item);
+  else next.add(item);
+  return next;
+}
+
 const Pill: React.FC<{
   active: boolean;
   disabled?: boolean;
@@ -230,9 +246,12 @@ export const DuelView: React.FC<DuelViewProps> = ({ labBots, userBots }) => {
   const [countInput, setCountInput] = useState<number>(100);
   const [aKeyPick, setAKeyPick] = useState<string | null>(null);
   const [bKeyPick, setBKeyPick] = useState<string | null>(null);
-  // null = bruk standard for botten (D1 hvis native søkedybde er 1)
-  const [aDepthPick, setADepthPick] = useState<number | null>(null);
-  const [bDepthPick, setBDepthPick] = useState<number | null>(null);
+  // Dybdefilter per side (0 = D0, 1 = D1). D-knappene filtrerer listen og velger dybde for den siden.
+  const [aDepthPick, setADepthPick] = useState<0 | 1>(0);
+  const [bDepthPick, setBDepthPick] = useState<0 | 1>(0);
+  // Hjernefilter per side (tom = alle)
+  const [aBrain, setABrain] = useState<Set<string>>(() => new Set());
+  const [bBrain, setBBrain] = useState<Set<string>>(() => new Set());
 
   // Hvem spiller: bot mot bot (duellen) eller meg mot bot
   const [mode, setMode] = useState<DuelMode>('bot-mot-bot');
@@ -268,7 +287,7 @@ export const DuelView: React.FC<DuelViewProps> = ({ labBots, userBots }) => {
   // Hvilke botter som er med per brett:
   // 5×5: bare 5×5-hjerner. 6×6: D0-5×5-botter, barnebotter og 6×6-hjerner (bare D0).
   // 8×8: 5×5-hjerner (D1 tillatt) og 8×8-hjerner (bare D0).
-  const availableParticipants: Participant[] = participants.filter((p) => {
+  const boardParticipants: Participant[] = participants.filter((p) => {
     if (board === '5x5') return p.brainFormat === '5x5';
     if (board === '6x6') {
       return p.brainFormat === '6x6' || (p.brainFormat === '5x5' && (p.isKids || p.searchDepth === 0));
@@ -278,21 +297,38 @@ export const DuelView: React.FC<DuelViewProps> = ({ labBots, userBots }) => {
       ((p.brainFormat === '8x8' || p.brainFormat === '6x6') && p.searchDepth === 0)
     );
   });
-  const pickAvailable = (key: string | null): Participant | undefined =>
-    availableParticipants.find((p) => p.key === key) ??
-    (key ? availableParticipants.find((p) => p.key === key.replace(/__D\d+$/, '')) : undefined);
-  const aP = pickAvailable(aKeyPick ?? defaultAKey) ?? availableParticipants[0];
-  const bP = pickAvailable(bKeyPick ?? defaultBKey) ?? availableParticipants[0];
+  const depthCounts = countByDepth(boardParticipants, board);
+  const brainCounts = countByBrain(boardParticipants);
+  // Listene for A og B: D-filter, hjernefilter og alfabetisk sortering, hver for seg
+  const aDFilter = effectiveDepth(boardParticipants, aDepthPick, board);
+  const bDFilter = effectiveDepth(boardParticipants, bDepthPick, board);
+  const aList = visibleBots(boardParticipants, aDepthPick, aBrain, board);
+  const bList = visibleBots(boardParticipants, bDepthPick, bBrain, board);
+  const pickFrom = (list: Participant[], key: string | null): Participant | undefined =>
+    list.find((p) => p.key === key) ??
+    (key ? list.find((p) => p.key === key.replace(/__D\d+$/, '')) : undefined) ??
+    list[0];
+  const aP = pickFrom(aList, aKeyPick ?? defaultAKey);
+  const bP = pickFrom(bList, bKeyPick ?? defaultBKey);
 
   // D1 på 5×5 og 8×8 for 5×5-lab-botter. 6M- og 8M-hjerner er alltid D0, barnebotter er alltid D0.
-  const depthAllowed = (p: Participant | undefined) =>
-    !!p && !p.isKids && board !== '6x6' && p.brainFormat === '5x5';
-  const effDepth = (p: Participant | undefined, pick: number | null): number => {
-    if (!p || !depthAllowed(p)) return 0;
-    return pick ?? (p.searchDepth === 1 ? 1 : 0);
-  };
-  const aD = effDepth(aP, aDepthPick);
-  const bD = effDepth(bP, bDepthPick);
+  const depthAllowed = (p: Participant | undefined) => !!p && canPlayD1(p, board);
+  const aD = depthAllowed(aP) ? aDFilter : 0;
+  const bD = depthAllowed(bP) ? bDFilter : 0;
+
+  // Endrer D-filter eller hjernefilter for én side. Faller valgt bot ut, byttes den til første i listen.
+  function changeSide(side: 'A' | 'B', patch: { depth?: 0 | 1; brain?: Set<string> }) {
+    const isA = side === 'A';
+    const depth = patch.depth ?? (isA ? aDepthPick : bDepthPick);
+    const brain = patch.brain ?? (isA ? aBrain : bBrain);
+    if (patch.depth !== undefined) (isA ? setADepthPick : setBDepthPick)(patch.depth);
+    if (patch.brain !== undefined) (isA ? setABrain : setBBrain)(patch.brain);
+    const current = isA ? aP : bP;
+    const next = visibleBots(boardParticipants, depth, brain, board);
+    if (!current || !next.some((p) => p.key === current.key)) {
+      (isA ? setAKeyPick : setBKeyPick)(next[0]?.key ?? null);
+    }
+  }
 
   const rawCount = Number.isFinite(countInput) ? Math.round(countInput) : MIN_GAMES;
   const clampedCount = Math.min(MAX_GAMES, Math.max(MIN_GAMES, rawCount));
@@ -414,14 +450,13 @@ export const DuelView: React.FC<DuelViewProps> = ({ labBots, userBots }) => {
   ];
 
   const renderBotCard = (
+    side: 'A' | 'B',
     title: string,
     p: Participant | undefined,
-    pick: number | null,
-    setKey: (k: string) => void,
-    setPick: (d: number | null) => void,
-    effective: number
+    list: Participant[],
+    brain: Set<string>,
+    depthFilter: 0 | 1
   ) => {
-    const d1Disabled = !depthAllowed(p);
     const note = !p
       ? null
       : p.isKids
@@ -432,37 +467,46 @@ export const DuelView: React.FC<DuelViewProps> = ({ labBots, userBots }) => {
     return (
       <div className="rounded-xl bg-slate-950/60 border border-slate-800 p-3 space-y-2">
         <div className="text-[11px] uppercase tracking-wider text-slate-400 font-semibold">{title}</div>
-        <select
-          value={p?.key ?? ''}
+        <BotListFilterBar
+          counts={brainCounts}
+          selected={brain}
+          onToggle={(tag) => changeSide(side, { brain: toggleSetItem(brain, tag) })}
+          onClear={() => changeSide(side, { brain: new Set<string>() })}
+          board={board}
           disabled={running}
-          onChange={(e) => {
-            setKey(e.target.value);
-            setPick(null);
-          }}
-          className="w-full bg-slate-900 border border-slate-700 rounded-lg px-2 py-1.5 text-sm text-slate-100 disabled:opacity-50"
-        >
-          {availableParticipants.map((opt) => (
-            <option key={opt.key} value={opt.key}>
-              {opt.label}
-            </option>
-          ))}
-        </select>
+        />
+        {list.length === 0 ? (
+          <p className="text-sm text-slate-400">Ingen botter passer filteret</p>
+        ) : (
+          <select
+            value={p?.key ?? ''}
+            disabled={running}
+            onChange={(e) => (side === 'A' ? setAKeyPick : setBKeyPick)(e.target.value)}
+            className="w-full bg-slate-900 border border-slate-700 rounded-lg px-2 py-1.5 text-sm text-slate-100 disabled:opacity-50"
+          >
+            {list.map((opt) => (
+              <option key={opt.key} value={opt.key}>
+                {opt.label}
+              </option>
+            ))}
+          </select>
+        )}
         <div className="flex items-center gap-2">
           <span className="text-xs text-slate-400 font-mono">Søkedybde:</span>
           <Pill
-            active={effective === 0}
+            active={depthFilter === 0}
             disabled={running}
-            onClick={() => setPick(0)}
+            onClick={() => changeSide(side, { depth: 0 })}
           >
-            D0
+            {`D0 (${depthCounts.D0})`}
           </Pill>
           <Pill
-            active={effective === 1}
-            disabled={running || d1Disabled}
-            title={d1Disabled ? note ?? undefined : undefined}
-            onClick={() => setPick(1)}
+            active={depthFilter === 1}
+            disabled={running || depthCounts.D1 === 0}
+            title={depthCounts.D1 === 0 ? 'Ingen botter på dette brettet kan spille D1' : undefined}
+            onClick={() => changeSide(side, { depth: 1 })}
           >
-            D1
+            {`D1 (${depthCounts.D1})`}
           </Pill>
         </div>
         {note && <p className="text-[11px] text-slate-500">{note}</p>}
@@ -562,22 +606,8 @@ export const DuelView: React.FC<DuelViewProps> = ({ labBots, userBots }) => {
         </div>
 
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-          {renderBotCard(
-            'Bot A',
-            aP,
-            aDepthPick,
-            setAKeyPick,
-            setADepthPick,
-            aD
-          )}
-          {renderBotCard(
-            'Bot B',
-            bP,
-            bDepthPick,
-            setBKeyPick,
-            setBDepthPick,
-            bD
-          )}
+          {renderBotCard('A', 'Bot A', aP, aList, aBrain, aDFilter)}
+          {renderBotCard('B', 'Bot B', bP, bList, bBrain, bDFilter)}
         </div>
 
         <div className="flex flex-wrap gap-2">

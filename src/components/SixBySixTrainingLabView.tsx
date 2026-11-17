@@ -15,6 +15,20 @@ import {
   saveTournamentBotsToIDB,
 } from '../neuralLab/labTournamentBots';
 import { buildSixBySixStartWeights } from '../neuralLab/sixBySixBrain';
+import { TrainingDurationCard } from './TrainingDurationCard';
+import {
+  TrainingDurationConfig,
+  computeEndAtMs,
+  countNewBotsText,
+  describeTimeUp,
+  formatClock,
+  formatRemaining,
+  isTimedMode,
+  loadTrainingDuration,
+  saveTrainingDuration,
+  summarizeRunGoal,
+  timeUpReason,
+} from '../neuralLab/trainingDuration';
 
 export interface SixBySixTrainingLabViewProps {
   labTournamentBots: LabTournamentBot[];
@@ -84,6 +98,9 @@ interface RunInfo {
   startedAtMs: number;
   endedAtMs: number | null;
   startGames: number;
+  // Tidsmodus (plan 018): sluttidspunkt og om antall nye botter også stopper
+  endAtMs: number | null;
+  alsoStopOnCount: boolean;
 }
 
 // Mutbar tilstand for treningsøkten, lest av treningsløkken uten å vente på React-rendring
@@ -94,6 +111,9 @@ interface RunSession {
   gamesAtLastNewBot: number;
   startGames: number;
   startedAtMs: number;
+  endAtMs: number | null;
+  alsoStopOnCount: boolean;
+  timeUpText: string;
 }
 
 function formatRunDuration(ms: number): string {
@@ -146,6 +166,15 @@ export const SixBySixTrainingLabView: React.FC<SixBySixTrainingLabViewProps> = (
   const [trainOpponentChoice, setTrainOpponentChoice] = useState<string>('');
   const [targetNewBots, setTargetNewBots] = useState<number>(1);
   const [safetyStopGames, setSafetyStopGames] = useState<number>(20000);
+  // Hvor lenge treningen skal gå (antall nye botter, timer eller klokkeslett)
+  const [durationCfg, setDurationCfgState] = useState<TrainingDurationConfig>(() =>
+    loadTrainingDuration()
+  );
+  const setDurationCfg = (cfg: TrainingDurationConfig) => {
+    setDurationCfgState(cfg);
+    saveTrainingDuration(cfg);
+  };
+  const countIgnoredByTime = isTimedMode(durationCfg) && !durationCfg.alsoStopOnCount;
   const [trainViewMode, setTrainViewMode] = useState<'resultat' | 'partiene'>('resultat');
   const [paramDraft, setParamDraft] = useState<TrainingHyperparameters>({
     ...DEFAULT_HYPERPARAMETERS,
@@ -223,6 +252,21 @@ export const SixBySixTrainingLabView: React.FC<SixBySixTrainingLabViewProps> = (
   const isLocked = isRunning;
   const runMadeCount = newBotsThisRun.length;
   const runEndMs = runInfo ? (runInfo.endedAtMs ?? Date.now()) : 0;
+  // Tidsmodus (plan 018): gjenstående tid og om antall nye botter er en stoppbetingelse
+  const runCountStopActive = runInfo ? runInfo.endAtMs === null || runInfo.alsoStopOnCount : true;
+  const runTimeLeftMs = runInfo && runInfo.endAtMs !== null ? runInfo.endAtMs - Date.now() : null;
+  const runTimeFraction =
+    runInfo && runInfo.endAtMs !== null
+      ? Math.min(
+          1,
+          Math.max(0, (Date.now() - runInfo.startedAtMs) / Math.max(1, runInfo.endAtMs - runInfo.startedAtMs))
+        )
+      : 0;
+  const runTimeFinished =
+    runInfo !== null &&
+    runInfo.endAtMs !== null &&
+    runInfo.endedAtMs !== null &&
+    runInfo.endedAtMs >= runInfo.endAtMs;
 
   // Ber om en 6×6-bot som utgangspunkt og første motstander («Fortsett rekke»). Ignoreres mens en trening går,
   // og hvis boten ikke finnes i listen over 6×6-botter. Kjøres bare når forespørselen endrer seg
@@ -286,6 +330,8 @@ export const SixBySixTrainingLabView: React.FC<SixBySixTrainingLabViewProps> = (
       nextTagRef.current = nextIndex;
 
       const startGames = lab.totalTrainingGames;
+      const endAtMs = computeEndAtMs(durationCfg, startedAtMs);
+      const alsoStopOnCount = durationCfg.alsoStopOnCount;
       runSessionRef.current = {
         target: targetNewBots,
         safetyStopGames,
@@ -293,12 +339,25 @@ export const SixBySixTrainingLabView: React.FC<SixBySixTrainingLabViewProps> = (
         gamesAtLastNewBot: startGames,
         startGames,
         startedAtMs,
+        endAtMs,
+        alsoStopOnCount,
+        timeUpText: describeTimeUp(durationCfg),
       };
-      setRunInfo({ target: targetNewBots, startedAtMs, endedAtMs: null, startGames });
+      setRunInfo({
+        target: targetNewBots,
+        startedAtMs,
+        endedAtMs: null,
+        startGames,
+        endAtMs,
+        alsoStopOnCount,
+      });
       setNewBotsThisRun([]);
-      const startText = `Treningen er i gang. Den lager ${
-        targetNewBots === 1 ? '1 ny bot' : `${targetNewBots} nye botter`
-      }.`;
+      const startText =
+        endAtMs !== null
+          ? `Treningen er i gang. Den stopper ${formatClock(endAtMs)}${
+              alsoStopOnCount ? ` eller når ${countNewBotsText(targetNewBots)} er laget` : ''
+            }.`
+          : `Treningen er i gang. Den lager ${countNewBotsText(targetNewBots)}.`;
       setRunMessage({ tone: 'info', text: creationText ? `${creationText} ${startText}` : startText });
       setStatus('running');
       setUiTick((t) => t + 1);
@@ -329,6 +388,8 @@ export const SixBySixTrainingLabView: React.FC<SixBySixTrainingLabViewProps> = (
     let cancelled = false;
     let lastTime = performance.now();
     let gamesInWindow = 0;
+    // Klokketid ved forrige tidssjekk (plan 018), brukt til å oppdage at maskinen har sovet
+    let lastWallCheck = Date.now();
     let timerId: ReturnType<typeof setTimeout> | undefined;
 
     const stepLoop = () => {
@@ -386,7 +447,9 @@ export const SixBySixTrainingLabView: React.FC<SixBySixTrainingLabViewProps> = (
             ...prev,
           ]);
 
-          if (sess.made.length >= sess.target) {
+          // I tidsmodus stopper antall nye botter bare hvis «også»-avkrysningen er på
+          const countStopOn = sess.endAtMs === null || sess.alsoStopOnCount;
+          if (countStopOn && sess.made.length >= sess.target) {
             // Ferdig: alle ønskede botter er laget
             cancelled = true;
             runSessionRef.current = null;
@@ -425,6 +488,27 @@ export const SixBySixTrainingLabView: React.FC<SixBySixTrainingLabViewProps> = (
           setStatus('stopped');
           setUiTick((t) => t + 1);
           return;
+        }
+
+        // Tidsstopp (plan 018): sjekkes etter hvert fullførte parti, før neste parti starter
+        if (sess.endAtMs !== null) {
+          const nowWall = Date.now();
+          const timeUp = timeUpReason(sess.endAtMs, lastWallCheck, nowWall);
+          lastWallCheck = nowWall;
+          if (timeUp) {
+            cancelled = true;
+            runSessionRef.current = null;
+            const timeDoneText = `Treningen er ferdig: ${sess.timeUpText} gikk ut · ${countNewBotsText(
+              sess.made.length
+            )} · ${(lab.totalTrainingGames - sess.startGames).toLocaleString(
+              'nb-NO'
+            )} partier${timeUp === 'slept' ? ' · Tiden gikk ut mens maskinen sov' : ''}`;
+            setRunInfo((prev) => (prev ? { ...prev, endedAtMs: Date.now() } : prev));
+            setRunMessage({ tone: timeUp === 'slept' ? 'warning' : 'success', text: timeDoneText });
+            setStatus('stopped');
+            setUiTick((t) => t + 1);
+            return;
+          }
         }
 
         if (performance.now() - tStart > 28) {
@@ -479,7 +563,7 @@ export const SixBySixTrainingLabView: React.FC<SixBySixTrainingLabViewProps> = (
   const displayedBoard: ArrayLike<number> = displayedState.board;
 
   // Oppsummering i konfigurasjonen
-  const summaryCountText = targetNewBots === 1 ? '1 ny bot' : `${targetNewBots} nye botter`;
+  const summaryGoalText = summarizeRunGoal(durationCfg, targetNewBots);
   const summaryRuleText = `ny bot ved ≥ ${Math.round(
     paramDraft.promotionWinRateThreshold * 100
   )} % av ${paramDraft.decidedGamesPerBlock} avgjorte partier · sikkerhetsstopp etter ${safetyStopGames.toLocaleString(
@@ -488,8 +572,8 @@ export const SixBySixTrainingLabView: React.FC<SixBySixTrainingLabViewProps> = (
   const summaryText = !startBotObj
     ? 'Fant ingen bot å trene fra.'
     : startIsFive
-    ? `Ny 6×6-rekke utvidet fra ${startBotObj.mTag} · D0 · lager ${summaryCountText} · ${summaryRuleText}`
-    : `Trener videre fra ${startBotObj.mTag} mot ${opponentBotObj?.mTag ?? '—'} · D0 · lager ${summaryCountText} · ${summaryRuleText}`;
+    ? `Ny 6×6-rekke utvidet fra ${startBotObj.mTag} · D0 · ${summaryGoalText} · ${summaryRuleText}`
+    : `Trener videre fra ${startBotObj.mTag} mot ${opponentBotObj?.mTag ?? '—'} · D0 · ${summaryGoalText} · ${summaryRuleText}`;
 
   return (
     <div className="w-full max-w-[1600px] mx-auto px-3 sm:px-6 py-4 space-y-5 text-slate-100">
@@ -657,7 +741,11 @@ export const SixBySixTrainingLabView: React.FC<SixBySixTrainingLabViewProps> = (
             </div>
 
             {/* 4. Antall nye botter */}
-            <div className="bg-slate-950/85 border border-white/10 rounded-xl p-3 space-y-2">
+            <div
+              className={`bg-slate-950/85 border border-white/10 rounded-xl p-3 space-y-2 ${
+                countIgnoredByTime ? 'opacity-50' : ''
+              }`}
+            >
               <div className="flex items-center gap-2">
                 <span className="w-5 h-5 rounded-full bg-emerald-500 text-slate-950 font-bold text-[10px] flex items-center justify-center shrink-0">4</span>
                 <span className="font-bold text-white">Antall nye botter</span>
@@ -667,7 +755,7 @@ export const SixBySixTrainingLabView: React.FC<SixBySixTrainingLabViewProps> = (
                   <button
                     key={n}
                     type="button"
-                    disabled={isLocked}
+                    disabled={isLocked || countIgnoredByTime}
                     onClick={() => setTargetNewBots(n)}
                     className={`px-3.5 py-1.5 rounded-lg font-bold cursor-pointer disabled:cursor-not-allowed disabled:opacity-50 ${
                       targetNewBots === n
@@ -679,13 +767,27 @@ export const SixBySixTrainingLabView: React.FC<SixBySixTrainingLabViewProps> = (
                   </button>
                 ))}
               </div>
-              <p className="text-[11px] text-slate-400">Treningen stopper når så mange nye botter er laget.</p>
+              <p className="text-[11px] text-slate-400">
+                {countIgnoredByTime
+                  ? 'Ignoreres når treningen går på tid. Kryss av «Stopp også …» under for å bruke den også.'
+                  : 'Treningen stopper når så mange nye botter er laget.'}
+              </p>
             </div>
 
-            {/* 5. Krav for ny bot */}
+            {/* 5. Hvor lenge treningen skal gå (plan 018) */}
+            <TrainingDurationCard
+              step={5}
+              value={durationCfg}
+              onChange={setDurationCfg}
+              disabled={isLocked}
+              safetyStopGames={safetyStopGames}
+              onSetSafetyStop={setSafetyStopGames}
+            />
+
+            {/* 6. Krav for ny bot */}
             <div className="bg-slate-950/85 border border-white/10 rounded-xl p-3 space-y-2">
               <div className="flex items-center gap-2">
-                <span className="w-5 h-5 rounded-full bg-emerald-500 text-slate-950 font-bold text-[10px] flex items-center justify-center shrink-0">5</span>
+                <span className="w-5 h-5 rounded-full bg-emerald-500 text-slate-950 font-bold text-[10px] flex items-center justify-center shrink-0">6</span>
                 <span className="font-bold text-white">Krav for ny bot</span>
               </div>
               <div className="grid grid-cols-2 gap-2">
@@ -776,10 +878,10 @@ export const SixBySixTrainingLabView: React.FC<SixBySixTrainingLabViewProps> = (
               )}
             </div>
 
-            {/* 6. Sikkerhetsstopp */}
+            {/* 7. Sikkerhetsstopp */}
             <div className="bg-slate-950/85 border border-white/10 rounded-xl p-3 space-y-2">
               <div className="flex items-center gap-2">
-                <span className="w-5 h-5 rounded-full bg-emerald-500 text-slate-950 font-bold text-[10px] flex items-center justify-center shrink-0">6</span>
+                <span className="w-5 h-5 rounded-full bg-emerald-500 text-slate-950 font-bold text-[10px] flex items-center justify-center shrink-0">7</span>
                 <span className="font-bold text-white">Sikkerhetsstopp</span>
               </div>
               <label className="space-y-1 block">
@@ -804,7 +906,7 @@ export const SixBySixTrainingLabView: React.FC<SixBySixTrainingLabViewProps> = (
             {/* 7. Hastighet */}
             <div className="bg-slate-950/85 border border-white/10 rounded-xl p-3 space-y-2">
               <div className="flex items-center gap-2">
-                <span className="w-5 h-5 rounded-full bg-emerald-500 text-slate-950 font-bold text-[10px] flex items-center justify-center shrink-0">7</span>
+                <span className="w-5 h-5 rounded-full bg-emerald-500 text-slate-950 font-bold text-[10px] flex items-center justify-center shrink-0">8</span>
                 <span className="font-bold text-white">Hastighet</span>
               </div>
               <label className="space-y-1 block">
@@ -827,7 +929,7 @@ export const SixBySixTrainingLabView: React.FC<SixBySixTrainingLabViewProps> = (
             {/* 8. Visning */}
             <div className="bg-slate-950/85 border border-white/10 rounded-xl p-3 space-y-2">
               <div className="flex items-center gap-2">
-                <span className="w-5 h-5 rounded-full bg-emerald-500 text-slate-950 font-bold text-[10px] flex items-center justify-center shrink-0">8</span>
+                <span className="w-5 h-5 rounded-full bg-emerald-500 text-slate-950 font-bold text-[10px] flex items-center justify-center shrink-0">9</span>
                 <span className="font-bold text-white">Visning</span>
               </div>
               <div className="flex flex-wrap items-center gap-2">
@@ -1025,19 +1127,40 @@ export const SixBySixTrainingLabView: React.FC<SixBySixTrainingLabViewProps> = (
               >
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <h3 className="text-base font-bold text-white">
-                    {`Ny bot ${Math.min(runMadeCount + 1, runInfo.target)} av ${runInfo.target}`}
+                    {runCountStopActive
+                      ? `Ny bot ${Math.min(runMadeCount + 1, runInfo.target)} av ${runInfo.target}`
+                      : `${countNewBotsText(runMadeCount)} laget`}
                   </h3>
                   <span className="text-xs font-mono text-slate-300">
                     {runMadeCount} laget ·{' '}
-                    {isRunning ? 'kjører nå' : runMadeCount >= runInfo.target ? 'ferdig' : 'stoppet'}
+                    {isRunning
+                      ? 'kjører nå'
+                      : runTimeFinished || (runCountStopActive && runMadeCount >= runInfo.target)
+                      ? 'ferdig'
+                      : 'stoppet'}
                   </span>
                 </div>
-                <div className="w-full h-3 bg-slate-900 rounded-full overflow-hidden border border-white/5">
-                  <div
-                    className="h-full bg-emerald-400 transition-all duration-300"
-                    style={{ width: `${Math.min(100, (runMadeCount / runInfo.target) * 100)}%` }}
-                  />
-                </div>
+                {runCountStopActive && (
+                  <div className="w-full h-3 bg-slate-900 rounded-full overflow-hidden border border-white/5">
+                    <div
+                      className="h-full bg-emerald-400 transition-all duration-300"
+                      style={{ width: `${Math.min(100, (runMadeCount / runInfo.target) * 100)}%` }}
+                    />
+                  </div>
+                )}
+                {isRunning && runInfo.endAtMs !== null && runTimeLeftMs !== null && (
+                  <div className="space-y-1.5">
+                    <p className="text-xs font-mono text-sky-200">
+                      Gjenstår: {formatRemaining(runTimeLeftMs)} · stopper {formatClock(runInfo.endAtMs)}
+                    </p>
+                    <div className="w-full h-1.5 bg-slate-900 rounded-full overflow-hidden border border-white/5">
+                      <div
+                        className="h-full bg-sky-400 transition-all duration-300"
+                        style={{ width: `${runTimeFraction * 100}%` }}
+                      />
+                    </div>
+                  </div>
+                )}
                 <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 text-xs font-mono">
                   <div className="bg-slate-900/90 border border-white/5 rounded-xl p-2.5">
                     <span className="text-[10px] text-slate-400 block">Partier i denne treningen</span>

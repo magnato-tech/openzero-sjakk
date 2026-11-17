@@ -26,8 +26,11 @@ import type { MlpValueNetwork } from './mlpNetwork';
 import { SeededRandom } from './prng';
 import { createZeroWeightsLike } from '../services/avaBots';
 import {
+  BRIDGE_MAX_SE,
   DEFAULT_ENGINE_OPTIONS,
+  MAX_EXTERNAL_REPEATS,
   anchorConsistency,
+  bridgeheadStatus,
   computeEstimates,
   convergence,
   createLog,
@@ -38,7 +41,9 @@ import {
   serializeLog,
 } from './ratingEngine';
 import type {
+  BridgeheadCategory,
   ConvergenceReport,
+  EngineOptions,
   GameResult,
   RatingBotInfo,
   RatingEstimate,
@@ -65,11 +70,6 @@ const DEFAULT_SEED = 20261117;
 const GAMES_PER_TOURNAMENT_DEFAULT = 56;
 /** Fast rating for barnebotter (ankere). */
 const ANCHOR_RATING = DEFAULT_ENGINE_OPTIONS.anchorRating;
-/**
- * Motor-innstillinger for løpet. Brohoder godtas fra ±110 Elo (14 partier gir ca. ±90),
- * slik at de første eksterne turneringene kan gjøre representantene til faste punkter.
- */
-const RUNNER_ENGINE_OPTS = { bridgeMaxSe: 110 } as const;
 
 /** Nøkkel for løpets tilstand i IndexedDB. Aldri botlisten-nøkkelen. */
 const RUN_KEY_PREFIX = 'rating_run_v1_';
@@ -96,6 +96,8 @@ export interface RunnerStatus {
   paused: boolean;
   /** Om 5M-D1-botter er med i deltakerlisten (valget som sist ble startet med). */
   includeD1: boolean;
+  /** Brohodekravet (±Elo) som løpet bruker nå. */
+  bridgeMaxSe: number;
   phase: RunnerPhase;
   currentKind: RunnerKind | null;
   currentCategory: string | null;
@@ -115,6 +117,12 @@ export interface RunnerStatus {
   consecutiveErrors: number;
   lastError: string | null;
   message: string;
+  /** Ekstern runde nummer N på rad, når løpet sikrer brohoder. Ellers udefinert. */
+  externalRepeat?: number;
+  /** Brohode per kategori (kategorier med minst fire botter). */
+  bridgeheads: BridgeheadCategory[];
+  /** Alle kategorier har brohode. Først da starter vanlige interne runder. */
+  bridgeheadsReady: boolean;
 }
 
 export interface BotRow {
@@ -150,6 +158,10 @@ export interface RunnerConfig {
    * Gjelder fra neste turnering og lagres i løpets tilstand.
    */
   includeD1?: boolean;
+  /**
+   * Brohodekravet (±Elo). Standard BRIDGE_MAX_SE (50). Overstyrer for dette løpet og lagres i løpets tilstand.
+   */
+  bridgeMaxSe?: number;
 }
 
 export interface PublishPreview {
@@ -204,6 +216,8 @@ export interface PersistedRun {
   previousRankings: string[][];
   /** Om 5M-D1-botter er med. Manglende felt betyr false. */
   includeD1?: boolean;
+  /** Brohodekravet (±Elo). Manglende felt betyr BRIDGE_MAX_SE. */
+  bridgeMaxSe?: number;
   updatedAt: string;
 }
 
@@ -443,6 +457,10 @@ export class RatingRunner {
   private previousRankings: string[][] = [];
   /** Om 5M-D1-botter er med i deltakerlisten. Standard av. */
   private includeD1 = false;
+  /** Brohodekravet for dette løpet. */
+  private bridgeMaxSe = BRIDGE_MAX_SE;
+  /** Ekstern runde nummer N på rad i gjentatt ekstern fase. Undefinert ellers. */
+  private externalRepeat: number | undefined = undefined;
 
   // Lastet og kjøring
   private loadPromise: Promise<void> | null = null;
@@ -498,11 +516,22 @@ export class RatingRunner {
     }
   }
 
+  /** Motor-innstillinger for dette løpet. Standard er BRIDGE_MAX_SE for brohode. */
+  private engineOpts(): Partial<EngineOptions> {
+    return { bridgeMaxSe: this.bridgeMaxSe };
+  }
+
   getStatus(): RunnerStatus {
+    const bridgeheads = bridgeheadStatus(
+      this.participants.map(toInfo),
+      this.estimates,
+      this.engineOpts(),
+    );
     return {
       running: this.running,
       paused: this.paused,
       includeD1: this.includeD1,
+      bridgeMaxSe: this.bridgeMaxSe,
       phase: this.phase,
       currentKind: this.currentKind,
       currentCategory: this.currentCategory,
@@ -518,6 +547,9 @@ export class RatingRunner {
       consecutiveErrors: this.consecutiveErrors,
       lastError: this.lastError,
       message: this.message,
+      externalRepeat: this.externalRepeat,
+      bridgeheads,
+      bridgeheadsReady: bridgeheads.every((c) => c.ready),
     };
   }
 
@@ -603,7 +635,10 @@ export class RatingRunner {
   private async readStoredState(): Promise<void> {
     const run = await this.storage.loadState(this.board);
     // Et valg gjort med start() skal ikke overskrives av lagret tilstand som leses etterpå
-    if (!this.running) this.includeD1 = run?.includeD1 === true;
+    if (!this.running) {
+      this.includeD1 = run?.includeD1 === true;
+      this.bridgeMaxSe = run?.bridgeMaxSe ?? BRIDGE_MAX_SE;
+    }
     if (!run) return;
     this.log = deserializeLog(run.logJson);
     this.scheduler = createScheduler();
@@ -630,6 +665,7 @@ export class RatingRunner {
       startedAtMs: this.startedAtMs,
       previousRankings: this.previousRankings.map((r) => [...r]),
       includeD1: this.includeD1,
+      bridgeMaxSe: this.bridgeMaxSe,
       updatedAt: new Date(this.now()).toISOString(),
     };
     await this.storage.saveState(this.board, run);
@@ -724,8 +760,13 @@ export class RatingRunner {
       throw new Error('Sluttidspunkt mangler');
     }
     const cfg: RunnerConfig = { ...config, restMs: Math.max(0, config.restMs ?? 0) };
+    if (config.bridgeMaxSe !== undefined && !(Number.isFinite(config.bridgeMaxSe) && config.bridgeMaxSe > 0)) {
+      throw new Error('Brohodekravet må være et positivt tall');
+    }
     // Valget gjelder fra neste turnering (refreshBots kjøres ved starten av hver)
     this.includeD1 = config.includeD1 === true;
+    this.bridgeMaxSe = config.bridgeMaxSe ?? BRIDGE_MAX_SE;
+    this.externalRepeat = undefined;
     this.running = true;
     this.paused = false;
     this.stopRequested = false;
@@ -820,6 +861,7 @@ export class RatingRunner {
       this.currentKind = null;
       this.currentCategory = null;
       this.currentParticipants = [];
+      this.externalRepeat = undefined;
       if (this.phase !== 'error') this.phase = 'idle';
       this.notify();
     }
@@ -881,11 +923,26 @@ export class RatingRunner {
     for (const [id, e] of this.estimates) state.gamesCount.set(id, e.playedTotal);
 
     const tRng = new SeededRandom(this.tournamentSeed());
-    const plan: TournamentPlan = this.scheduler.next(state, tRng, RUNNER_ENGINE_OPTS);
+    const plan: TournamentPlan = this.scheduler.next(state, tRng, this.engineOpts());
     this.cyclesDone = state.cycleIndex;
     this.firstExternalDone = state.firstExternalDone;
     if (plan.ids.length < 2) {
       return this.block('Kunne ikke lage en turnering med minst to botter. Trykk Fortsett for å prøve igjen.');
+    }
+
+    const bridges = bridgeheadStatus(bots, this.estimates, this.engineOpts());
+    const readyCount = bridges.filter((c) => c.ready).length;
+    const allReady = readyCount === bridges.length;
+    const weakCats = plan.kind === 'internal' && plan.weak ? ` · svakt brohode (midlertidig)` : '';
+    this.externalRepeat = plan.kind === 'external' && !allReady ? plan.repeat : undefined;
+    let phaseMessage: string;
+    if (plan.kind === 'external' && !allReady) {
+      const cap = plan.repeat >= MAX_EXTERNAL_REPEATS ? ' Tak nådd: svake brohoder brukes der de mangler.' : '';
+      phaseMessage = `Ekstern runde ${plan.repeat}: sikrer brohoder (${readyCount} av ${bridges.length} kategorier har brohode).${cap}`;
+    } else if (plan.kind === 'external') {
+      phaseMessage = `Syklus ${state.cycleIndex}: ekstern turnering (${plan.ids.length} botter)`;
+    } else {
+      phaseMessage = `Syklus ${state.cycleIndex}: intern turnering ${plan.category} (${plan.ids.length} botter)${weakCats}`;
     }
 
     const byId = new Map(this.participants.map((p) => [p.id, p]));
@@ -899,10 +956,7 @@ export class RatingRunner {
     this.gameInTournament = 0;
     if (this.startedAtMs === null) this.startedAtMs = this.now();
     this.phase = 'playing';
-    this.message =
-      plan.kind === 'external'
-        ? `Ekstern turnering (${plan.ids.length} botter)`
-        : `Intern turnering: ${plan.category} (${plan.ids.length} botter)`;
+    this.message = phaseMessage;
     this.notify();
 
     let stopped = false;
@@ -949,10 +1003,10 @@ export class RatingRunner {
       this.tournamentsThisRun++;
     }
 
-    this.estimates = computeEstimates(bots, this.log, RUNNER_ENGINE_OPTS);
+    this.estimates = computeEstimates(bots, this.log, this.engineOpts());
     if (!stopped) {
       const prev = this.previousRankings.length > 0 ? this.previousRankings[0] : null;
-      this.convergenceReport = convergence(this.estimates, prev, bots, RUNNER_ENGINE_OPTS);
+      this.convergenceReport = convergence(this.estimates, prev, bots, this.engineOpts());
       this.previousRankings.push(this.convergenceReport.ranking);
       while (this.previousRankings.length > PREVIOUS_RANKINGS_KEPT) this.previousRankings.shift();
     }
@@ -1025,7 +1079,7 @@ export class RatingRunner {
     const labs = fromStorage && fromStorage.length > 0 ? fromStorage : provided.labBots;
     this.labBotsCache = labs;
     this.participants = this.buildParticipants(labs, provided.userBots);
-    this.estimates = computeEstimates(this.participants.map(toInfo), this.log, RUNNER_ENGINE_OPTS);
+    this.estimates = computeEstimates(this.participants.map(toInfo), this.log, this.engineOpts());
     const ids = new Set(this.participants.map((p) => p.id));
     for (const key of [...this.netCache.keys()]) {
       if (!ids.has(key)) this.netCache.delete(key);
@@ -1094,7 +1148,7 @@ export class RatingRunner {
       return;
     }
     const prev = this.previousRankings.length > 0 ? this.previousRankings[0] : null;
-    this.convergenceReport = convergence(this.estimates, prev, this.participants.map(toInfo), RUNNER_ENGINE_OPTS);
+    this.convergenceReport = convergence(this.estimates, prev, this.participants.map(toInfo), this.engineOpts());
   }
 }
 

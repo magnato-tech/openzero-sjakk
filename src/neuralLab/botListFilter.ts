@@ -1,0 +1,114 @@
+// Filter og sortering av botlisten i Duell («Meg mot bot» og «Bot mot bot»).
+// Ren logikk uten React. Spillet, dybde-logikken og botdataene endres ikke her.
+
+export type BotBoard = '5x5' | '6x6' | '8x8';
+export type BotBrainFormat = '5x5' | '6x6' | '8x8';
+export type BrainFilterTag = '5M' | '6M' | '8M' | 'Mine';
+export type DepthFilter = 0 | 1;
+
+export const BRAIN_FILTER_TAGS: BrainFilterTag[] = ['5M', '6M', '8M', 'Mine'];
+
+/** Minimum av feltene en bot-rad må ha for å kunne filtreres og sorteres. */
+export interface BotListRow {
+  key: string; // f.eks. "lab:<id>" eller "lab:<id>__D1" for D1-variant
+  label: string; // f.eks. "M21-D1 · Navn", "6M0-D0 · Navn" eller "★ Barnebot"
+  isKids: boolean;
+  brainFormat: BotBrainFormat;
+  searchDepth: number;
+}
+
+const NATURAL_LOCALE = 'nb';
+
+/** Naturlig sortering med norske regler: 6M2 før 6M10, M9 før M10. */
+export function naturalCompare(a: string, b: string): number {
+  return a.localeCompare(b, NATURAL_LOCALE, { numeric: true, sensitivity: 'base' });
+}
+
+/**
+ * Sorteringsnøkkel for en bot: botens korte navn uten «-D0»/«-D1» og uten det som
+ * kommer etter « · » (f.eks. "M21-D1 · Navn" gir "M21"). Stjernen på barnebotter fjernes.
+ */
+export function sortKeyForParticipant(label: string): string {
+  const head = label.split(' · ')[0].trim();
+  return head.replace(/^★\s*/, '').replace(/-D\d+$/, '');
+}
+
+/** Alfabetisk sortering med naturlige tall. Ved lik nøkkel brukes hele navnet som tie-break. */
+export function sortParticipants<T>(list: T[], getName: (item: T) => string): T[] {
+  return [...list].sort((x, y) => {
+    const a = getName(x);
+    const b = getName(y);
+    const c = naturalCompare(sortKeyForParticipant(a), sortKeyForParticipant(b));
+    return c !== 0 ? c : naturalCompare(a, b);
+  });
+}
+
+/** Hjernetagg for filteret: barnebotter er «Mine», ellers brettet hjernen er laget for. */
+export function brainTagOf(p: Pick<BotListRow, 'isKids' | 'brainFormat'>): BrainFilterTag {
+  if (p.isKids) return 'Mine';
+  if (p.brainFormat === '6x6') return '6M';
+  if (p.brainFormat === '8x8') return '8M';
+  return '5M';
+}
+
+/** D1 finnes bare for 5×5-hjerner (ikke barnebotter), og ikke på 6×6-brett. */
+export function canPlayD1(p: Pick<BotListRow, 'isKids' | 'brainFormat'>, board?: BotBoard): boolean {
+  return !p.isKids && p.brainFormat === '5x5' && board !== '6x6';
+}
+
+/** Identitet for en bot uten D-suffiks i nøkkelen (lab:<id> og lab:<id>__D1 er samme bot). */
+function botIdentity(key: string): string {
+  return key.replace(/__D\d+$/, '');
+}
+
+/**
+ * D0: alle rader med søkedybde 0 (alle botter kan spille D0).
+ * D1: rader som kan spille D1, pluss D0-rader for 5×5-modeller som ikke har egen D1-rad
+ * (de spilles med D1 via knappen). En bot vises bare én gang per modus.
+ */
+export function filterByDepth<T extends BotListRow>(list: T[], depth: DepthFilter, board?: BotBoard): T[] {
+  if (depth === 0) return list.filter((p) => p.searchDepth === 0);
+  const ownD1 = new Set(
+    list.filter((p) => p.searchDepth >= 1 && canPlayD1(p, board)).map((p) => botIdentity(p.key))
+  );
+  return list.filter((p) => {
+    if (!canPlayD1(p, board)) return false;
+    if (p.searchDepth >= 1) return true;
+    return p.searchDepth === 0 && !ownD1.has(botIdentity(p.key));
+  });
+}
+
+/** Tom liste = alle. Flere valgte hjernetagger betyr «eller». */
+export function filterByBrain<T extends BotListRow>(list: T[], selected: Set<string>): T[] {
+  if (selected.size === 0) return list;
+  return list.filter((p) => selected.has(brainTagOf(p)));
+}
+
+export function countByBrain(list: BotListRow[]): Record<BrainFilterTag, number> {
+  const counts: Record<BrainFilterTag, number> = { '5M': 0, '6M': 0, '8M': 0, Mine: 0 };
+  for (const p of list) counts[brainTagOf(p)]++;
+  return counts;
+}
+
+export function countByDepth(list: BotListRow[], board: BotBoard): { D0: number; D1: number } {
+  return {
+    D0: filterByDepth(list, 0, board).length,
+    D1: filterByDepth(list, 1, board).length,
+  };
+}
+
+/** D1 gjelder bare hvis minst én bot på brettet kan spille D1. Ellers gjelder D0. */
+export function effectiveDepth(list: BotListRow[], depth: DepthFilter, board: BotBoard): DepthFilter {
+  return depth === 1 && filterByDepth(list, 1, board).length > 0 ? 1 : 0;
+}
+
+/** Listen som vises i select-boksen: dybdefilter, hjernefilter og alfabetisk sortering. */
+export function visibleBots<T extends BotListRow>(
+  list: T[],
+  depth: DepthFilter,
+  brain: Set<string>,
+  board: BotBoard
+): T[] {
+  const byDepth = filterByDepth(list, effectiveDepth(list, depth, board), board);
+  return sortParticipants(filterByBrain(byDepth, brain), (p) => p.label);
+}

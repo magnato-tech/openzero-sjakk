@@ -44,13 +44,19 @@ Innen hver kategori ordnes botene etter **generasjon** og deles i tre **nivåbå
 8 plasser:
 - **Minst 2 barnebotter** (anker). Standard er 2.
 - **6 representanter** fra kategoriene, fordelt i denne rekkefølgen: **først 2 barnebotter, så 1 fra hver kategori** (5M-D0, 5M-D1, 6M, 8M), **og til slutt fordeles plassene som er igjen på de største kategoriene** (i dag 5M-D0 og 6M får en andre representant). Alle kategorier får altså alltid sin plass før de største får flere. Representantene spres over nivåbåndene.
-- **Første ekstern turnering** henter representanter fra lavt og midt nivåbånd, så kampene mot ankerne blir jevne.
+- **Første ekstern turnering** henter representanter fra lavt og midt nivåbånd, så kampene mot ankerne blir jevne. Den gjentas med de samme representantene til kravet om brohoder (±50) er nådd (se «Brohoder»).
 - Ved senere eksterne turneringer er **omtrent halvparten gjengangere** (de som er brohoder fra før, slik at de får flere partier og blir mer presise) og halvparten **nye** (for å utvide dekningen). Valget er tilfeldig, vektet mot botter med færrest partier eller størst usikkerhet.
 - Alle 8 spiller alle (hvit og svart, 56 partier).
 
 ### Brohoder (faste punkter)
 
-Representantene som har spilt ekstern turnering og er knyttet til ankeret via partier, blir **brohoder** for sin kategori. Et brohode regnes som **fast punkt** når det henger sammen med ankeret via partier, har minst 14 partier og usikkerhet på høyst ±90 Elo. Presisjonen øker for hver ekstern runde de er med i.
+Representantene som har spilt ekstern turnering og er knyttet til ankeret via partier, blir **brohoder** for sin kategori. Et brohode regnes som **fast punkt** når ratingen er sikker nok: **usikkerhet på høyst ±50 Elo** (og minst 40 partier). Kravet er strengt med vilje: alle andre i kategorien kalibreres mot brohodet, så en upresis brohode-rating blir en upresis kategori.
+
+**Konsekvens: ekstern fase gjentas til kravet er nådd (avklart 17.11.2026).** Det trengs omtrent 50–80 partier per brohode for å nå ±50, og en ekstern turnering gir bare 14 per representant. Derfor:
+- **Etter første ekstern turnering spilles ekstern turnering igjen og igjen med de samme representantene** (gjengangerne) til hver kategori har minst ett brohode på ±50 eller bedre. Først da starter de interne turneringene.
+- Representanter som ikke er nådd kravet, trekkes først igjen (og samme barnebotter fortsetter). Nye representanter tas bare inn når kategorien ikke har noen kandidater igjen, eller når den allerede har brohoder.
+- Tak: høyst 8 ekstern-runder på rad. Er kravet fortsatt ikke nådd for en kategori (for eksempel fordi resultatene er så ensidige at usikkerheten ikke synker), brukes representanten med lavest usikkerhet og løpet viser en melding om det.
+- Etter at alle kategoriene har brohoder, går løpet i den vanlige syklusen (ekstern, interne). Senere eksterne turneringer tar med både brohoder (for å holde koblingen) og nye representanter. De nye trenger ikke nå ±50 før de brukes, siden de gamle brohodene dekker kategorien.
 
 ### Intern turnering
 

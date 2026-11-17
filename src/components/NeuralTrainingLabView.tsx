@@ -91,6 +91,20 @@ import {
   getBotBrainFormat,
 } from '../neuralLab/labTournamentBots';
 import { LiveMetricDashboard } from './LiveMetricDashboard';
+import { TrainingDurationCard } from './TrainingDurationCard';
+import {
+  TrainingDurationConfig,
+  computeEndAtMs,
+  countNewBotsText,
+  describeTimeUp,
+  formatClock,
+  formatRemaining,
+  isTimedMode,
+  loadTrainingDuration,
+  saveTrainingDuration,
+  summarizeRunGoal,
+  timeUpReason,
+} from '../neuralLab/trainingDuration';
 
 export interface NeuralTrainingLabViewProps {
   labTournamentBots?: LabTournamentBot[];
@@ -197,6 +211,9 @@ interface RunInfo {
   startedAtMs: number;
   endedAtMs: number | null;
   startGames: number;
+  // Tidsmodus (plan 018): sluttidspunkt og om antall nye botter også stopper
+  endAtMs: number | null;
+  alsoStopOnCount: boolean;
 }
 
 // Mutbar tilstand for treningsøkten, lest av treningsløkken uten å vente på React-rendring
@@ -207,6 +224,9 @@ interface RunSession {
   gamesAtLastNewBot: number;
   startGames: number;
   startedAtMs: number;
+  endAtMs: number | null;
+  alsoStopOnCount: boolean;
+  timeUpText: string;
 }
 
 function formatRunDuration(ms: number): string {
@@ -292,6 +312,15 @@ export const NeuralTrainingLabView: React.FC<NeuralTrainingLabViewProps> = ({
   const [trainOpponentBotId, setTrainOpponentBotId] = useState<string>('');
   const [targetNewBots, setTargetNewBots] = useState<number>(1);
   const [safetyStopGames, setSafetyStopGames] = useState<number>(20000);
+  // Hvor lenge treningen skal gå (antall nye botter, timer eller klokkeslett)
+  const [durationCfg, setDurationCfgState] = useState<TrainingDurationConfig>(() =>
+    loadTrainingDuration()
+  );
+  const setDurationCfg = (cfg: TrainingDurationConfig) => {
+    setDurationCfgState(cfg);
+    saveTrainingDuration(cfg);
+  };
+  const countIgnoredByTime = isTimedMode(durationCfg) && !durationCfg.alsoStopOnCount;
   const [trainViewMode, setTrainViewMode] = useState<'resultat' | 'partiene'>('resultat');
   const [newBotsThisRun, setNewBotsThisRun] = useState<NewBotRunRow[]>([]);
   const [runInfo, setRunInfo] = useState<RunInfo | null>(null);
@@ -556,6 +585,8 @@ export const NeuralTrainingLabView: React.FC<NeuralTrainingLabViewProps> = ({
     let cancelled = false;
     let lastTime = performance.now();
     let gamesInWindow = 0;
+    // Klokketid ved forrige tidssjekk (plan 018), brukt til å oppdage at maskinen har sovet
+    let lastWallCheck = Date.now();
 
     const stepLoop = () => {
       if (cancelled) return;
@@ -605,7 +636,9 @@ export const NeuralTrainingLabView: React.FC<NeuralTrainingLabViewProps> = ({
               setSelectedCandidateSourceBotId(newBotId);
               setSelectedFrozenOpponentBotId(newBotId);
 
-              if (sess.made.length >= sess.target) {
+              // I tidsmodus stopper antall nye botter bare hvis «også»-avkrysningen er på
+              const countStopOn = sess.endAtMs === null || sess.alsoStopOnCount;
+              if (countStopOn && sess.made.length >= sess.target) {
                 cancelled = true;
                 runSessionRef.current = null;
                 const firstId = sess.made[0];
@@ -708,6 +741,27 @@ export const NeuralTrainingLabView: React.FC<NeuralTrainingLabViewProps> = ({
           return;
         }
 
+        // Tidsstopp (plan 018): sjekkes etter hvert fullførte parti, før neste parti starter
+        const sessTime = runSessionRef.current;
+        if (sessTime && sessTime.endAtMs !== null) {
+          const nowWall = Date.now();
+          const timeUp = timeUpReason(sessTime.endAtMs, lastWallCheck, nowWall);
+          lastWallCheck = nowWall;
+          if (timeUp) {
+            cancelled = true;
+            runSessionRef.current = null;
+            const timeDoneText = `Treningen er ferdig: ${sessTime.timeUpText} gikk ut · ${countNewBotsText(
+              sessTime.made.length
+            )} · ${(lab.totalTrainingGames - sessTime.startGames).toLocaleString(
+              'nb-NO'
+            )} partier${timeUp === 'slept' ? ' · Tiden gikk ut mens maskinen sov' : ''}`;
+            setRunInfo((prev) => (prev ? { ...prev, endedAtMs: Date.now() } : prev));
+            setRunMessage({ tone: timeUp === 'slept' ? 'warning' : 'success', text: timeDoneText });
+            persistStopState('time_limit', timeDoneText);
+            return;
+          }
+        }
+
         // Sjekk stoppbetingelse 2: Etter angitt antall treningspartier
         if (cond.stopByGamesEnabled && lab.totalTrainingGames >= cond.maxTrainingGames) {
           cancelled = true;
@@ -802,6 +856,8 @@ export const NeuralTrainingLabView: React.FC<NeuralTrainingLabViewProps> = ({
 
     const startedAtMs = Date.now();
     const startGames = lab.totalTrainingGames;
+    const endAtMs = computeEndAtMs(durationCfg, startedAtMs);
+    const alsoStopOnCount = durationCfg.alsoStopOnCount;
     runSessionRef.current = {
       target: targetNewBots,
       safetyStopGames,
@@ -809,14 +865,27 @@ export const NeuralTrainingLabView: React.FC<NeuralTrainingLabViewProps> = ({
       gamesAtLastNewBot: startGames,
       startGames,
       startedAtMs,
+      endAtMs,
+      alsoStopOnCount,
+      timeUpText: describeTimeUp(durationCfg),
     };
-    setRunInfo({ target: targetNewBots, startedAtMs, endedAtMs: null, startGames });
+    setRunInfo({
+      target: targetNewBots,
+      startedAtMs,
+      endedAtMs: null,
+      startGames,
+      endAtMs,
+      alsoStopOnCount,
+    });
     setNewBotsThisRun([]);
     setRunMessage({
       tone: 'info',
-      text: `Treningen er i gang. Den lager ${
-        targetNewBots === 1 ? '1 ny bot' : `${targetNewBots} nye botter`
-      }.`,
+      text:
+        endAtMs !== null
+          ? `Treningen er i gang. Den stopper ${formatClock(endAtMs)}${
+              alsoStopOnCount ? ` eller når ${countNewBotsText(targetNewBots)} er laget` : ''
+            }.`
+          : `Treningen er i gang. Den lager ${countNewBotsText(targetNewBots)}.`,
     });
     setStatus('running');
     setUiTick((t) => t + 1);
@@ -1193,6 +1262,21 @@ export const NeuralTrainingLabView: React.FC<NeuralTrainingLabViewProps> = ({
   const showLiveBoard = trainViewMode === 'partiene' || boardMode === 'human_vs_model';
   const runMadeCount = newBotsThisRun.length;
   const runEndMs = runInfo ? (runInfo.endedAtMs ?? Date.now()) : 0;
+  // Tidsmodus (plan 018): gjenstående tid og om antall nye botter er en stoppbetingelse
+  const runCountStopActive = runInfo ? runInfo.endAtMs === null || runInfo.alsoStopOnCount : true;
+  const runTimeLeftMs = runInfo && runInfo.endAtMs !== null ? runInfo.endAtMs - Date.now() : null;
+  const runTimeFraction =
+    runInfo && runInfo.endAtMs !== null
+      ? Math.min(
+          1,
+          Math.max(0, (Date.now() - runInfo.startedAtMs) / Math.max(1, runInfo.endAtMs - runInfo.startedAtMs))
+        )
+      : 0;
+  const runTimeFinished =
+    runInfo !== null &&
+    runInfo.endAtMs !== null &&
+    runInfo.endedAtMs !== null &&
+    runInfo.endedAtMs >= runInfo.endAtMs;
 
   useEffect(() => {
     if (highestRatedLabBot) {
@@ -1664,7 +1748,11 @@ export const NeuralTrainingLabView: React.FC<NeuralTrainingLabViewProps> = ({
               </div>
 
               {/* 4. Antall nye botter */}
-              <div className="bg-slate-950/85 border border-white/10 rounded-xl p-3 space-y-2">
+              <div
+                className={`bg-slate-950/85 border border-white/10 rounded-xl p-3 space-y-2 ${
+                  countIgnoredByTime ? 'opacity-50' : ''
+                }`}
+              >
                 <div className="flex items-center gap-2">
                   <span className="w-5 h-5 rounded-full bg-emerald-500 text-slate-950 font-bold text-[10px] flex items-center justify-center shrink-0">4</span>
                   <span className="font-bold text-white">Antall nye botter</span>
@@ -1674,7 +1762,7 @@ export const NeuralTrainingLabView: React.FC<NeuralTrainingLabViewProps> = ({
                     <button
                       key={n}
                       type="button"
-                      disabled={isRunning}
+                      disabled={isRunning || countIgnoredByTime}
                       onClick={() => setTargetNewBots(n)}
                       className={`px-3.5 py-1.5 rounded-lg font-bold cursor-pointer disabled:cursor-not-allowed disabled:opacity-50 ${
                         targetNewBots === n
@@ -1686,13 +1774,27 @@ export const NeuralTrainingLabView: React.FC<NeuralTrainingLabViewProps> = ({
                     </button>
                   ))}
                 </div>
-                <p className="text-[11px] text-slate-400">Treningen stopper når så mange nye botter er laget.</p>
+                <p className="text-[11px] text-slate-400">
+                  {countIgnoredByTime
+                    ? 'Ignoreres når treningen går på tid. Kryss av «Stopp også …» under for å bruke den også.'
+                    : 'Treningen stopper når så mange nye botter er laget.'}
+                </p>
               </div>
 
-              {/* 5. Krav for ny bot */}
+              {/* 5. Hvor lenge treningen skal gå (plan 018) */}
+              <TrainingDurationCard
+                step={5}
+                value={durationCfg}
+                onChange={setDurationCfg}
+                disabled={isRunning}
+                safetyStopGames={safetyStopGames}
+                onSetSafetyStop={setSafetyStopGames}
+              />
+
+              {/* 6. Krav for ny bot */}
               <div className="bg-slate-950/85 border border-white/10 rounded-xl p-3 space-y-2">
                 <div className="flex items-center gap-2">
-                  <span className="w-5 h-5 rounded-full bg-emerald-500 text-slate-950 font-bold text-[10px] flex items-center justify-center shrink-0">5</span>
+                  <span className="w-5 h-5 rounded-full bg-emerald-500 text-slate-950 font-bold text-[10px] flex items-center justify-center shrink-0">6</span>
                   <span className="font-bold text-white">Krav for ny bot</span>
                 </div>
                 <div className="grid grid-cols-2 gap-2">
@@ -1783,10 +1885,10 @@ export const NeuralTrainingLabView: React.FC<NeuralTrainingLabViewProps> = ({
                 )}
               </div>
 
-              {/* 6. Sikkerhetsstopp */}
+              {/* 7. Sikkerhetsstopp */}
               <div className="bg-slate-950/85 border border-white/10 rounded-xl p-3 space-y-2">
                 <div className="flex items-center gap-2">
-                  <span className="w-5 h-5 rounded-full bg-emerald-500 text-slate-950 font-bold text-[10px] flex items-center justify-center shrink-0">6</span>
+                  <span className="w-5 h-5 rounded-full bg-emerald-500 text-slate-950 font-bold text-[10px] flex items-center justify-center shrink-0">7</span>
                   <span className="font-bold text-white">Sikkerhetsstopp</span>
                 </div>
                 <label className="space-y-1 block">
@@ -1811,7 +1913,7 @@ export const NeuralTrainingLabView: React.FC<NeuralTrainingLabViewProps> = ({
               {/* 7. Hastighet */}
               <div className="bg-slate-950/85 border border-white/10 rounded-xl p-3 space-y-2">
                 <div className="flex items-center gap-2">
-                  <span className="w-5 h-5 rounded-full bg-emerald-500 text-slate-950 font-bold text-[10px] flex items-center justify-center shrink-0">7</span>
+                  <span className="w-5 h-5 rounded-full bg-emerald-500 text-slate-950 font-bold text-[10px] flex items-center justify-center shrink-0">8</span>
                   <span className="font-bold text-white">Hastighet</span>
                 </div>
                 <label className="space-y-1 block">
@@ -1834,7 +1936,7 @@ export const NeuralTrainingLabView: React.FC<NeuralTrainingLabViewProps> = ({
               {/* 8. Visning */}
               <div className="bg-slate-950/85 border border-white/10 rounded-xl p-3 space-y-2">
                 <div className="flex items-center gap-2">
-                  <span className="w-5 h-5 rounded-full bg-emerald-500 text-slate-950 font-bold text-[10px] flex items-center justify-center shrink-0">8</span>
+                  <span className="w-5 h-5 rounded-full bg-emerald-500 text-slate-950 font-bold text-[10px] flex items-center justify-center shrink-0">9</span>
                   <span className="font-bold text-white">Visning</span>
                 </div>
                 <div className="flex flex-wrap items-center gap-2">
@@ -1871,9 +1973,10 @@ export const NeuralTrainingLabView: React.FC<NeuralTrainingLabViewProps> = ({
             <div className="bg-slate-950/90 border border-white/10 rounded-xl p-3 flex flex-col lg:flex-row lg:items-center justify-between gap-3">
               <p className="text-xs font-mono text-slate-200 leading-relaxed">
                 <span className="text-emerald-300 font-bold">Oppsummering: </span>
-                {`Trener videre fra ${startBotObj?.mTag ?? '—'} mot ${opponentBotObj?.mTag ?? '—'} · D0 · lager ${
-                  targetNewBots === 1 ? '1 ny bot' : `${targetNewBots} nye botter`
-                } · ny bot ved ≥ ${Math.round(
+                {`Trener videre fra ${startBotObj?.mTag ?? '—'} mot ${opponentBotObj?.mTag ?? '—'} · D0 · ${summarizeRunGoal(
+                  durationCfg,
+                  targetNewBots
+                )} · ny bot ved ≥ ${Math.round(
                   paramDraft.promotionWinRateThreshold * 100
                 )} % av ${paramDraft.decidedGamesPerBlock} avgjorte partier · sikkerhetsstopp etter ${safetyStopGames.toLocaleString(
                   'nb-NO'
@@ -2113,19 +2216,40 @@ export const NeuralTrainingLabView: React.FC<NeuralTrainingLabViewProps> = ({
                 >
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <h3 className="text-base font-bold text-white">
-                      Ny bot {Math.min(runMadeCount + 1, runInfo.target)} av {runInfo.target}
+                      {runCountStopActive
+                        ? `Ny bot ${Math.min(runMadeCount + 1, runInfo.target)} av ${runInfo.target}`
+                        : `${countNewBotsText(runMadeCount)} laget`}
                     </h3>
                     <span className="text-xs font-mono text-slate-300">
                       {runMadeCount} laget ·{' '}
-                      {isRunning ? 'kjører nå' : runMadeCount >= runInfo.target ? 'ferdig' : 'stoppet'}
+                      {isRunning
+                        ? 'kjører nå'
+                        : runTimeFinished || (runCountStopActive && runMadeCount >= runInfo.target)
+                        ? 'ferdig'
+                        : 'stoppet'}
                     </span>
                   </div>
-                  <div className="w-full h-3 bg-slate-900 rounded-full overflow-hidden border border-white/5">
-                    <div
-                      className="h-full bg-emerald-400 transition-all duration-300"
-                      style={{ width: `${Math.min(100, (runMadeCount / runInfo.target) * 100)}%` }}
-                    />
-                  </div>
+                  {runCountStopActive && (
+                    <div className="w-full h-3 bg-slate-900 rounded-full overflow-hidden border border-white/5">
+                      <div
+                        className="h-full bg-emerald-400 transition-all duration-300"
+                        style={{ width: `${Math.min(100, (runMadeCount / runInfo.target) * 100)}%` }}
+                      />
+                    </div>
+                  )}
+                  {isRunning && runInfo.endAtMs !== null && runTimeLeftMs !== null && (
+                    <div className="space-y-1.5">
+                      <p className="text-xs font-mono text-sky-200">
+                        Gjenstår: {formatRemaining(runTimeLeftMs)} · stopper {formatClock(runInfo.endAtMs)}
+                      </p>
+                      <div className="w-full h-1.5 bg-slate-900 rounded-full overflow-hidden border border-white/5">
+                        <div
+                          className="h-full bg-sky-400 transition-all duration-300"
+                          style={{ width: `${runTimeFraction * 100}%` }}
+                        />
+                      </div>
+                    </div>
+                  )}
                   <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 text-xs font-mono">
                     <div className="bg-slate-900/90 border border-white/5 rounded-xl p-2.5">
                       <span className="text-[10px] text-slate-400 block">Partier i denne treningen</span>

@@ -22,6 +22,15 @@ import { PromotionModal } from './PromotionModal';
 import { Board5x5 } from './Board5x5';
 import type { Participant } from './DuelView';
 import type { BoardSquare, PendingPromotion, PieceColor, PieceType } from '../types/chess';
+import { BotListFilterBar } from './BotListFilterBar';
+import {
+  canPlayD1,
+  countByBrain,
+  countByDepth,
+  effectiveDepth,
+  visibleBots,
+} from '../neuralLab/botListFilter';
+import type { BrainFilterTag } from '../neuralLab/botListFilter';
 
 interface HumanVsBotViewProps {
   participants: Participant[];
@@ -168,6 +177,7 @@ export const HumanVsBotView: React.FC<HumanVsBotViewProps> = ({ participants, ne
   const [depthPick, setDepthPick] = useState<0 | 1>(0);
   const [colorPick, setColorPick] = useState<ColorPick>('w');
   const [showEval, setShowEval] = useState<boolean>(false);
+  const [brainSel, setBrainSel] = useState<Set<string>>(() => new Set());
 
   // Parti
   const [game, setGame] = useState<GameRuntime | null>(null);
@@ -185,11 +195,14 @@ export const HumanVsBotView: React.FC<HumanVsBotViewProps> = ({ participants, ne
   const repRef = useRef<Map<string, number>>(new Map());
 
   // 5×5-brett: bare 5×5-hjerner. 8×8-brett: 5×5-hjerner, og 6M- og 8M-hjerner bare som D0 (6M spiller 842-nettet).
-  const available: Participant[] = participants.filter((p) =>
+  const boardList: Participant[] = participants.filter((p) =>
     fmt === '5x5'
       ? p.brainFormat === '5x5'
       : p.brainFormat === '5x5' || ((p.brainFormat === '8x8' || p.brainFormat === '6x6') && p.searchDepth === 0)
   );
+  const depthCounts = countByDepth(boardList, fmt);
+  // Listen: D-filter, hjernefilter og alfabetisk sortering
+  const available: Participant[] = visibleBots(boardList, depthPick, brainSel, fmt);
   const bot: Participant | undefined =
     available.find((p) => p.key === botPick) ??
     (botPick ? available.find((p) => p.key === botPick.replace(/__D\d+$/, '')) : undefined) ??
@@ -197,8 +210,9 @@ export const HumanVsBotView: React.FC<HumanVsBotViewProps> = ({ participants, ne
 
   const running = !!game && !game.result;
   // D1 bare for 5×5-hjerner (ikke barnebotter, ikke 8×8-hjerner som alltid er D0)
-  const d1Allowed = !!bot && !bot.isKids && bot.brainFormat === '5x5';
-  const effDepth: 0 | 1 = d1Allowed && depthPick === 1 ? 1 : 0;
+  const d1Allowed = !!bot && canPlayD1(bot, fmt);
+  const depthFilter = effectiveDepth(boardList, depthPick, fmt);
+  const effDepth: 0 | 1 = d1Allowed && depthFilter === 1 ? 1 : 0;
 
   let depthNote: string | null = null;
   if (bot?.isKids) depthNote = 'Barnebotter er alltid D0.';
@@ -306,6 +320,31 @@ export const HumanVsBotView: React.FC<HumanVsBotViewProps> = ({ participants, ne
   const humanSide: Side = game?.config.humanSide ?? 'w';
   const isHumanTurn = !!game && !game.result && game.turn === game.config.humanSide;
   const isBotTurn = !!game && !game.result && !isHumanTurn;
+
+  // Filtrene: hvis valgt bot faller ut av listen, byttes den til første bot i den filtrerte listen
+  function applyListFilter(depth: 0 | 1, brain: Set<string>) {
+    const next = visibleBots(boardList, depth, brain, fmt);
+    if (!bot || !next.some((p) => p.key === bot.key)) setBotPick(next[0]?.key ?? null);
+  }
+
+  function chooseDepth(d: 0 | 1) {
+    setDepthPick(d);
+    applyListFilter(d, brainSel);
+  }
+
+  function toggleBrain(tag: BrainFilterTag) {
+    const next = new Set(brainSel);
+    if (next.has(tag)) next.delete(tag);
+    else next.add(tag);
+    setBrainSel(next);
+    applyListFilter(depthPick, next);
+  }
+
+  function clearBrain() {
+    const next = new Set<string>();
+    setBrainSel(next);
+    applyListFilter(depthPick, next);
+  }
 
   // Handlinger
   function buildConfig(): GameConfig | null {
@@ -586,38 +625,45 @@ export const HumanVsBotView: React.FC<HumanVsBotViewProps> = ({ participants, ne
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
           <div className="space-y-2">
             <div className="text-xs text-slate-400 font-semibold">Bot</div>
-            <select
-              value={bot?.key ?? ''}
-              disabled={running || available.length === 0}
-              onChange={(e) => {
-                setBotPick(e.target.value);
-                // D1-versjoner (f.eks. M21-D1) spiller med D1 som standard
-                const picked = participants.find((p) => p.key === e.target.value);
-                setDepthPick(picked && !picked.isKids && picked.searchDepth >= 1 ? 1 : 0);
-              }}
-              className="w-full bg-slate-900 border border-slate-700 rounded-lg px-2 py-1.5 text-sm text-slate-100 disabled:opacity-50"
-            >
-              {available.map((opt) => (
-                <option key={opt.key} value={opt.key}>
-                  {opt.label}
-                </option>
-              ))}
-            </select>
+            <BotListFilterBar
+              counts={countByBrain(boardList)}
+              selected={brainSel}
+              onToggle={toggleBrain}
+              onClear={clearBrain}
+              board={fmt}
+              disabled={running}
+            />
+            {available.length === 0 ? (
+              <p className="text-sm text-slate-400">Ingen botter passer filteret</p>
+            ) : (
+              <select
+                value={bot?.key ?? ''}
+                disabled={running}
+                onChange={(e) => setBotPick(e.target.value)}
+                className="w-full bg-slate-900 border border-slate-700 rounded-lg px-2 py-1.5 text-sm text-slate-100 disabled:opacity-50"
+              >
+                {available.map((opt) => (
+                  <option key={opt.key} value={opt.key}>
+                    {opt.label}
+                  </option>
+                ))}
+              </select>
+            )}
           </div>
 
           <div className="space-y-2">
             <div className="text-xs text-slate-400 font-semibold">Dybde</div>
             <div className="flex flex-wrap gap-2">
-              <Chip active={effDepth === 0} disabled={running} onClick={() => setDepthPick(0)}>
-                D0
+              <Chip active={depthFilter === 0} disabled={running} onClick={() => chooseDepth(0)}>
+                {`D0 (${depthCounts.D0})`}
               </Chip>
               <Chip
-                active={effDepth === 1}
-                disabled={running || !d1Allowed}
-                title={!d1Allowed ? depthNote ?? undefined : undefined}
-                onClick={() => setDepthPick(1)}
+                active={depthFilter === 1}
+                disabled={running || depthCounts.D1 === 0}
+                title={depthCounts.D1 === 0 ? 'Ingen botter på dette brettet kan spille D1' : undefined}
+                onClick={() => chooseDepth(1)}
               >
-                D1
+                {`D1 (${depthCounts.D1})`}
               </Chip>
             </div>
             {depthNote && <p className="text-[11px] text-slate-500">{depthNote}</p>}
