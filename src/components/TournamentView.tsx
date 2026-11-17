@@ -68,6 +68,7 @@ import { TournamentBotTable } from './TournamentBotTable';
 import { soundEffects } from '../audio/soundFx';
 import { db } from '../firebase';
 import { doc, setDoc } from 'firebase/firestore';
+import { RatingRunPanel, RatingRunInfo } from './RatingRunPanel';
 
 
 /**
@@ -279,6 +280,8 @@ export const TournamentView: React.FC<TournamentViewProps> = ({
 }) => {
   // Board format state: 5x5 (Gardner), 6x6 (Transfer test), or 8x8 (Standard Chess)
   const [boardFormat, setBoardFormat] = useState<TournamentBoardFormat>('5x5');
+  // Modus på siden: vanlig turnering, eller karusell (ratingløp). Huskes ikke mellom økter.
+  const [tournamentMode, setTournamentMode] = useState<'normal' | 'karusell'>('normal');
 
   // Partiet stoppes etter maks halvtrekk (5×5: 100, 6×6/8×8: 200) og regnes som remis.
   const maxPlies = defaultMaxPliesFor(boardFormat);
@@ -1424,12 +1427,55 @@ export const TournamentView: React.FC<TournamentViewProps> = ({
       .slice(0, count)
       .map((b) => b.id);
 
-  if (!activeWhiteBot || !activeBlackBot) {
-    return null;
+  // Velger mellom vanlig turnering og karusell (ratingløp). Karusell kan ikke velges mens en turnering pågår.
+  const modeToggle = (
+    <div className="flex flex-wrap items-center gap-2">
+      <button
+        type="button"
+        onClick={() => setTournamentMode('normal')}
+        className={`px-3.5 py-2 rounded-lg border text-xs font-bold transition-colors ${
+          tournamentMode === 'normal'
+            ? 'bg-amber-400/15 border-amber-400/40 text-amber-300'
+            : 'bg-slate-900 border-slate-700 text-slate-400 hover:text-slate-200'
+        }`}
+      >
+        Vanlig turnering
+      </button>
+      <button
+        type="button"
+        onClick={() => setTournamentMode('karusell')}
+        disabled={isRunning}
+        title={isRunning ? 'Stopp turneringen først' : undefined}
+        className={`px-3.5 py-2 rounded-lg border text-xs font-bold transition-colors disabled:opacity-40 disabled:cursor-not-allowed ${
+          tournamentMode === 'karusell'
+            ? 'bg-amber-400/15 border-amber-400/40 text-amber-300'
+            : 'bg-slate-900 border-slate-700 text-slate-400 hover:text-slate-200'
+        }`}
+      >
+        Karusell (ratingløp)
+      </button>
+      <RatingRunInfo />
+    </div>
+  );
+
+  if (tournamentMode === 'karusell' || !activeWhiteBot || !activeBlackBot) {
+    return (
+      <div className="w-full max-w-7xl mx-auto flex flex-col gap-5 py-2 animate-in fade-in duration-200">
+        {modeToggle}
+        {tournamentMode === 'karusell' && (
+          <RatingRunPanel
+            labBots={labBots}
+            userBots={userBots.map((b) => ({ id: b.id, name: b.name }))}
+            onUpdateLabBots={onUpdateLabBots}
+          />
+        )}
+      </div>
+    );
   }
 
   return (
     <div className="w-full max-w-7xl mx-auto flex flex-col gap-5 py-2 animate-in fade-in duration-200">
+      {modeToggle}
       {/* Top Tournament Header */}
       <div className="bg-slate-900/90 border border-slate-800 rounded-2xl p-4 sm:p-5 flex flex-col lg:flex-row lg:items-center justify-between gap-4">
         <div className="flex items-start sm:items-center gap-3.5">
