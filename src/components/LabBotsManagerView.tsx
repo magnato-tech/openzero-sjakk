@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { Database, ArrowRight, CheckCircle2, Layers, ShieldCheck } from 'lucide-react';
 import {
   LabTournamentBot,
@@ -12,6 +12,7 @@ import {
   RATING_BOARD_FORMATS,
   RatingBoardFormat,
   getBotBrainFormat,
+  getBotSearchDepth,
 } from '../neuralLab/labTournamentBots';
 import { loadLatestValidCheckpointFromIDB } from '../neuralLab/checkpointStore';
 import { LabBotDetailView } from './LabBotDetailView';
@@ -54,6 +55,49 @@ const FORMAT_LABEL: Record<RatingBoardFormat, string> = {
   '8x8': '8×8',
 };
 
+/** Hjernetagger: 5M = 5×5, 6M = 6×6, 8M = 8×8. */
+type BrainTag = '5M' | '6M' | '8M';
+/** Dybdetagger: D0 = bare eget trekk, D1 = ett svar fremover. */
+type DepthTag = 'D0' | 'D1';
+
+const BRAIN_TAGS: BrainTag[] = ['5M', '6M', '8M'];
+const DEPTH_TAGS: DepthTag[] = ['D0', 'D1'];
+
+/** Valgte filtertagger. Samme gruppe = «eller», ulike grupper = «og», tom gruppe = ingen filtrering. */
+interface TagFilter {
+  brain: BrainTag[];
+  depth: DepthTag[];
+}
+
+const TAG_FILTER_EMPTY: TagFilter = { brain: [], depth: [] };
+const TAG_FILTER_STORAGE_KEY = 'openzero_labbots_tag_filter_v1';
+
+/** Regner ut taggene for en bot fra det den allerede har. Lagres ikke på botene. */
+function getBotTags(bot: LabTournamentBot): { brain: BrainTag; depth: DepthTag } {
+  const fmt = getBotBrainFormat(bot);
+  const brain: BrainTag = fmt === '6x6' ? '6M' : fmt === '8x8' ? '8M' : '5M';
+  const depth: DepthTag = getBotSearchDepth(bot) >= 1 ? 'D1' : 'D0';
+  return { brain, depth };
+}
+
+/** Leser lagret filtervalg. Tåler manglende localStorage og ugyldig innhold. */
+function readTagFilter(): TagFilter {
+  try {
+    const raw = window.localStorage.getItem(TAG_FILTER_STORAGE_KEY);
+    if (!raw) return TAG_FILTER_EMPTY;
+    const parsed = JSON.parse(raw) as { brain?: unknown; depth?: unknown };
+    const brain = Array.isArray(parsed.brain)
+      ? parsed.brain.filter((t): t is BrainTag => typeof t === 'string' && (BRAIN_TAGS as string[]).includes(t))
+      : [];
+    const depth = Array.isArray(parsed.depth)
+      ? parsed.depth.filter((t): t is DepthTag => typeof t === 'string' && (DEPTH_TAGS as string[]).includes(t))
+      : [];
+    return { brain, depth };
+  } catch {
+    return TAG_FILTER_EMPTY;
+  }
+}
+
 export const LabBotsManagerView: React.FC<LabBotsManagerViewProps> = ({
   labBots,
   userBots = [],
@@ -64,6 +108,16 @@ export const LabBotsManagerView: React.FC<LabBotsManagerViewProps> = ({
   const [sortMode, setSortMode] = useState<SortMode>('rating_5x5');
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
   const [detailBotId, setDetailBotId] = useState<string | null>(null);
+  const [tagFilter, setTagFilter] = useState<TagFilter>(readTagFilter);
+
+  // Lagre filtervalget, slik at det huskes neste gang siden åpnes. Feil ved lagring ignoreres.
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(TAG_FILTER_STORAGE_KEY, JSON.stringify(tagFilter));
+    } catch {
+      // localStorage er ikke tilgjengelig; filteret virker likevel for denne visningen
+    }
+  }, [tagFilter]);
 
   // Sorted bot list. Rating sorts are descending with unmeasured bots last.
   const sortedLabBots = React.useMemo(() => {
@@ -90,6 +144,45 @@ export const LabBotsManagerView: React.FC<LabBotsManagerViewProps> = ({
     });
     return copy;
   }, [labBots, sortMode]);
+
+  // Antall botter per tagg i hele listen (ikke bare de som vises)
+  const tagCounts = React.useMemo(() => {
+    const counts: Record<BrainTag | DepthTag, number> = { '5M': 0, '6M': 0, '8M': 0, D0: 0, D1: 0 };
+    for (const bot of labBots) {
+      const tags = getBotTags(bot);
+      counts[tags.brain] += 1;
+      counts[tags.depth] += 1;
+    }
+    return counts;
+  }, [labBots]);
+
+  // Filtrert liste: sortert først, så filtrert. Samme gruppe = «eller», ulike grupper = «og».
+  const visibleLabBots = React.useMemo(
+    () =>
+      sortedLabBots.filter((bot) => {
+        const tags = getBotTags(bot);
+        const brainOk = tagFilter.brain.length === 0 || tagFilter.brain.includes(tags.brain);
+        const depthOk = tagFilter.depth.length === 0 || tagFilter.depth.includes(tags.depth);
+        return brainOk && depthOk;
+      }),
+    [sortedLabBots, tagFilter]
+  );
+
+  const filterActive = tagFilter.brain.length > 0 || tagFilter.depth.length > 0;
+
+  const toggleBrainTag = (tag: BrainTag) => {
+    setTagFilter((prev) => ({
+      ...prev,
+      brain: prev.brain.includes(tag) ? prev.brain.filter((t) => t !== tag) : [...prev.brain, tag],
+    }));
+  };
+
+  const toggleDepthTag = (tag: DepthTag) => {
+    setTagFilter((prev) => ({
+      ...prev,
+      depth: prev.depth.includes(tag) ? prev.depth.filter((t) => t !== tag) : [...prev.depth, tag],
+    }));
+  };
 
   // Sync latest models from the 5x5 Training Lab checkpoint in IndexedDB while preserving ratings
   const handleSyncFromLab = async () => {
@@ -273,9 +366,62 @@ export const LabBotsManagerView: React.FC<LabBotsManagerViewProps> = ({
         </button>
       </div>
 
+      {/* Filterlinje: hjernetagger og dybdetagger */}
+      <div className="flex flex-wrap items-center gap-1 bg-slate-950 p-1 rounded-xl border border-slate-800 self-start">
+        <span className="text-[11px] text-slate-400 px-1.5">Vis:</span>
+        {BRAIN_TAGS.map((tag) => {
+          const active = tagFilter.brain.includes(tag);
+          return (
+            <button
+              key={tag}
+              type="button"
+              onClick={() => toggleBrainTag(tag)}
+              aria-pressed={active}
+              className={`px-2.5 py-1 rounded-lg text-xs font-semibold cursor-pointer font-mono ${
+                active ? 'bg-emerald-400 text-slate-950 font-bold' : 'text-slate-400 hover:text-white'
+              }`}
+            >
+              {tag} ({tagCounts[tag]})
+            </button>
+          );
+        })}
+        <span className="w-px h-4 bg-slate-700 mx-1" aria-hidden="true" />
+        {DEPTH_TAGS.map((tag) => {
+          const active = tagFilter.depth.includes(tag);
+          return (
+            <button
+              key={tag}
+              type="button"
+              onClick={() => toggleDepthTag(tag)}
+              aria-pressed={active}
+              className={`px-2.5 py-1 rounded-lg text-xs font-semibold cursor-pointer font-mono ${
+                active ? 'bg-amber-400 text-slate-950 font-bold' : 'text-slate-400 hover:text-white'
+              }`}
+            >
+              {tag} ({tagCounts[tag]})
+            </button>
+          );
+        })}
+        {filterActive && (
+          <button
+            type="button"
+            onClick={() => setTagFilter(TAG_FILTER_EMPTY)}
+            className="px-2.5 py-1 rounded-lg text-xs font-semibold cursor-pointer text-sky-300 hover:text-sky-200"
+          >
+            Vis alle
+          </button>
+        )}
+      </div>
+
       <p className="text-xs text-slate-400 -mb-2">
         Klikk på en bot for å se hvordan den er bygd opp. D = dybde: hvor mange halvtrekk ekstra botten ser frem (D0 = bare sitt eget trekk).
       </p>
+
+      {filterActive && (
+        <p className="text-xs text-slate-400">
+          Viser {visibleLabBots.length} av {labBots.length} botter
+        </p>
+      )}
 
       {/* TABLE VIEW OF ALL BOTS M0 .. M22 */}
       <div className="bg-slate-900/90 border border-slate-800 rounded-2xl overflow-hidden shadow-xl">
@@ -351,7 +497,17 @@ export const LabBotsManagerView: React.FC<LabBotsManagerViewProps> = ({
                   ))}
                 </tr>
               ))}
-              {sortedLabBots.map((bot) => (
+              {filterActive && visibleLabBots.length === 0 && (
+                <tr>
+                  <td
+                    colSpan={8 + RATING_BOARD_FORMATS.length}
+                    className="py-6 px-3 text-center text-slate-400 font-sans"
+                  >
+                    Ingen botter passer filteret
+                  </td>
+                </tr>
+              )}
+              {visibleLabBots.map((bot) => (
                 <tr
                   key={bot.id}
                   role="button"
@@ -386,6 +542,9 @@ export const LabBotsManagerView: React.FC<LabBotsManagerViewProps> = ({
                   <td className="py-2.5 px-3">
                     <div className="font-bold text-white font-sans flex flex-wrap items-center gap-1.5">
                       <span>{bot.name}</span>
+                      <span className="px-1.5 py-0.5 rounded bg-sky-500/15 border border-sky-500/40 text-[10px] font-mono text-sky-300">
+                        {getBotTags(bot).brain}
+                      </span>
                       {getBotBrainFormat(bot) !== '5x5' && (
                         <span className="px-1.5 py-0.5 rounded bg-sky-500/15 border border-sky-500/40 text-[10px] font-mono text-sky-300">
                           {getBotBrainFormat(bot) === '8x8' ? '8×8-hjerne' : '6×6-hjerne'}
