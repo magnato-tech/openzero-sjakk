@@ -12,7 +12,6 @@ import {
 import {
   LabTournamentBot,
   getBotFormatRating,
-  getBotFormatGames,
   getBotSearchDepth,
   getBotBrainFormat,
   isEightByEightBrainBot,
@@ -20,7 +19,6 @@ import {
   buildEightByEightStartBot,
   saveTournamentBotsToIDB,
 } from '../neuralLab/labTournamentBots';
-import { buildEightByEightStartWeights } from '../neuralLab/eightByEightBrain';
 
 export interface EightByEightTrainingLabViewProps {
   labTournamentBots: LabTournamentBot[];
@@ -29,6 +27,9 @@ export interface EightByEightTrainingLabViewProps {
   onOpenTournament?: () => void;
   // Melder til wrapper-siden når treningen starter og stopper
   onRunningChange?: (running: boolean) => void;
+  // Bot som skal være utgangspunkt og første motstander (fra «Tren i Lab» på Turnering eller Treningsbotter)
+  requestedStartBotId?: string;
+  requestedStamp?: number;
 }
 
 const PIECE_UNICODE: Record<number, string> = {
@@ -96,7 +97,7 @@ interface NewBotRunRow {
   totalTrainingGames: number;
   blockNumber: number;
   createdAtIso: string;
-  sourceTag: string | null; // 5×5-botten rekken er utvidet fra (f.eks. 'M35')
+  sourceTag: string | null; // 6M-botten rekken er utvidet fra (f.eks. '6M8'; eldre rekker: 5×5-bot)
 }
 
 // Visningsdata for treningsøkten (startet, evt. avsluttet)
@@ -145,6 +146,8 @@ export const EightByEightTrainingLabView: React.FC<EightByEightTrainingLabViewPr
   onUpdateTournamentBots,
   onGoToLabBots,
   onRunningChange,
+  requestedStartBotId,
+  requestedStamp,
 }) => {
   // Treningslaben lages først når treningen startes
   const labRef = useRef<EightByEightTrainingLab | null>(null);
@@ -201,19 +204,12 @@ export const EightByEightTrainingLabView: React.FC<EightByEightTrainingLabViewPr
     }, 6500);
   }, []);
 
-  // 5×5-botter (D0) som kan utvides til 8×8. Sortert etter 8×8-rating (høyest først, ikke målt sist)
-  const fiveStartOptions = useMemo(
+  // 6M-botter (D0). Kan utvides til 8×8. 5×5-botter tilbys ikke som kilde.
+  const sixStartOptions = useMemo(
     () =>
-      labTournamentBots
-        .filter((b) => getBotBrainFormat(b) === '5x5' && getBotSearchDepth(b) === 0)
-        .sort((a, b) => {
-          const ra = getBotFormatRating(a, '8x8');
-          const rb = getBotFormatRating(b, '8x8');
-          if (ra === null && rb === null) return b.generationIndex - a.generationIndex;
-          if (ra === null) return 1;
-          if (rb === null) return -1;
-          return rb - ra;
-        }),
+      labTournamentBots.filter(
+        (b) => getBotBrainFormat(b) === '6x6' && getBotSearchDepth(b) === 0
+      ),
     [labTournamentBots]
   );
 
@@ -226,33 +222,44 @@ export const EightByEightTrainingLabView: React.FC<EightByEightTrainingLabViewPr
     [labTournamentBots]
   );
 
-  // Beste 5×5-bot på ett bestemt brett (ingen ratinger ➝ null)
-  const bestFiveBy = (fmt: '8x8' | '6x6' | '5x5'): LabTournamentBot | null => {
-    let best: LabTournamentBot | null = null;
-    let bestRating = -Infinity;
-    for (const b of fiveStartOptions) {
-      const r = getBotFormatRating(b, fmt);
-      if (r !== null && r > bestRating) {
-        best = b;
-        bestRating = r;
-      }
+  // De fem sterkeste utgangspunktene. 6M-botter rangeres på 6×6-rating, 8M-botter på 8×8-rating.
+  // Umålte botter rangeres ikke.
+  const topStartOptions = useMemo(() => {
+    const ranked: { bot: LabTournamentBot; rating: number }[] = [];
+    for (const b of sixStartOptions) {
+      const r = getBotFormatRating(b, '6x6');
+      if (r !== null) ranked.push({ bot: b, rating: r });
     }
-    return best;
-  };
+    for (const b of eightBotsNewest) {
+      const r = getBotFormatRating(b, '8x8');
+      if (r !== null) ranked.push({ bot: b, rating: r });
+    }
+    ranked.sort((a, b) => b.rating - a.rating);
+    return ranked.slice(0, 5).map((x) => x.bot);
+  }, [sixStartOptions, eightBotsNewest]);
 
-  // Standard utgangspunkt: siste 8M-bot, ellers 5×5-bot med høyest 8×8-, 6×6- eller 5×5-rating
+  // Standard utgangspunkt: nyeste 8M-bot, ellers sterkeste 6M-bot, ellers nyeste 6M-bot
+  const newestEight = eightBotsNewest[0] ?? null;
+  const newestSix =
+    [...sixStartOptions].sort((a, b) => b.generationIndex - a.generationIndex)[0] ?? null;
   const defaultStartBot =
-    eightBotsNewest[0] ??
-    bestFiveBy('8x8') ??
-    bestFiveBy('6x6') ??
-    bestFiveBy('5x5') ??
-    fiveStartOptions[0] ??
-    null;
-  const startBotObj: LabTournamentBot | null =
-    [...eightBotsNewest, ...fiveStartOptions].find((b) => b.id === trainStartChoice) ??
-    defaultStartBot;
-  const startIsFive = startBotObj !== null && !isEightByEightBrainBot(startBotObj);
-  const opponentBotObj: LabTournamentBot | null = startIsFive
+    newestEight ??
+    topStartOptions.find((b) => getBotBrainFormat(b) === '6x6') ??
+    newestSix;
+  const selectedStartBot: LabTournamentBot | null =
+    trainStartChoice !== ''
+      ? [...eightBotsNewest, ...sixStartOptions].find((b) => b.id === trainStartChoice) ?? null
+      : null;
+  const startBotObj: LabTournamentBot | null = selectedStartBot ?? defaultStartBot;
+
+  // Listen: de fem sterkeste, pluss nyeste 8M-bot og valgt bot hvis de ikke allerede er med
+  const startOptionList: LabTournamentBot[] = [...topStartOptions];
+  for (const extra of [newestEight, startBotObj]) {
+    if (extra && !startOptionList.some((b) => b.id === extra.id)) startOptionList.push(extra);
+  }
+
+  const startIsSix = startBotObj !== null && getBotBrainFormat(startBotObj) === '6x6';
+  const opponentBotObj: LabTournamentBot | null = startIsSix
     ? null
     : eightBotsNewest.find((b) => b.id === trainOpponentChoice) ?? startBotObj;
 
@@ -261,6 +268,16 @@ export const EightByEightTrainingLabView: React.FC<EightByEightTrainingLabViewPr
   const isLocked = isRunning;
   const runMadeCount = newBotsThisRun.length;
   const runEndMs = runInfo ? (runInfo.endedAtMs ?? Date.now()) : 0;
+
+  // Ber om en 6M- eller 8M-bot som utgangspunkt («Fortsett rekke» for 8M). Ignoreres mens en trening går,
+  // og hvis boten ikke finnes blant 6M- eller 8M-botter (5×5 tilbys ikke). Kjøres bare når forespørselen endrer seg
+  useEffect(() => {
+    if (!requestedStartBotId || status === 'running') return;
+    const bot = [...eightBotsNewest, ...sixStartOptions].find((b) => b.id === requestedStartBotId);
+    if (!bot) return;
+    setTrainStartChoice(bot.id);
+    setTrainOpponentChoice(bot.id);
+  }, [requestedStartBotId, requestedStamp]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const handleStartTraining = async () => {
     if (isRunning || startingRef.current || !startBotObj) return;
@@ -271,20 +288,15 @@ export const EightByEightTrainingLabView: React.FC<EightByEightTrainingLabViewPr
       let nextIndex: number;
       let creationText: string | null = null;
 
-      if (startIsFive) {
-        // Ny 8×8-rekke: utvid 5×5-botten til en 8×8-startbot, lagre den og trene fra den
+      if (startIsSix) {
+        // Ny 8×8-rekke: utvid 6M-botten til en 8×8-startbot, lagre den og trene fra den
         const source = startBotObj;
-        const m0 =
-          botsRef.current.find(
-            (b) =>
-              b.mTag === 'M0' && getBotBrainFormat(b) === '5x5' && getBotSearchDepth(b) === 0
-          ) ?? null;
-        const { weights, filledCount } = buildEightByEightStartWeights(
-          source.weights,
-          m0?.weights ?? null
-        );
         const index = getNextEightByEightIndex(botsRef.current);
-        const newStart = buildEightByEightStartBot(source, weights, index);
+        const { bot: newStart, filledCount } = buildEightByEightStartBot(
+          source,
+          botsRef.current,
+          index
+        );
         const next = [...botsRef.current, newStart];
         botsRef.current = next;
         try {
@@ -526,7 +538,7 @@ export const EightByEightTrainingLabView: React.FC<EightByEightTrainingLabViewPr
   )} partier uten ny bot`;
   const summaryText = !startBotObj
     ? 'Fant ingen bot å trene fra.'
-    : startIsFive
+    : startIsSix
     ? `Ny 8×8-rekke utvidet fra ${startBotObj.mTag} · D0 · lager ${summaryCountText} · ${summaryRuleText}`
     : `Trener videre fra ${startBotObj.mTag} mot ${opponentBotObj?.mTag ?? '—'} · D0 · lager ${summaryCountText} · ${summaryRuleText}`;
 
@@ -586,7 +598,7 @@ export const EightByEightTrainingLabView: React.FC<EightByEightTrainingLabViewPr
       </div>
 
       <p className="text-xs text-slate-400 px-1">
-        Trener 8×8-hjerner (842 inntak) som starter som en utvidet kopi av en 5×5-bot. 5×5-bottene og ratingene deres røres ikke.
+        Trener 8×8-hjerner (842 inntak) som starter som en utvidet kopi av en 6M-bot (6×6). 6M-bottene og ratingene deres røres ikke.
       </p>
 
       {/* KONFIGURASJON: ALT SOM STILLES INN FØR TRENINGEN STARTES */}
@@ -607,43 +619,26 @@ export const EightByEightTrainingLabView: React.FC<EightByEightTrainingLabViewPr
                 <span className="font-bold text-white">Utgangspunkt</span>
               </div>
               <p className="text-[11px] text-slate-400">
-                Ny rekke: en 5×5-bot utvides til 8×8. Fortsett rekke: en 8×8-bot trenes videre.
+                Ny rekke: en 6M-bot utvides til 8×8. Fortsett rekke: en 8M-bot trenes videre.
               </p>
               <select
                 value={startBotObj?.id ?? ''}
-                disabled={isLocked || (fiveStartOptions.length === 0 && eightBotsNewest.length === 0)}
+                disabled={isLocked || startOptionList.length === 0}
                 onChange={(e) => setTrainStartChoice(e.target.value)}
                 className="w-full bg-slate-900 border border-white/15 rounded-lg px-2.5 py-1.5 font-mono text-xs text-white disabled:opacity-50"
               >
-                {fiveStartOptions.length === 0 && eightBotsNewest.length === 0 && (
-                  <option value="">Velg en 5×5-bot som utvides til 8×8</option>
+                {startOptionList.length === 0 && (
+                  <option value="">Ingen 6M-bot å utvide til 8×8</option>
                 )}
-                {fiveStartOptions.length > 0 && (
-                  <optgroup label="Ny rekke: utvid en 5×5-bot til 8×8">
-                    {fiveStartOptions.map((b) => {
-                      const rating = getBotFormatRating(b, '8x8');
-                      const games = getBotFormatGames(b, '8x8');
-                      return (
-                        <option key={b.id} value={b.id}>
-                          {`${b.mTag} · 8×8: ${rating ?? 'ikke målt'}${
-                            games ? ` (${games} partier)` : ''
-                          } · 5×5: ${Math.round(b.initialLabElo)}`}
-                        </option>
-                      );
-                    })}
-                  </optgroup>
-                )}
-                {eightBotsNewest.length > 0 && (
-                  <optgroup label="Fortsett rekke: 8×8-bot">
-                    {eightBotsNewest.map((b) => (
-                      <option key={b.id} value={b.id}>
-                        {`${b.mTag} · ${b.optimizerSteps.toLocaleString('nb-NO')} steg${
-                          b.eightByEightSourceTag ? ` · utvidet fra ${b.eightByEightSourceTag}` : ''
-                        }`}
-                      </option>
-                    ))}
-                  </optgroup>
-                )}
+                {startOptionList.map((b) => {
+                  const is6 = getBotBrainFormat(b) === '6x6';
+                  const rating = is6 ? getBotFormatRating(b, '6x6') : getBotFormatRating(b, '8x8');
+                  return (
+                    <option key={b.id} value={b.id}>
+                      {`${b.mTag} · ${is6 ? '6×6' : '8×8'}: ${rating ?? 'ikke målt'}`}
+                    </option>
+                  );
+                })}
               </select>
             </div>
 
@@ -653,7 +648,7 @@ export const EightByEightTrainingLabView: React.FC<EightByEightTrainingLabViewPr
                 <span className="w-5 h-5 rounded-full bg-emerald-500 text-slate-950 font-bold text-[10px] flex items-center justify-center shrink-0">2</span>
                 <span className="font-bold text-white">Første motstander</span>
               </div>
-              {startIsFive || !startBotObj ? (
+              {startIsSix || !startBotObj ? (
                 <div className="rounded-lg border border-white/10 bg-slate-900/80 p-2.5 text-[11px] text-slate-300 leading-relaxed">
                   Den nye 8×8-botten (kopien av utgangspunktet). Etter hver ny bot blir den nye versjonen neste motstander.
                 </div>

@@ -199,8 +199,9 @@ function provisionalFor(
     }
   }
 
-  // 8×8-hjerne uten egen slåtte-referanse: bygges på kildebotten, hvis kilden er målt på 8×8.
-  // Ellers faller den til standardverdien (ikke målt).
+  // 8×8-hjerne uten egen slåtte-referanse.
+  // Kilde er 6M-bot: 6×6-ratingen overføres ikke (ulike skalaer), så 8×8 er ikke målt (100).
+  // Kilde er 5×5-bot (eldre 8M-botter): bygges på kildebotten hvis den er målt på 8×8, ellers ikke målt.
   if (getBotBrainFormat(bot) === '8x8' && ctx.fmt === '8x8' && !bot.defeatedRefId) {
     const source =
       ctx.allBots.find((b) => b.id === bot.eightByEightParentId) ??
@@ -208,8 +209,13 @@ function provisionalFor(
         (b) =>
           b.mTag === bot.eightByEightSourceTag &&
           getBotSearchDepth(b) === 0 &&
-          getBotBrainFormat(b) === '5x5'
+          (getBotBrainFormat(b) === '5x5' || getBotBrainFormat(b) === '6x6')
       );
+    const sourceTag = source?.mTag ?? bot.eightByEightSourceTag;
+    const sourceIs6x6 = source ? isSixBySixBrainBot(source) : /^6M\d+/.test(sourceTag ?? '');
+    if (sourceIs6x6 && source?.id !== bot.id) {
+      return fallback(`Utvidet fra ${sourceTag} (ikke målt)`);
+    }
     if (source && source.id !== bot.id && getBotFormatGames(source, '8x8') > 0) {
       const sourceRating = getBotFormatRating(source, '8x8');
       if (sourceRating !== null) {

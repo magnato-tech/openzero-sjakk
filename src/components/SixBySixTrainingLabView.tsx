@@ -23,6 +23,9 @@ export interface SixBySixTrainingLabViewProps {
   onOpenTournament?: () => void;
   // Melder til wrapper-siden når treningen starter og stopper
   onRunningChange?: (running: boolean) => void;
+  // Bot som skal være utgangspunkt og første motstander (fra «Tren i Lab» på Turnering eller Treningsbotter)
+  requestedStartBotId?: string;
+  requestedStamp?: number;
 }
 
 const PIECE_UNICODE: Record<number, string> = {
@@ -121,6 +124,8 @@ export const SixBySixTrainingLabView: React.FC<SixBySixTrainingLabViewProps> = (
   onUpdateTournamentBots,
   onGoToLabBots,
   onRunningChange,
+  requestedStartBotId,
+  requestedStamp,
 }) => {
   // Treningslaben lages først når treningen startes
   const labRef = useRef<SixBySixTrainingLab | null>(null);
@@ -218,6 +223,16 @@ export const SixBySixTrainingLabView: React.FC<SixBySixTrainingLabViewProps> = (
   const isLocked = isRunning;
   const runMadeCount = newBotsThisRun.length;
   const runEndMs = runInfo ? (runInfo.endedAtMs ?? Date.now()) : 0;
+
+  // Ber om en 6×6-bot som utgangspunkt og første motstander («Fortsett rekke»). Ignoreres mens en trening går,
+  // og hvis boten ikke finnes i listen over 6×6-botter. Kjøres bare når forespørselen endrer seg
+  useEffect(() => {
+    if (!requestedStartBotId || status === 'running') return;
+    const bot = sixBotsNewest.find((b) => b.id === requestedStartBotId);
+    if (!bot) return;
+    setTrainStartChoice(bot.id);
+    setTrainOpponentChoice(bot.id);
+  }, [requestedStartBotId, requestedStamp]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const handleStartTraining = async () => {
     if (isRunning || startingRef.current || !startBotObj) return;

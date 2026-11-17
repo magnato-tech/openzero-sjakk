@@ -65,6 +65,7 @@ import {
   DEFAULT_16_TOURNAMENT_BOT_IDS,
   loadSavedSelectedTournamentBotIds,
   saveSelectedTournamentBotIds,
+  getBotBrainFormat,
 } from './neuralLab/labTournamentBots';
 import {
   BotProfile,
@@ -157,7 +158,24 @@ export default function App() {
     timestamp: number;
   } | null>(null);
 
+  // Forespørsel om å åpne 6×6- eller 8×8-laben med en bestemt bot som utgangspunkt (konsumeres av laben én gang)
+  const [labRequest, setLabRequest] = useState<{
+    board: '6x6' | '8x8';
+    startBotId: string;
+    stamp: number;
+  } | null>(null);
+
+  // Velger laben etter botens hjerne: 5×5-botter går til 5×5-laben, 6×6- og 8×8-botter til sitt eget brett
   const handleSendBotToTrainingLab = (candidateBotId: string, frozenOpponentBotId?: string) => {
+    const bot = labTournamentBots.find((b) => b.id === candidateBotId);
+    const brain = bot ? getBotBrainFormat(bot) : '5x5';
+    if (bot && (brain === '6x6' || brain === '8x8')) {
+      setPendingLabTrainingSetup(null);
+      setLabRequest({ board: brain, startBotId: bot.id, stamp: Date.now() });
+      setCurrentView('neural-lab');
+      return;
+    }
+    setLabRequest(null);
     setPendingLabTrainingSetup({
       candidateBotId,
       frozenOpponentBotId: frozenOpponentBotId || candidateBotId,
@@ -1065,6 +1083,10 @@ export default function App() {
             selectedTournamentBotIds={selectedLabBotIds}
             pendingTrainingSetup={pendingLabTrainingSetup}
             onConsumePendingTrainingSetup={() => setPendingLabTrainingSetup(null)}
+            requestedBoard={labRequest?.board}
+            requestedStartBotId={labRequest?.startBotId}
+            requestedStamp={labRequest?.stamp}
+            onConsumeLabRequest={() => setLabRequest(null)}
             onUpdateTournamentBots={(nextBots, nextSelected) => {
               setLabTournamentBots(nextBots);
               if (nextSelected) {

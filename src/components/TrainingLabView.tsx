@@ -32,7 +32,12 @@ export interface TrainingLabViewProps {
   onUpdateTournamentBots?: NeuralTrainingLabViewProps['onUpdateTournamentBots'];
   onOpenTournament?: () => void;
   onGoToLabBots?: () => void;
+  // Ber om et bestemt brett og en bot som utgangspunkt (6×6/8×8, fra Turnering eller Treningsbotter)
   requestedBoard?: TrainingBoard;
+  requestedStartBotId?: string;
+  requestedStamp?: number;
+  // Kalles når forespørselen er tatt imot av laben, slik at App nullstiller den
+  onConsumeLabRequest?: () => void;
 }
 
 export const TrainingLabView: React.FC<TrainingLabViewProps> = ({
@@ -44,9 +49,13 @@ export const TrainingLabView: React.FC<TrainingLabViewProps> = ({
   onOpenTournament,
   onGoToLabBots,
   requestedBoard,
+  requestedStartBotId,
+  requestedStamp,
+  onConsumeLabRequest,
 }) => {
+  // Ber om brett vinner over lagret brett (et ventende 5×5-oppsett vinner over alt)
   const [board, setBoard] = useState<TrainingBoard>(() =>
-    pendingTrainingSetup ? '5x5' : readStoredBoard()
+    pendingTrainingSetup ? '5x5' : requestedBoard ?? readStoredBoard()
   );
   // Hvilket brett som har en trening i gang (null = ingen)
   const [runningBoard, setRunningBoard] = useState<null | TrainingBoard>(null);
@@ -58,6 +67,12 @@ export const TrainingLabView: React.FC<TrainingLabViewProps> = ({
   useEffect(() => {
     if (pendingTrainingSetup) setBoard('5x5');
   }, [pendingTrainingSetup]);
+
+  // Forespørselen er tatt imot når brettet er byttet. Barn-effekter kjører før denne,
+  // så laben har allerede satt utgangspunktet når den nullstilles
+  useEffect(() => {
+    if (requestedBoard && board === requestedBoard) onConsumeLabRequest?.();
+  }, [board, requestedBoard, requestedStamp]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // Husk valgt brett
   useEffect(() => {
@@ -131,6 +146,8 @@ export const TrainingLabView: React.FC<TrainingLabViewProps> = ({
           onGoToLabBots={onGoToLabBots}
           onOpenTournament={onOpenTournament}
           onRunningChange={(r) => setRunningBoard(r ? '6x6' : null)}
+          requestedStartBotId={requestedStartBotId}
+          requestedStamp={requestedStamp}
         />
       )}
       {board === '8x8' && (
@@ -140,6 +157,8 @@ export const TrainingLabView: React.FC<TrainingLabViewProps> = ({
           onGoToLabBots={onGoToLabBots}
           onOpenTournament={onOpenTournament}
           onRunningChange={(r) => setRunningBoard(r ? '8x8' : null)}
+          requestedStartBotId={requestedStartBotId}
+          requestedStamp={requestedStamp}
         />
       )}
     </div>

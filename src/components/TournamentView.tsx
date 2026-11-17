@@ -57,6 +57,8 @@ import {
   playOneGame,
   defaultMaxPliesFor,
 } from '../neuralLab/matchRunner';
+import { liveStep6x6, liveStep8x8, LiveStepResult } from '../neuralLab/liveGameStep';
+import { positionKey8x8 } from '../neuralLab/eightByEightBrain';
 export type { TournamentMove5x5 } from '../neuralLab/matchRunner';
 import { BotProfile } from '../types/bot';
 import { AVA_BOT_RATING, createZeroWeightsLike } from '../services/avaBots';
@@ -431,10 +433,21 @@ export const TournamentView: React.FC<TournamentViewProps> = ({
   const [playbackSpeed, setPlaybackSpeed] = useState<PlaybackSpeed>('fast');
   const [viewingMoveIndex, setViewingMoveIndex] = useState<number | null>(null);
 
+  // Live-visning («Se partiene», steg for steg): ett pågående parti om gangen, én ref per brett.
+  // liveMatchIdRef er «brett:matchId», så et parti fra et annet brett aldri gjenbrukes.
   const liveStateRef = useRef<State5x5 | null>(null);
   const liveState6x6Ref = useRef<State6x6 | null>(null);
   const liveChess8x8Ref = useRef<Chess | null>(null);
+  const liveRepetitions8x8Ref = useRef<Map<string, number> | null>(null);
   const liveMatchIdRef = useRef<string | null>(null);
+  // Nullstiller alle live-refs (alle brett), så et bytte av brett eller parti aldri bruker feil motor
+  const clearLiveGames = () => {
+    liveStateRef.current = null;
+    liveState6x6Ref.current = null;
+    liveChess8x8Ref.current = null;
+    liveRepetitions8x8Ref.current = null;
+    liveMatchIdRef.current = null;
+  };
   const rngRef = useRef<SeededRandom>(new SeededRandom(1337));
   const tempInputRef = useRef<Float32Array>(new Float32Array(INPUT_DIM));
   const seriesSeedOffsetRef = useRef<number>(0);
@@ -477,10 +490,7 @@ export const TournamentView: React.FC<TournamentViewProps> = ({
     if (prevSigRef.current !== participantSignature && participantBots.length >= 2) {
       prevSigRef.current = participantSignature;
       setIsAutoPlaying(false);
-      liveStateRef.current = null;
-      liveState6x6Ref.current = null;
-      liveChess8x8Ref.current = null;
-      liveMatchIdRef.current = null;
+      clearLiveGames();
       setViewingMoveIndex(null);
       const fresh = generateBergerSchedule5x5(
         participantBots.map((b) => b.id),
@@ -495,10 +505,7 @@ export const TournamentView: React.FC<TournamentViewProps> = ({
   const handleResetTournament = useCallback(
     (newIds?: string[], newFormat?: TournamentFormat) => {
       setIsAutoPlaying(false);
-      liveStateRef.current = null;
-      liveState6x6Ref.current = null;
-      liveChess8x8Ref.current = null;
-      liveMatchIdRef.current = null;
+      clearLiveGames();
       setViewingMoveIndex(null);
 
       const idsToUse = newIds || participantBots.map((b) => b.id);
@@ -882,8 +889,7 @@ export const TournamentView: React.FC<TournamentViewProps> = ({
       if (seriesProgress) return;
       seriesCancelRef.current = false;
       setIsAutoPlaying(false);
-      liveStateRef.current = null;
-      liveMatchIdRef.current = null;
+      clearLiveGames();
       setViewingMoveIndex(null);
 
       const pIds = participantBots.map((b) => b.id);
@@ -1138,8 +1144,7 @@ export const TournamentView: React.FC<TournamentViewProps> = ({
         }
         if (targetIdx === -1) {
           setIsAutoPlaying(false);
-          liveStateRef.current = null;
-          liveMatchIdRef.current = null;
+          clearLiveGames();
           return prev;
         }
 
@@ -1148,12 +1153,6 @@ export const TournamentView: React.FC<TournamentViewProps> = ({
         setSelectedRoundTab(targetMatch.round);
         setViewingMoveIndex(null);
 
-        if (liveMatchIdRef.current !== targetMatch.id || !liveStateRef.current) {
-          liveStateRef.current = createInitial5x5State();
-          liveMatchIdRef.current = targetMatch.id;
-        }
-
-        const state = liveStateRef.current;
         const whiteNet = netById.get(targetMatch.whiteBotId);
         const blackNet = netById.get(targetMatch.blackBotId);
         if (!whiteNet || !blackNet) {
@@ -1161,43 +1160,94 @@ export const TournamentView: React.FC<TournamentViewProps> = ({
           return prev;
         }
 
-        const moverTurn = state.turn;
-        const activeNet = moverTurn === 1 ? whiteNet : blackNet;
-        const moverBotId = moverTurn === 1 ? targetMatch.whiteBotId : targetMatch.blackBotId;
-        const sel = selectMoveForLabBot5x5WithDepth(
-          depthById.get(moverBotId) ?? 0,
-          state,
-          activeNet,
-          rngRef.current,
-          tempInputRef.current,
-          tieBreakNoise
-        );
-
-        const nextState = sel.nextState;
-        liveStateRef.current = nextState;
-
-        const newMove: TournamentMove5x5 = {
-          uci: formatMove5x5(sel.move),
-          from: sel.move.from,
-          to: sel.move.to,
-          moverTurn,
-          valueScore: sel.score,
-          boardSnapshot: Array.from(nextState.board),
-          plyCount: nextState.gamePly,
-          halfmoveClock: nextState.halfmoveClock,
+        // Refene gjelder bare for partiet på valgt brett (matchId alene kan finnes på alle brett)
+        const liveKey = `${boardFormat}:${targetMatch.id}`;
+        const sameGame = liveMatchIdRef.current === liveKey;
+        const stepOpts = {
+          whiteNet,
+          blackNet,
+          whiteDepth: depthById.get(targetMatch.whiteBotId) ?? 0,
+          blackDepth: depthById.get(targetMatch.blackBotId) ?? 0,
+          rng: rngRef.current,
+          tempInput: tempInputRef.current,
+          tieBreakNoise,
         };
 
-        const nextMoves = [...targetMatch.moves, newMove];
+        // Ett halvtrekk, med motoren for valgt brett (samme valg som playOneGame i matchRunner.ts)
+        let step: LiveStepResult;
+        if (boardFormat === '6x6') {
+          let state6 = liveState6x6Ref.current;
+          if (!sameGame || !state6) {
+            clearLiveGames();
+            state6 = createInitial6x6State();
+            liveMatchIdRef.current = liveKey;
+          }
+          const stepped = liveStep6x6(state6, stepOpts);
+          liveState6x6Ref.current = stepped.nextState;
+          step = stepped.step;
+        } else if (boardFormat === '8x8') {
+          let chess8 = liveChess8x8Ref.current;
+          let reps8 = liveRepetitions8x8Ref.current;
+          if (!sameGame || !chess8 || !reps8) {
+            clearLiveGames();
+            chess8 = new Chess();
+            // Startstillingen teller som én forekomst (som i playOneGame)
+            reps8 = new Map<string, number>([[positionKey8x8(chess8), 1]]);
+            liveChess8x8Ref.current = chess8;
+            liveRepetitions8x8Ref.current = reps8;
+            liveMatchIdRef.current = liveKey;
+          }
+          step = liveStep8x8(chess8, reps8, targetMatch.moves.length, stepOpts);
+        } else {
+          let state5 = liveStateRef.current;
+          if (!sameGame || !state5) {
+            state5 = createInitial5x5State();
+            liveMatchIdRef.current = liveKey;
+          }
+          const moverTurn = state5.turn;
+          const activeNet = moverTurn === 1 ? whiteNet : blackNet;
+          const moverBotId = moverTurn === 1 ? targetMatch.whiteBotId : targetMatch.blackBotId;
+          const sel = selectMoveForLabBot5x5WithDepth(
+            depthById.get(moverBotId) ?? 0,
+            state5,
+            activeNet,
+            rngRef.current,
+            tempInputRef.current,
+            tieBreakNoise
+          );
+
+          const nextState = sel.nextState;
+          liveStateRef.current = nextState;
+          step = {
+            move: {
+              uci: formatMove5x5(sel.move),
+              from: sel.move.from,
+              to: sel.move.to,
+              moverTurn,
+              valueScore: sel.score,
+              boardSnapshot: Array.from(nextState.board),
+              plyCount: nextState.gamePly,
+              halfmoveClock: nextState.halfmoveClock,
+            },
+            isTerminal: nextState.isTerminal,
+            terminalWinner:
+              nextState.terminalWinner === 1 ? 1 : nextState.terminalWinner === -1 ? -1 : 0,
+            terminationReason: nextState.terminationReason,
+            topCandidates: sel.allEvaluations.slice(0, 5),
+          };
+        }
+
+        const nextMoves = [...targetMatch.moves, step.move];
         const copy = [...prev];
 
-        const reachedMaxPlies = !nextState.isTerminal && nextMoves.length >= maxPlies;
+        const reachedMaxPlies = !step.isTerminal && nextMoves.length >= maxPlies;
 
-        if (nextState.isTerminal || reachedMaxPlies) {
+        if (step.isTerminal || reachedMaxPlies) {
           const result: '1-0' | '0-1' | '1/2-1/2' = reachedMaxPlies
             ? '1/2-1/2'
-            : nextState.terminalWinner === 1
+            : step.terminalWinner === 1
             ? '1-0'
-            : nextState.terminalWinner === -1
+            : step.terminalWinner === -1
             ? '0-1'
             : '1/2-1/2';
           copy[targetIdx] = {
@@ -1206,18 +1256,17 @@ export const TournamentView: React.FC<TournamentViewProps> = ({
             result,
             reason: reachedMaxPlies
               ? `Maks lengde nådd (${maxPlies} halvtrekk) – remis`
-              : formatTerminationReason(nextState.terminationReason),
+              : formatTerminationReason(step.terminationReason ?? ''),
             moves: nextMoves,
-            topCandidatesAtLastMove: sel.allEvaluations.slice(0, 5),
+            topCandidatesAtLastMove: step.topCandidates,
           };
-          liveStateRef.current = null;
-          liveMatchIdRef.current = null;
+          clearLiveGames();
         } else {
           copy[targetIdx] = {
             ...targetMatch,
             status: 'playing',
             moves: nextMoves,
-            topCandidatesAtLastMove: sel.allEvaluations.slice(0, 5),
+            topCandidatesAtLastMove: step.topCandidates,
           };
         }
 
@@ -1231,6 +1280,7 @@ export const TournamentView: React.FC<TournamentViewProps> = ({
     playbackSpeed,
     showVisualBoard,
     matches,
+    boardFormat,
     netById,
     depthById,
     simulateCompleteMatchSync,
@@ -1324,7 +1374,7 @@ export const TournamentView: React.FC<TournamentViewProps> = ({
   const handleStart = () => {
     if (participantBots.length < 2 || isRunning) return;
     setCalibrationSavedMsg(null);
-    if (viewMode === 'watch' && seriesCountToRun === 1 && boardFormat !== '8x8') {
+    if (viewMode === 'watch' && seriesCountToRun === 1) {
       handleResetTournament();
       setShowVisualBoard(true);
       autoSaveWhenFinishedRef.current = true;
@@ -1447,14 +1497,8 @@ export const TournamentView: React.FC<TournamentViewProps> = ({
                 onClick={() => {
                   if (boardFormat !== fmt.id) {
                     setBoardFormat(fmt.id);
-                    // «Se partiene» er ikke klart for 8×8 ennå: gå tilbake til resultat
-                    if (fmt.id === '8x8') {
-                      setViewMode('result');
-                      setShowVisualBoard(false);
-                    }
                     setIsAutoPlaying(false);
-                    liveStateRef.current = null;
-                    liveMatchIdRef.current = null;
+                    clearLiveGames();
                     setViewingMoveIndex(null);
                     const pIds = participantBots.map((b) => b.id);
                     const fresh = generateBergerSchedule5x5(pIds, format);
@@ -1701,7 +1745,7 @@ export const TournamentView: React.FC<TournamentViewProps> = ({
                   {
                     id: 'watch',
                     label: 'Se partiene',
-                    disabled: seriesCountToRun !== 1 || boardFormat === '8x8',
+                    disabled: seriesCountToRun !== 1,
                   },
                 ] as { id: 'result' | 'watch'; label: string; disabled: boolean }[]
               ).map((opt) => {
@@ -1711,13 +1755,7 @@ export const TournamentView: React.FC<TournamentViewProps> = ({
                     key={opt.id}
                     type="button"
                     disabled={opt.disabled}
-                    title={
-                      opt.disabled
-                        ? boardFormat === '8x8'
-                          ? 'Se partiene er ikke klart for 8×8 ennå'
-                          : 'Velg 1 turnering for å se partiene'
-                        : undefined
-                    }
+                    title={opt.disabled ? 'Velg 1 turnering for å se partiene' : undefined}
                     onClick={() => {
                       setViewMode(opt.id);
                       setShowVisualBoard(opt.id === 'watch');
@@ -2279,7 +2317,7 @@ export const TournamentView: React.FC<TournamentViewProps> = ({
                         )
                       }
                       className="px-3 py-1.5 rounded-lg bg-emerald-400 hover:bg-emerald-300 text-slate-950 text-xs font-bold flex items-center gap-1.5 shadow-md shadow-emerald-500/20 cursor-pointer"
-                      title="Åpner 5×5 Treningslab og setter botten med høyest turneringsrating som både lærende kandidat og frossen motstander"
+                      title="Åpner Treningslab for botens brett (5×5, 6×6 eller 8×8) og setter botten med høyest turneringsrating som både lærende kandidat og frossen motstander"
                     >
                       <Cpu className="w-3.5 h-3.5" />
                       <span>

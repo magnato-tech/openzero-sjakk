@@ -12,6 +12,7 @@ import { MlpValueNetwork, AdamOptimizer, SerializedMlpWeights } from './mlpNetwo
 import { SeededRandom } from './prng';
 import { createSixBySixNet } from './sixBySixBrain';
 import { createEightByEightNet } from './eightByEightBrain';
+import { buildEightFromSixStartWeights } from './eightFromSix';
 import {
   FiveByFiveTrainingLab,
   FrozenGenerationModel,
@@ -61,7 +62,7 @@ export interface LabTournamentBot {
   brainFormat?: '5x5' | '6x6' | '8x8'; // Hvilket brett hjernen er laget for. Mangler = '5x5'
   sixBySixSourceTag?: string; // mTag til 5×5-botten 6×6-rekken ble utvidet fra (f.eks. 'M26')
   sixBySixParentId?: string; // id til 5×5-botten en 6M-startbot ble utvidet fra
-  eightByEightSourceTag?: string; // mTag til botten 8×8-rekken ble utvidet fra (f.eks. 'M35')
+  eightByEightSourceTag?: string; // mTag til botten 8×8-rekken ble utvidet fra (f.eks. '6M8', eldre: 5×5-bot)
   eightByEightParentId?: string; // id til botten en 8M-startbot ble utvidet fra
   weights: SerializedMlpWeights;
 }
@@ -238,8 +239,37 @@ export function getNextEightByEightIndex(bots: LabTournamentBot[]): number {
   return highest + 1;
 }
 
-/** Lager en ny 8M-startbot fra vekter for 8×8-hjernen, utvidet fra en 5×5-bot. */
+/**
+ * Lager en ny 8M-startbot fra en 6M-bot (plan 013). Vektene lages av buildEightFromSixStartWeights.
+ * Vektene til 6M0 brukes som referanse for fylling av lite trente ruter (null hvis 6M0 mangler).
+ * Returnerer også antall fylte ruter, så skjermen kan vise det.
+ */
 export function buildEightByEightStartBot(
+  source: LabTournamentBot,
+  allBots: LabTournamentBot[],
+  index: number
+): { bot: LabTournamentBot; filledCount: number } {
+  const ref6 = allBots.find(
+    (b) => b.id === 'lab_6M0' || (isSixBySixBrainBot(b) && b.mTag === '6M0')
+  );
+  const built = buildEightFromSixStartWeights(source.weights, ref6 ? ref6.weights : null);
+  return {
+    bot: buildEightByEightStartBotFromWeights(source, built.weights, index),
+    filledCount: built.filledCount,
+  };
+}
+
+/** Gammel startbot fra en 5×5-bot (ubrukt av skjermen, beholdes til målingen er ferdig). */
+export function buildEightByEightStartBotFrom5x5(
+  source: LabTournamentBot,
+  weights8: SerializedMlpWeights,
+  index: number
+): LabTournamentBot {
+  return buildEightByEightStartBotFromWeights(source, weights8, index);
+}
+
+/** Felles bygging av 8M-startbot når vektene er laget. Kilden kan være en 6M- eller 5×5-bot. */
+function buildEightByEightStartBotFromWeights(
   source: LabTournamentBot,
   weights8: SerializedMlpWeights,
   index: number

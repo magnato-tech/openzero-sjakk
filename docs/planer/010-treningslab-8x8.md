@@ -1,6 +1,6 @@
 # Plan 010: 8×8-trening med hjerne utvidet fra 5×5
 
-**Status:** Godkjent 17.11.2026. Bygget og prøvd (A og B), venter på ditt ja til commit
+**Status:** Bygget og committet 17.11.2026 (`44c14b9`). **Kilden (5×5-bot) er feil og erstattes av plan 013 (6M-bot).** Utvidelsen, målingene av varianter, startboten og utgangspunkt-listen i denne planen gjøres om i plan 013. Treneren, 842-hjernen, spill i Turnering/Duell og botlistene beholdes
 **Dato:** 17. november 2026
 **Gjelder:**
 - Hjernen: ny fil `eightByEightBrain.ts` (etter mønster fra `sixBySixBrain.ts`)

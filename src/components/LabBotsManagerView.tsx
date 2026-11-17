@@ -548,8 +548,15 @@ export const LabBotsManagerView: React.FC<LabBotsManagerViewProps> = ({
                       {getBotBrainFormat(bot) !== '5x5' && (
                         <span className="px-1.5 py-0.5 rounded bg-sky-500/15 border border-sky-500/40 text-[10px] font-mono text-sky-300">
                           {getBotBrainFormat(bot) === '8x8' ? '8×8-hjerne' : '6×6-hjerne'}
-                          {(bot.sixBySixSourceTag ?? bot.eightByEightSourceTag)
-                            ? ` · fra ${bot.sixBySixSourceTag ?? bot.eightByEightSourceTag}`
+                          {/* Kilden: 6M-bot for 8×8-botter (eldre: 5×5-bot), sixBySixSourceTag for 6×6 */}
+                          {(getBotBrainFormat(bot) === '8x8'
+                            ? bot.eightByEightSourceTag
+                            : bot.sixBySixSourceTag)
+                            ? ` · fra ${
+                                getBotBrainFormat(bot) === '8x8'
+                                  ? bot.eightByEightSourceTag
+                                  : bot.sixBySixSourceTag
+                              }`
                             : ''}
                         </span>
                       )}
