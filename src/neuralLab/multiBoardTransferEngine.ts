@@ -147,6 +147,7 @@ export interface State6x6 {
     | 'max_length'
     | 'insufficient_material';
   terminalWinner: PlayerColor | 0 | null;
+  prevPositionRepeated?: boolean; // om stillingen før trekket hadde forekommet før (speiler 5×5-motoren)
 }
 
 const FILES_6 = ['a', 'b', 'c', 'd', 'e', 'f'];
@@ -209,6 +210,7 @@ export function createInitial6x6State(): State6x6 {
     plyCount: 0,
     positionKey: key,
     repetitionCounts: reps,
+    prevPositionRepeated: false,
     isTerminal: false,
     terminationReason: 'ongoing',
     terminalWinner: null,
@@ -518,6 +520,7 @@ export function applyMove6x6(state: State6x6, move: Move6x6): State6x6 {
     : new Map<string, number>(state.repetitionCounts);
   const newOcc = (nextReps.get(nextKey) || 0) + 1;
   nextReps.set(nextKey, newOcc);
+  const prevPositionRepeated = !isIrreversible && (state.repetitionCounts.get(state.positionKey) || 0) >= 2;
 
   const tempNextState: State6x6 = {
     board: nextBoard,
@@ -526,6 +529,7 @@ export function applyMove6x6(state: State6x6, move: Move6x6): State6x6 {
     plyCount: nextPlyCount,
     positionKey: nextKey,
     repetitionCounts: nextReps,
+    prevPositionRepeated,
     isTerminal: false,
     terminationReason: 'ongoing',
     terminalWinner: null,

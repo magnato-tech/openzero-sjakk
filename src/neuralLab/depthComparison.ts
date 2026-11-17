@@ -1,4 +1,4 @@
-import { LabTournamentBot, getBotSearchDepth } from './labTournamentBots';
+import { LabTournamentBot, getBotSearchDepth, isSixBySixBrainBot } from './labTournamentBots';
 
 /** En rad i "Hva dybde er verdt": D0-referansen og de like trente D>0-versjonene. */
 export interface DepthComparisonRow {
@@ -32,6 +32,8 @@ function hasSameTrainingBasis(a: LabTournamentBot, b: LabTournamentBot): boolean
 export function buildDepthComparisonRows(bots: LabTournamentBot[]): DepthComparisonResult {
   const groups = new Map<string, LabTournamentBot[]>();
   for (const bot of bots) {
+    // 6×6-hjerner har bare D0 og hører ikke til dybdesammenligningen
+    if (isSixBySixBrainBot(bot)) continue;
     const key = baseIdOf(bot);
     const list = groups.get(key);
     if (list) list.push(bot);

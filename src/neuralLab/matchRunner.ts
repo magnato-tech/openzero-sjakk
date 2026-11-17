@@ -11,6 +11,10 @@ import {
   createInitial6x6State,
   selectMoveWith5x5Transfer6x6,
 } from './multiBoardTransferEngine';
+import { INPUT_DIM_6X6, selectMoveNative6x6 } from './sixBySixBrain';
+
+// Gjenbrukt buffer for 6×6-hjerner (478 inntak), så hver trekkvalg slipper ny allokering
+const native6x6Input = new Float32Array(INPUT_DIM_6X6);
 
 export type GameBoardFormat = '5x5' | '6x6' | '8x8';
 
@@ -132,6 +136,12 @@ function endKindFromSelector8x8(reason: string | null): GameEndKind {
  * turneringen og av Duell-fanen. Stopper når partiet er avsluttet eller maxPlies er nådd.
  */
 export function playOneGame(o: PlayGameOptions): PlayGameResult {
+  if (
+    o.board !== '6x6' &&
+    (o.whiteNet.inputDim === INPUT_DIM_6X6 || o.blackNet.inputDim === INPUT_DIM_6X6)
+  ) {
+    throw new Error('En 6×6-hjerne kan bare spille på 6×6');
+  }
   const recordMoves = o.recordMoves !== false;
   const moves: TournamentMove5x5[] = [];
   let plies = 0;
@@ -147,13 +157,15 @@ export function playOneGame(o: PlayGameOptions): PlayGameResult {
     while (!state6.isTerminal && plies < o.maxPlies) {
       const moverTurn = state6.turn;
       const activeNet = moverTurn === 1 ? o.whiteNet : o.blackNet;
-      const sel = selectMoveWith5x5Transfer6x6(
-        state6,
-        activeNet,
-        o.rng,
-        o.tempInput,
-        o.tieBreakNoise
-      );
+      const sel = activeNet.inputDim === INPUT_DIM_6X6
+        ? selectMoveNative6x6(state6, activeNet, o.rng, native6x6Input, o.tieBreakNoise)
+        : selectMoveWith5x5Transfer6x6(
+            state6,
+            activeNet,
+            o.rng,
+            o.tempInput,
+            o.tieBreakNoise
+          );
       state6 = sel.nextState;
       plies++;
       lastCandidates = sel.allEvaluations.slice(0, 5);

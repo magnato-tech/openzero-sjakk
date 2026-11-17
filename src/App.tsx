@@ -50,6 +50,7 @@ import { CharacterBuilderModal } from './components/CharacterBuilderModal';
 import { CharacterStyleShowcaseModal } from './components/character/CharacterStyleShowcaseModal';
 import { ChessClockBar, SingleClockPill } from './components/ChessClockBar';
 import { NeuralTrainingLabView } from './components/NeuralTrainingLabView';
+import { SixBySixTrainingLabView } from './components/SixBySixTrainingLabView';
 import { TournamentView } from './components/TournamentView';
 import { LabBotsManagerView } from './components/LabBotsManagerView';
 import { AvaKonfigView } from './components/AvaKonfigView';
@@ -106,7 +107,8 @@ type ActiveView =
   | 'ava-config'
   | 'duel'
   | 'depth'
-  | 'export';
+  | 'export'
+  | 'sixbysix-lab';
 
 export default function App() {
   const [currentView, setCurrentView] = useState<ActiveView>(() => {
@@ -125,7 +127,8 @@ export default function App() {
           saved === 'ava-config' ||
           saved === 'duel' ||
           saved === 'depth' ||
-          saved === 'export')
+          saved === 'export' ||
+          saved === 'sixbysix-lab')
       ) {
         return saved;
       }
@@ -856,6 +859,19 @@ export default function App() {
 
             <button
               type="button"
+              onClick={() => setCurrentView('sixbysix-lab')}
+              className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold transition-all cursor-pointer ${
+                currentView === 'sixbysix-lab'
+                  ? 'bg-sky-400 text-slate-950 shadow-sm font-bold'
+                  : 'text-sky-300 hover:text-white bg-sky-500/10 border border-sky-500/20'
+              }`}
+            >
+              <Cpu className="w-3.5 h-3.5" />
+              <span>6×6 Treningslab</span>
+            </button>
+
+            <button
+              type="button"
               onClick={() => setCurrentView('lab-bots')}
               className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold transition-all cursor-pointer ${
                 currentView === 'lab-bots'
@@ -1044,6 +1060,16 @@ export default function App() {
             currentUser={currentUser}
             initialLevel={adminInitialLevel}
             onBackToPuzzles={() => setCurrentView('puzzles')}
+          />
+        )}
+
+        {/* VIEW 4C: 6×6 Treningslab (6M-botter utvidet fra 5×5) */}
+        {currentView === 'sixbysix-lab' && (
+          <SixBySixTrainingLabView
+            labTournamentBots={labTournamentBots}
+            onUpdateTournamentBots={(next) => setLabTournamentBots(next)}
+            onGoToLabBots={() => setCurrentView('lab-bots')}
+            onOpenTournament={() => setCurrentView('tournament')}
           />
         )}
 

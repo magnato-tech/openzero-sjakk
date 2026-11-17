@@ -10,6 +10,7 @@ import {
 } from './fiveByFiveEngine';
 import { MlpValueNetwork, AdamOptimizer, SerializedMlpWeights } from './mlpNetwork';
 import { SeededRandom } from './prng';
+import { createSixBySixNet } from './sixBySixBrain';
 import {
   FiveByFiveTrainingLab,
   FrozenGenerationModel,
@@ -56,6 +57,9 @@ export interface LabTournamentBot {
   searchDepth?: number; // D: antall ekstra halvtrekk botten ser frem. Mangler = 0 (D0)
   colorHex: string;
   createdAtIso: string;
+  brainFormat?: '5x5' | '6x6'; // Hvilket brett hjernen er laget for. Mangler = '5x5'
+  sixBySixSourceTag?: string; // mTag til 5×5-botten 6×6-rekken ble utvidet fra (f.eks. 'M26')
+  sixBySixParentId?: string; // id til 5×5-botten en 6M-startbot ble utvidet fra
   weights: SerializedMlpWeights;
 }
 
@@ -66,6 +70,7 @@ export const UNMEASURED_START_RATING = 100;
 
 /** Rating for en bot i en gitt brettstørrelse. null = ikke målt. 5x5 leses fra initialLabElo. */
 export function getBotFormatRating(bot: LabTournamentBot, fmt: RatingBoardFormat): number | null {
+  if (isSixBySixBrainBot(bot) && fmt !== '6x6') return null; // En 6×6-hjerne har bare rating på 6×6
   if (fmt === '5x5') {
     // D1-versjon uten turneringspartier: initialLabElo er bare startverdien, ikke en måling.
     if (getBotSearchDepth(bot) > 0 && getBotFormatGames(bot, '5x5') === 0) return null;
@@ -110,6 +115,14 @@ export function withBotFormatRating(
  * 6x6/7x7/8x8 lar vi være som de er (manglende = ikke målt).
  */
 export function normalizeBotFormatRatings(bot: LabTournamentBot): LabTournamentBot {
+  if (isSixBySixBrainBot(bot)) {
+    // 6×6-hjerner har ingen 5×5-rating å speile
+    return {
+      ...bot,
+      ratingByFormat: { ...(bot.ratingByFormat ?? {}) },
+      gamesByFormat: { ...(bot.gamesByFormat ?? {}) },
+    };
+  }
   const ratingByFormat = { ...(bot.ratingByFormat ?? {}) };
   if (typeof bot.initialLabElo === 'number') {
     ratingByFormat['5x5'] = bot.initialLabElo;
@@ -129,6 +142,75 @@ export function getBotSearchDepth(bot: Pick<LabTournamentBot, 'searchDepth'>): n
   const raw = Math.trunc(Number(bot.searchDepth ?? 0));
   if (!Number.isFinite(raw)) return 0;
   return Math.min(MAX_SEARCH_DEPTH, Math.max(0, raw));
+}
+
+/** Hvilket brett botens hjerne er laget for. Mangler brainFormat = '5x5'. */
+export function getBotBrainFormat(bot: Pick<LabTournamentBot, 'brainFormat'>): '5x5' | '6x6' {
+  return bot.brainFormat === '6x6' ? '6x6' : '5x5';
+}
+
+/** True for botter med 6×6-hjerne (478 inntak). */
+export function isSixBySixBrainBot(bot: Pick<LabTournamentBot, 'brainFormat'>): boolean {
+  return bot.brainFormat === '6x6';
+}
+
+/** Lager nettverket som hører til botens hjernetype og laster inn botens vekter. */
+export function createNetForBot(bot: Pick<LabTournamentBot, 'brainFormat' | 'weights'>): MlpValueNetwork {
+  if (isSixBySixBrainBot(bot)) {
+    return createSixBySixNet(bot.weights);
+  }
+  const net5 = new MlpValueNetwork();
+  net5.restoreWeights(bot.weights);
+  return net5;
+}
+
+/** Neste ledige indeks for 6M-botter: høyeste 6M-nummer + 1, eller 0 hvis ingen finnes. */
+export function getNextSixBySixIndex(bots: LabTournamentBot[]): number {
+  let highest = -1;
+  for (const b of bots) {
+    if (!isSixBySixBrainBot(b)) continue;
+    const m = /^6M(\d+)/.exec(b.mTag);
+    if (m) highest = Math.max(highest, Number(m[1]));
+  }
+  return highest + 1;
+}
+
+/** Lager en ny 6M-startbot fra vekter for 6×6-hjernen, utvidet fra en 5×5-bot. */
+export function buildSixBySixStartBot(
+  source: LabTournamentBot,
+  weights6: SerializedMlpWeights,
+  index: number
+): LabTournamentBot {
+  const net6 = createSixBySixNet(weights6);
+  return {
+    id: `lab_6M${index}`,
+    mTag: `6M${index}`,
+    generationIndex: index,
+    name: `6M${index} (fra ${source.mTag})`,
+    modelVersionId: `sixbysix_start_fra_${source.mTag}`,
+    source: 'lab_frozen_ref',
+    trainingGames: source.trainingGames,
+    decidedGames: source.decidedGames,
+    optimizerSteps: source.optimizerSteps,
+    trainingMs: source.trainingMs,
+    qualifyingWinRate: null,
+    defeatedRefId: null,
+    holdOutProbeScore: 0,
+    weightNormL2: net6.getWeightNormL2(),
+    weightsChecksum: net6.getWeightsChecksum(),
+    initialLabElo: UNMEASURED_START_RATING,
+    tournamentGamesPlayed: 0,
+    ratingByFormat: {},
+    gamesByFormat: {},
+    ratingUpdatedAtByFormat: {},
+    searchDepth: 0,
+    colorHex: getColorForGeneration(index),
+    createdAtIso: new Date().toISOString(),
+    weights: weights6,
+    brainFormat: '6x6',
+    sixBySixSourceTag: source.mTag,
+    sixBySixParentId: source.id,
+  };
 }
 
 /** Kort dybdemerke, f.eks. 'D0' eller 'D1'. */
@@ -862,12 +944,18 @@ export async function loadOrInitializeEightLabTournamentBots(): Promise<LabTourn
       for (const saved of savedBots) {
         if (
           !ckptIds.has(saved.id) &&
-          (saved.isTournamentTrainedVariant || saved.variantNumber || getBotSearchDepth(saved) > 0)
+          (saved.isTournamentTrainedVariant || saved.variantNumber || getBotSearchDepth(saved) > 0 || isSixBySixBrainBot(saved))
         ) {
           fromCkpt.push(saved);
         }
       }
-      fromCkpt.sort((a, b) => a.generationIndex - b.generationIndex);
+      // 6×6-hjernebotter sorteres etter alle 5×5-hjernebotter, deretter etter generasjon
+      fromCkpt.sort((a, b) => {
+        const groupA = isSixBySixBrainBot(a) ? 1 : 0;
+        const groupB = isSixBySixBrainBot(b) ? 1 : 0;
+        if (groupA !== groupB) return groupA - groupB;
+        return a.generationIndex - b.generationIndex;
+      });
     }
     const normalized = fromCkpt.map(normalizeBotFormatRatings);
     await saveTournamentBotsToIDB(normalized);

@@ -53,6 +53,8 @@ const LAYER_SPECS: { key: LayerStats['key']; label: string; offset: number; coun
 
 /** Statistikk per lag (W1, b1, W2, b2, W3, b3). */
 export function computeLayerStats(params: ArrayLike<number>): LayerStats[] {
+  // Lagene ligger på faste forskyvninger for 5×5-nettverket: andre lengder gir feil verdier
+  if (params.length !== TOTAL_PARAMS) return [];
   return LAYER_SPECS.map(({ key, label, offset, count }) => {
     let min = Infinity;
     let max = -Infinity;
@@ -115,6 +117,8 @@ export function isAllZero(params: ArrayLike<number>): boolean {
 
 /** Viktighet per inndata: sum av |W1| over alle 128 skjulte enheter. Lengde 335. */
 export function computeInputImportance(params: ArrayLike<number>): Float32Array {
+  // Tom (lengde 0) når vektene ikke er 5×5-hjernens; ellers ville offsetene peke feil
+  if (params.length !== TOTAL_PARAMS) return new Float32Array(0);
   const importance = new Float32Array(STATE_INPUT_DIM);
   for (let j = 0; j < HIDDEN_DIM_1; j++) {
     const rowBase = j * STATE_INPUT_DIM;

@@ -11,6 +11,7 @@ import {
   buildDepthVariantBot,
   RATING_BOARD_FORMATS,
   RatingBoardFormat,
+  isSixBySixBrainBot,
 } from '../neuralLab/labTournamentBots';
 import { loadLatestValidCheckpointFromIDB } from '../neuralLab/checkpointStore';
 import { LabBotDetailView } from './LabBotDetailView';
@@ -385,6 +386,11 @@ export const LabBotsManagerView: React.FC<LabBotsManagerViewProps> = ({
                   <td className="py-2.5 px-3">
                     <div className="font-bold text-white font-sans flex flex-wrap items-center gap-1.5">
                       <span>{bot.name}</span>
+                      {isSixBySixBrainBot(bot) && (
+                        <span className="px-1.5 py-0.5 rounded bg-sky-500/15 border border-sky-500/40 text-[10px] font-mono text-sky-300">
+                          6×6-hjerne
+                        </span>
+                      )}
                       {bot.isTournamentTrainedVariant && (
                         <span className="px-1.5 py-0.5 rounded bg-violet-500/20 border border-violet-400/40 text-[10px] font-mono text-violet-300">
                           Treningsvariant #{bot.variantNumber}
@@ -422,9 +428,13 @@ export const LabBotsManagerView: React.FC<LabBotsManagerViewProps> = ({
                     const games = getBotFormatGames(bot, fmt);
                     const provisional =
                       rating === null ? getProvisionalStartRating(bot, labBots, fmt) : null;
+                    // 6×6-hjerner har bare rating på 6×6
+                    const notApplicable = isSixBySixBrainBot(bot) && fmt !== '6x6';
                     return (
                       <td key={fmt} className="py-2.5 px-3">
-                        {rating === null ? (
+                        {notApplicable ? (
+                          <span className="text-slate-500">Ikke aktuell</span>
+                        ) : rating === null ? (
                           <>
                             <span className="text-slate-500">Ikke målt</span>
                             {games > 0 && (

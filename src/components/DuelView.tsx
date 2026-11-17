@@ -4,7 +4,13 @@ import { MlpValueNetwork } from '../neuralLab/mlpNetwork';
 import type { SerializedMlpWeights } from '../neuralLab/mlpNetwork';
 import { SeededRandom } from '../neuralLab/prng';
 import { INPUT_DIM } from '../neuralLab/fiveByFiveEngine';
-import { LabTournamentBot, getBotSearchDepth, formatBotDisplayTag } from '../neuralLab/labTournamentBots';
+import {
+  LabTournamentBot,
+  getBotSearchDepth,
+  getBotBrainFormat,
+  formatBotDisplayTag,
+} from '../neuralLab/labTournamentBots';
+import { createSixBySixNet } from '../neuralLab/sixBySixBrain';
 import { playOneGame, defaultMaxPliesFor } from '../neuralLab/matchRunner';
 import type { GameBoardFormat, GameEndKind } from '../neuralLab/matchRunner';
 import { BotProfile } from '../types/bot';
@@ -25,6 +31,7 @@ export interface Participant {
   isKids: boolean;
   weights: SerializedMlpWeights;
   searchDepth: number; // native søkedybde (kun lab-botter); barnebotter er alltid D0
+  brainFormat: '5x5' | '6x6'; // hvilket brett hjernen er laget for; barnebotter er '5x5'
 }
 
 interface GameRec {
@@ -168,6 +175,7 @@ export const DuelView: React.FC<DuelViewProps> = ({ labBots, userBots }) => {
       isKids: false,
       weights: b.weights,
       searchDepth: getBotSearchDepth(b),
+      brainFormat: getBotBrainFormat(b),
     }));
     if (labSorted.length > 0) {
       // Barnebotter har ingen hjerne: nullvekter, D0 (samme som turneringen)
@@ -180,6 +188,7 @@ export const DuelView: React.FC<DuelViewProps> = ({ labBots, userBots }) => {
           isKids: true,
           weights: zero,
           searchDepth: 0,
+          brainFormat: '5x5',
         });
       }
     }
@@ -189,12 +198,22 @@ export const DuelView: React.FC<DuelViewProps> = ({ labBots, userBots }) => {
   const netByKey = useMemo(() => {
     const map = new Map<string, MlpValueNetwork>();
     for (const p of participants) {
+      if (p.brainFormat === '6x6') {
+        map.set(p.key, createSixBySixNet(p.weights));
+        continue;
+      }
       const net = new MlpValueNetwork();
       net.restoreWeights(p.weights);
       map.set(p.key, net);
     }
     return map;
   }, [participants]);
+
+  // «Meg mot bot» har bare 5×5 og 8×8, så 6×6-hjerner sendes ikke dit
+  const humanParticipants = useMemo<Participant[]>(
+    () => participants.filter((p) => p.brainFormat !== '6x6'),
+    [participants]
+  );
 
   const defaultAKey = labSorted[0] ? `lab:${labSorted[0].id}` : participants[0]?.key ?? '';
   const defaultBKey = labSorted[labSorted.length - 1]
@@ -241,9 +260,12 @@ export const DuelView: React.FC<DuelViewProps> = ({ labBots, userBots }) => {
     return () => window.clearInterval(h);
   }, [running]);
 
-  // D1 finnes ikke på 6×6. Der vises bare D0-botter og barnebotter.
+  // D1 finnes ikke på 6×6. Der vises bare D0-botter og barnebotter, pluss 6×6-hjerner.
+  // 6×6-hjerner vises bare på 6×6.
   const availableParticipants: Participant[] =
-    board !== '6x6' ? participants : participants.filter((p) => p.isKids || p.searchDepth === 0);
+    board !== '6x6'
+      ? participants.filter((p) => p.brainFormat !== '6x6')
+      : participants.filter((p) => p.isKids || p.searchDepth === 0 || p.brainFormat === '6x6');
   const pickAvailable = (key: string | null): Participant | undefined =>
     availableParticipants.find((p) => p.key === key) ??
     (key ? availableParticipants.find((p) => p.key === key.replace(/__D\d+$/, '')) : undefined);
@@ -464,7 +486,7 @@ export const DuelView: React.FC<DuelViewProps> = ({ labBots, userBots }) => {
       {modeSwitch}
 
       {mode === 'meg-mot-bot' ? (
-        <HumanVsBotView participants={participants} netByKey={netByKey} />
+        <HumanVsBotView participants={humanParticipants} netByKey={netByKey} />
       ) : (
         <>
       {labBots.length === 0 && (

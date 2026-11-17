@@ -6,6 +6,7 @@ import {
   getBotFormatGames,
   getBotFormatRating,
   getBotSearchDepth,
+  isSixBySixBrainBot,
 } from './labTournamentBots';
 import { getRegisteredRating } from './brainInspection';
 import { buildDepthComparisonRows } from './depthComparison';
@@ -46,6 +47,7 @@ export function computeAverageStepPerVersion(
   const points: { x: number; y: number }[] = [];
   for (const bot of bots) {
     if (getBotSearchDepth(bot) !== 0) continue;
+    if (isSixBySixBrainBot(bot)) continue; // generationIndex er ikke sammenlignbar med 5×5-versjonene
     const r = getRegisteredRating(bot, fmt);
     if (r === null) continue;
     points.push({ x: bot.generationIndex, y: r });
@@ -175,6 +177,25 @@ function provisionalFor(
       rating: Math.round(baseRating + gain.gain * depth),
       explanation: `${baseTag} (${baseRating}) + ${Math.round(gain.gain)} per D (snitt av ${gain.basisCount} målte par)`,
     };
+  }
+
+  // 6×6-hjerne uten egen slåtte-referanse: bygges på 5×5-botten den ble utvidet fra.
+  if (isSixBySixBrainBot(bot) && ctx.fmt === '6x6' && !bot.defeatedRefId) {
+    const source =
+      ctx.allBots.find((b) => b.id === bot.sixBySixParentId) ??
+      ctx.allBots.find(
+        (b) =>
+          b.mTag === bot.sixBySixSourceTag &&
+          getBotSearchDepth(b) === 0 &&
+          !isSixBySixBrainBot(b)
+      );
+    if (source && source.id !== bot.id) {
+      const sourceRating = effectiveRating(source, ctx, guard, nextVisited);
+      return {
+        rating: Math.round(sourceRating),
+        explanation: `Utvidet fra ${source.mTag} (${sourceRating})`,
+      };
+    }
   }
 
   // D0 som har slått en tidligere versjon: den versjonens rating + økning per versjon.

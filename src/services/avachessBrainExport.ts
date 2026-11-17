@@ -3,6 +3,7 @@ import {
   getBotFormatRating,
   getBotFormatGames,
   getBotSearchDepth,
+  isSixBySixBrainBot,
 } from '../neuralLab/labTournamentBots';
 import { TOTAL_PARAMS } from '../neuralLab/mlpNetwork';
 import {
@@ -46,6 +47,10 @@ export function planShelf(bots: LabTournamentBot[], options: ShelfPlanOptions): 
   const bySlot = new Map<number, ShelfCandidate[]>();
 
   for (const bot of bots) {
+    if (isSixBySixBrainBot(bot)) {
+      excluded.push({ bot, reason: '6×6-hjerne kan ikke eksporteres ennå' });
+      continue;
+    }
     const depth = getBotSearchDepth(bot);
     if (depth !== options.depth) {
       // Kontrakten v2: D1 sendes først når AvaChess har bekreftet at de støtter D1.

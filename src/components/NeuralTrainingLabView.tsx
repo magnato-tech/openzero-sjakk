@@ -88,6 +88,7 @@ import {
   loadSavedSelectedTournamentBotIds,
   saveSelectedTournamentBotIds,
   getBotSearchDepth,
+  isSixBySixBrainBot,
 } from '../neuralLab/labTournamentBots';
 import { LiveMetricDashboard } from './LiveMetricDashboard';
 
@@ -1157,8 +1158,9 @@ export const NeuralTrainingLabView: React.FC<NeuralTrainingLabViewProps> = ({
   const isRunning = status === 'running';
 
   // Bots sorted by calibrated tournament/profile rating (highest first) for selecting Candidate & Frozen Reference
+  // 6×6-hjerner trenes ikke i 5×5-laben, så de tas ikke med som startbot, motstander eller kandidatkilde
   const botsSortedByRatingDesc = useMemo(
-    () => buildSortedBotPool(lab, labTournamentBots),
+    () => buildSortedBotPool(lab, labTournamentBots).filter((b) => !isSixBySixBrainBot(b)),
     [labTournamentBots, lab, uiTick]
   );
 

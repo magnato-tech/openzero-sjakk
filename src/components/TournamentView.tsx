@@ -38,6 +38,8 @@ import {
   getBotFormatGames,
   withBotFormatRating,
   formatBotDisplayTag,
+  isSixBySixBrainBot,
+  createNetForBot,
 } from '../neuralLab/labTournamentBots';
 import { getTournamentStartRating } from '../neuralLab/provisionalRating';
 import {
@@ -322,8 +324,12 @@ export const TournamentView: React.FC<TournamentViewProps> = ({
 
   // Support 2 to 32 participant bots (GenM bots + selected Mine botter bots)
   // D1 spiller foreløpig ikke på 6×6: der er D1-botter ikke med i partiene.
+  // 6×6-hjerner spiller bare på 6×6 og bare på D0.
   const isPlayableInFormat = useCallback(
-    (b: ExtendedTournamentParticipant) => boardFormat !== '6x6' || getBotSearchDepth(b) === 0,
+    (b: ExtendedTournamentParticipant) => {
+      if (isSixBySixBrainBot(b)) return boardFormat === '6x6' && getBotSearchDepth(b) === 0;
+      return boardFormat !== '6x6' || getBotSearchDepth(b) === 0;
+    },
     [boardFormat]
   );
 
@@ -437,9 +443,7 @@ export const TournamentView: React.FC<TournamentViewProps> = ({
   const netById = useMemo(() => {
     const map = new Map<string, MlpValueNetwork>();
     for (const bot of allAvailableBots) {
-      const net = new MlpValueNetwork();
-      net.restoreWeights(bot.weights);
-      map.set(bot.id, net);
+      map.set(bot.id, createNetForBot(bot));
     }
     return map;
   }, [allAvailableBots]);
@@ -1584,6 +1588,9 @@ export const TournamentView: React.FC<TournamentViewProps> = ({
         </div>
         {boardFormat === '6x6' && allAvailableBots.some((b) => getBotSearchDepth(b) > 0) && (
           <p className="text-[11px] text-slate-500">D1 spiller foreløpig ikke på 6×6.</p>
+        )}
+        {boardFormat !== '6x6' && allAvailableBots.some((b) => isSixBySixBrainBot(b)) && (
+          <p className="text-[11px] text-slate-500">Spiller bare på 6×6</p>
         )}
           </section>
 
