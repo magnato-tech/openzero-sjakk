@@ -25,6 +25,7 @@ import {
   Layers,
   SlidersHorizontal,
   Lightbulb,
+  Download,
 } from 'lucide-react';
 import { onAuthStateChanged, User as FirebaseUser } from 'firebase/auth';
 import { auth } from './firebase';
@@ -52,6 +53,7 @@ import { NeuralTrainingLabView } from './components/NeuralTrainingLabView';
 import { TournamentView } from './components/TournamentView';
 import { LabBotsManagerView } from './components/LabBotsManagerView';
 import { AvaKonfigView } from './components/AvaKonfigView';
+import { ExportView } from './components/ExportView';
 import { DuelView } from './components/DuelView';
 import { DepthComparisonView } from './components/DepthComparisonView';
 import {
@@ -103,7 +105,8 @@ type ActiveView =
   | 'tournament'
   | 'ava-config'
   | 'duel'
-  | 'depth';
+  | 'depth'
+  | 'export';
 
 export default function App() {
   const [currentView, setCurrentView] = useState<ActiveView>(() => {
@@ -121,7 +124,8 @@ export default function App() {
           saved === 'tournament' ||
           saved === 'ava-config' ||
           saved === 'duel' ||
-          saved === 'depth')
+          saved === 'depth' ||
+          saved === 'export')
       ) {
         return saved;
       }
@@ -925,6 +929,19 @@ export default function App() {
               <SlidersHorizontal className="w-3.5 h-3.5" />
               <span>AvaKonfig</span>
             </button>
+
+            <button
+              type="button"
+              onClick={() => setCurrentView('export')}
+              className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold transition-all cursor-pointer ${
+                currentView === 'export'
+                  ? 'bg-amber-400 text-slate-950 shadow-sm font-bold'
+                  : 'text-slate-300 hover:text-white'
+              }`}
+            >
+              <Download className="w-3.5 h-3.5" />
+              <span>Eksport</span>
+            </button>
           </nav>
 
           {/* Quick Actions & Status */}
@@ -1107,8 +1124,11 @@ export default function App() {
 
         {/* VIEW 4E: AvaKonfig (barnebotter og eksport av hjernebiblioteket) */}
         {currentView === 'ava-config' && (
-          <AvaKonfigView userBots={bots} labBots={labTournamentBots} />
+          <AvaKonfigView userBots={bots} onGoToExport={() => setCurrentView('export')} />
         )}
+
+        {/* VIEW 4H: Eksport til AvaChess (brett, krav til rating, ratingstige og nedlasting) */}
+        {currentView === 'export' && <ExportView labBots={labTournamentBots} />}
 
         {/* VIEW 5: Sjakkbrett & Hovedspill */}
         {currentView === 'game' && (

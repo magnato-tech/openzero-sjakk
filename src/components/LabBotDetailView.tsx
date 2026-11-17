@@ -1,5 +1,6 @@
 import React from 'react';
-import { Brain } from 'lucide-react';
+import { Brain, Download } from 'lucide-react';
+import { buildSingleBrainFile, downloadTextFile } from '../services/avachessBrainExport';
 import {
   LabTournamentBot,
   RATING_BOARD_FORMATS,
@@ -496,6 +497,78 @@ const StartPosition: React.FC<{ value: number | null }> = ({ value }) => {
   );
 };
 
+// ---------- Eksport av denne hjernen (seksjon 2) ----------
+
+const ExportBrainCard: React.FC<{ bot: LabTournamentBot }> = ({ bot }) => {
+  const [busy, setBusy] = React.useState(false);
+  const [message, setMessage] = React.useState<{ ok: boolean; lines: string[] } | null>(null);
+
+  let blocked: string | null = null;
+  if (getBotSearchDepth(bot) > 0) {
+    blocked = 'D1 eksporteres når AvaChess støtter D1';
+  } else if (getRegisteredRating(bot, '5x5') === null) {
+    blocked = `Krever minst ${MIN_RATING_GAMES} ratingpartier på 5×5`;
+  }
+
+  const handleExport = async () => {
+    setBusy(true);
+    setMessage(null);
+    try {
+      const result = await buildSingleBrainFile(bot);
+      if (result.errors.length > 0) {
+        setMessage({ ok: false, lines: result.errors });
+        return;
+      }
+      downloadTextFile(result.filename, result.text);
+      setMessage({ ok: true, lines: [`Lastet ned ${result.filename}. Alle kontroller bestått.`] });
+    } catch (e) {
+      setMessage({
+        ok: false,
+        lines: [`Uventet feil under eksport: ${e instanceof Error ? e.message : String(e)}`],
+      });
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <div className="flex flex-col gap-2">
+      <div className="flex flex-col sm:flex-row sm:items-center gap-3">
+        <button
+          type="button"
+          onClick={handleExport}
+          disabled={!!blocked || busy}
+          className={`px-4 py-2 rounded-xl text-xs sm:text-sm font-bold flex items-center justify-center gap-2 transition-colors ${
+            !blocked && !busy
+              ? 'bg-amber-400 hover:bg-amber-300 text-slate-950 cursor-pointer'
+              : 'bg-slate-800 text-slate-500 cursor-not-allowed'
+          }`}
+        >
+          <Download className="w-4 h-4" />
+          <span>{busy ? 'Lager fil …' : 'Eksporter denne hjernen'}</span>
+        </button>
+        {blocked && <span className="text-xs text-slate-500">{blocked}</span>}
+      </div>
+      {message && (
+        <div
+          className={`rounded-xl border p-3 text-xs ${
+            message.ok
+              ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-300'
+              : 'border-red-500/40 bg-red-500/10 text-red-300'
+          }`}
+        >
+          {!message.ok && <p className="font-bold mb-1">Filen ble ikke lastet ned. Kontrollene feilet:</p>}
+          <ul className="list-disc pl-5 flex flex-col gap-0.5">
+            {message.lines.map((line, i) => (
+              <li key={i}>{line}</li>
+            ))}
+          </ul>
+        </div>
+      )}
+    </div>
+  );
+};
+
 // ---------- Hovedkomponent ----------
 
 export const LabBotDetailView: React.FC<LabBotDetailViewProps> = ({
@@ -650,6 +723,7 @@ export const LabBotDetailView: React.FC<LabBotDetailViewProps> = ({
             <RatingCard key={fmt} bot={bot} fmt={fmt} allBots={allBots ?? [bot]} />
           ))}
         </div>
+        <ExportBrainCard key={bot.id} bot={bot} />
         <p className="text-xs text-slate-500 italic leading-relaxed">
           Ingen rating er bekreftet ennå etter de nye ratingreglene (fryste botter, barnebotter fast på
           100). Hver brettstørrelse har sin egen skala.

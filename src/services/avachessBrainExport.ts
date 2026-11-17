@@ -9,7 +9,6 @@ import {
   shelfSlotForRating,
   ratingStatusFor,
   evaluateStartPosition,
-  getRegisteredRating,
   MIN_RATING_GAMES,
 } from '../neuralLab/brainInspection';
 import type { RatingStatus } from '../neuralLab/brainInspection';
@@ -32,25 +31,40 @@ export interface ShelfPlan {
   excluded: { bot: LabTournamentBot; reason: string }[];
 }
 
-/** Deler botter inn i ratingplasser for 5x5. Plass 100 er alltid hjernen uten vekter. */
-export function planShelf5x5(bots: LabTournamentBot[]): ShelfPlan {
+export interface ShelfPlanOptions {
+  board: '5x5';
+  /** Minste antall ratingpartier før en bot får plass. */
+  minGames: number;
+  /** Søkedybde som eksporteres. Bare D0 støttes nå. */
+  depth: 0;
+}
+
+/** Deler botter inn i ratingplasser. Plass 100 er alltid hjernen uten vekter og legges ikke her. */
+export function planShelf(bots: LabTournamentBot[], options: ShelfPlanOptions): ShelfPlan {
+  const { minGames } = options;
   const excluded: ShelfPlan['excluded'] = [];
   const bySlot = new Map<number, ShelfCandidate[]>();
 
   for (const bot of bots) {
-    if (getBotSearchDepth(bot) > 0) {
+    const depth = getBotSearchDepth(bot);
+    if (depth !== options.depth) {
       // Kontrakten v2: D1 sendes først når AvaChess har bekreftet at de støtter D1.
-      excluded.push({ bot, reason: 'D1 sendes ikke før AvaChess støtter D1' });
+      excluded.push({
+        bot,
+        reason:
+          depth > options.depth
+            ? 'D1 sendes ikke før AvaChess støtter D1'
+            : `Dybde D${depth} er ikke valgt`,
+      });
       continue;
     }
-    const rawRating = getBotFormatRating(bot, '5x5');
-    if (rawRating === null) {
+    const rating = getBotFormatRating(bot, options.board);
+    if (rating === null) {
       excluded.push({ bot, reason: 'Ikke målt på 5×5' });
       continue;
     }
-    const rating = getRegisteredRating(bot, '5x5');
-    if (rating === null) {
-      excluded.push({ bot, reason: `Under ${MIN_RATING_GAMES} ratingpartier på 5×5` });
+    if (getBotFormatGames(bot, options.board) < minGames) {
+      excluded.push({ bot, reason: `Under ${minGames} ratingpartier på 5×5` });
       continue;
     }
     if (bot.weights?.params?.length !== TOTAL_PARAMS) {
@@ -87,6 +101,11 @@ export function planShelf5x5(bots: LabTournamentBot[]): ShelfPlan {
     });
 
   return { slot100: 'zero', groups, excluded };
+}
+
+/** Deler botter inn i ratingplasser for 5x5 (D0, minst MIN_RATING_GAMES partier). */
+export function planShelf5x5(bots: LabTournamentBot[]): ShelfPlan {
+  return planShelf(bots, { board: '5x5', minGames: MIN_RATING_GAMES, depth: 0 });
 }
 
 /* ------------------------------------------------------------------ */
@@ -293,4 +312,137 @@ export function downloadTextFile(filename: string, text: string): void {
   a.click();
   document.body.removeChild(a);
   URL.revokeObjectURL(url);
+}
+
+/** Dato i lokal tid som YYYY-MM-DD. */
+export function localDateString(): string {
+  const d = new Date();
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+}
+
+/** Én hjerne på sin plass (D0, minst MIN_RATING_GAMES partier på 5×5). */
+export async function buildSingleBrainFile(
+  bot: LabTournamentBot
+): Promise<{ text: string; filename: string; errors: string[] }> {
+  const plan = planShelf([bot], { board: '5x5', minGames: MIN_RATING_GAMES, depth: 0 });
+  const group = plan.groups[0];
+  if (!group) {
+    return {
+      text: '',
+      filename: '',
+      errors: [plan.excluded[0]?.reason ?? 'Botten kan ikke eksporteres.'],
+    };
+  }
+  const cand = group.candidates[0];
+  const result = await buildShelfFile5x5([
+    {
+      rating: group.slot,
+      params: cand.bot.weights.params,
+      label: `${cand.bot.mTag} (plass ${group.slot})`,
+    },
+  ]);
+  const filename = `openzero-brain-5x5-${group.slot}-${cand.bot.mTag}-${localDateString()}.jsonl`;
+  return { text: result.text, filename, errors: result.errors };
+}
+
+/** SHA-256 for vektene til en hjerne, slik den står i pakken. */
+export async function slotSha256(params: ArrayLike<number>): Promise<string> {
+  return sha256Hex(encodeParamsF32Base64(params).bytes);
+}
+
+/** Leser plass og SHA-256 fra en ferdig JSONL-fil (samme tall som ble kontrollert). */
+export function slotShaFromFileText(text: string): Map<number, string> {
+  const out = new Map<number, string>();
+  for (const line of text.split('\n')) {
+    if (!line.trim()) continue;
+    const pkg = JSON.parse(line) as BrainPackageV1;
+    out.set(pkg.rating, pkg.network.sha256);
+  }
+  return out;
+}
+
+/* ------------------------------------------------------------------ */
+/* Eksporthistorikk (lokalt i nettleseren)                             */
+/* ------------------------------------------------------------------ */
+
+export const EXPORT_HISTORY_KEY = 'openzero_export_history_v1';
+const EXPORT_HISTORY_MAX = 20;
+
+export interface ExportHistorySlot {
+  slot: number;
+  botId: string;
+  sha256: string;
+}
+
+export interface ExportHistoryEntry {
+  atIso: string;
+  board: '5x5';
+  kind: 'prove' | 'endelig';
+  minGames: number;
+  slots: ExportHistorySlot[];
+}
+
+/** Eksporthistorikk, nyeste først. Ved lesefeil returneres tom liste. */
+export function loadExportHistory(): ExportHistoryEntry[] {
+  try {
+    const raw = localStorage.getItem(EXPORT_HISTORY_KEY);
+    if (!raw) return [];
+    const parsed: unknown = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter(
+      (e): e is ExportHistoryEntry =>
+        !!e && typeof e === 'object' && typeof (e as ExportHistoryEntry).atIso === 'string' &&
+        Array.isArray((e as ExportHistoryEntry).slots)
+    );
+  } catch {
+    return [];
+  }
+}
+
+/** Legger til en eksport først i historikken. Lagring kan være blokkert; da hoppes den over. */
+export function appendExportHistory(entry: ExportHistoryEntry): void {
+  try {
+    const next = [entry, ...loadExportHistory()].slice(0, EXPORT_HISTORY_MAX);
+    localStorage.setItem(EXPORT_HISTORY_KEY, JSON.stringify(next));
+  } catch {
+    // ignorer: filen er allerede lastet ned
+  }
+}
+
+export interface ExportSlotInput {
+  slot: number;
+  botId: string;
+  sha256: string;
+}
+
+export type SlotChangeStatus = 'ny' | 'endret' | 'uendret';
+
+export interface ExportDiff {
+  /** Finnes det en tidligere eksport for brettet. */
+  hasPrevious: boolean;
+  statusBySlot: Record<number, SlotChangeStatus>;
+  /** Plasser som var med i forrige eksport, men ikke er med nå. */
+  removed: ExportHistorySlot[];
+}
+
+/** Sammenligner dagens plasser med siste eksport for samme brett. */
+export function diffAgainstLastExport(
+  currentSlots: ExportSlotInput[],
+  history: ExportHistoryEntry[] = loadExportHistory(),
+  board: '5x5' = '5x5'
+): ExportDiff {
+  const last = history.find((e) => e.board === board);
+  const lastBySlot = new Map((last?.slots ?? []).map((s) => [s.slot, s] as const));
+  const statusBySlot: Record<number, SlotChangeStatus> = {};
+  for (const s of currentSlots) {
+    const prev = lastBySlot.get(s.slot);
+    if (!prev) statusBySlot[s.slot] = 'ny';
+    else
+      statusBySlot[s.slot] =
+        prev.botId === s.botId && prev.sha256 === s.sha256 ? 'uendret' : 'endret';
+  }
+  const nowSlots = new Set(currentSlots.map((s) => s.slot));
+  const removed = (last?.slots ?? []).filter((s) => !nowSlots.has(s.slot));
+  return { hasPrevious: !!last, statusBySlot, removed };
 }
