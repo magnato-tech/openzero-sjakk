@@ -64,6 +64,7 @@ export type { TournamentMove5x5 } from '../neuralLab/matchRunner';
 import { BotProfile } from '../types/bot';
 import { AVA_BOT_RATING, createZeroWeightsLike } from '../services/avaBots';
 import { BotAvatar } from './BotAvatar';
+import { TournamentBotTable } from './TournamentBotTable';
 import { soundEffects } from '../audio/soundFx';
 import { db } from '../firebase';
 import { doc, setDoc } from 'firebase/firestore';
@@ -1539,6 +1540,7 @@ export const TournamentView: React.FC<TournamentViewProps> = ({
           </div>
 
           <div className="flex flex-wrap items-center gap-1.5">
+            <span className="text-[11px] text-slate-400">Hurtigvalg:</span>
             <button
               type="button"
               onClick={() => applyParticipantIds([...DEFAULT_16_TOURNAMENT_BOT_IDS])}
@@ -1577,70 +1579,14 @@ export const TournamentView: React.FC<TournamentViewProps> = ({
           </div>
         </div>
 
-        {/* Alle botter (M0 .. M22 + Mine botter) */}
-        <div className="flex flex-wrap items-center gap-1.5">
-          {allAvailableBots.map((bot) => {
-            const isSelected = participantBots.some((p) => p.id === bot.id);
-            // D1 kan bare velges på 5×5 foreløpig
-            const isDisabled = !isSelected && !isPlayableInFormat(bot);
-            return (
-              <button
-                key={bot.id}
-                type="button"
-                disabled={isDisabled}
-                onClick={() => {
-                  if (isDisabled) return;
-                  const currentIds = participantBots.map((p) => p.id);
-                  if (currentIds.includes(bot.id)) {
-                    if (currentIds.length <= 2) return;
-                    applyParticipantIds(currentIds.filter((id) => id !== bot.id));
-                  } else {
-                    applyParticipantIds(
-                      currentIds.length >= MAX_TOURNAMENT_BOTS
-                        ? [...currentIds.slice(1), bot.id]
-                        : [...currentIds, bot.id]
-                    );
-                  }
-                }}
-                className={`px-2.5 py-1 rounded-lg border text-xs font-mono tabular-nums flex items-center gap-1.5 transition ${
-                  isDisabled ? 'opacity-40 cursor-not-allowed' : 'cursor-pointer'
-                } ${
-                  isSelected
-                    ? bot.isUserBot
-                      ? 'bg-purple-400 text-slate-950 border-purple-300 font-bold shadow'
-                      : 'bg-amber-400 text-slate-950 border-amber-300 font-bold shadow'
-                    : bot.isUserBot
-                    ? 'bg-purple-950/40 hover:bg-purple-900/50 border-purple-500/40 text-purple-200'
-                    : 'bg-slate-950/90 hover:bg-slate-800 border-slate-800 text-slate-300'
-                }`}
-                title={`${bot.name} · ${formatRatingDisplay(bot, boardFormat)} Rating ${
-                  bot.isUserBot ? `(Mine botter · Hjerne: ${bot.attachedBrainMTag || 'M0'})` : `(${bot.optimizerSteps} Adam-steg)`
-                }`}
-              >
-                <span
-                  className="w-2 h-2 rounded-full shrink-0"
-                  style={{
-                    backgroundColor: isSelected ? '#0f172a' : bot.colorHex,
-                  }}
-                />
-                <span>{bot.isUserBot ? `★ ${bot.name}` : formatBotDisplayTag(bot)}</span>
-                <span
-                  className={`text-[10px] ${
-                    isSelected ? 'text-slate-900 font-bold' : 'text-slate-500'
-                  }`}
-                >
-                  {formatRatingDisplay(bot, boardFormat)}
-                </span>
-                {boardFormat === '8x8' && isSixBySixBrainBot(bot) && (
-                  <span className={`text-[10px] ${isSelected ? 'text-slate-900' : 'text-sky-300'}`}>
-                    {bot.mTag} · spiller 8×8 utvidet
-                  </span>
-                )}
-                {isSelected && <span className="text-[10px]">✓</span>}
-              </button>
-            );
-          })}
-        </div>
+        {/* Alle botter (M0 .. M22 + Mine botter): tabell med filter, sortering og utvalg */}
+        <TournamentBotTable
+          allAvailableBots={allAvailableBots}
+          participantBots={participantBots}
+          boardFormat={boardFormat}
+          isPlayableInFormat={isPlayableInFormat}
+          onChangeSelection={applyParticipantIds}
+        />
         {boardFormat === '6x6' && allAvailableBots.some((b) => getBotSearchDepth(b) > 0) && (
           <p className="text-[11px] text-slate-500">D1 spiller foreløpig ikke på 6×6.</p>
         )}

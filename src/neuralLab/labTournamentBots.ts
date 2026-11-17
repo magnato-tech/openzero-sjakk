@@ -167,6 +167,22 @@ export function getBotBrainFormat(bot: Pick<LabTournamentBot, 'brainFormat'>): '
   return '5x5';
 }
 
+/** Hjernetagger: 5M = 5×5, 6M = 6×6, 8M = 8×8. */
+export type BrainTag = '5M' | '6M' | '8M';
+/** Dybdetagger: D0 = bare eget trekk, D1 = ett svar fremover. */
+export type DepthTag = 'D0' | 'D1';
+
+/** Regner ut taggene for en bot fra det den allerede har. Lagres ikke på botene. */
+export function getBotTags(bot: Pick<LabTournamentBot, 'brainFormat' | 'searchDepth'>): {
+  brain: BrainTag;
+  depth: DepthTag;
+} {
+  const fmt = getBotBrainFormat(bot);
+  const brain: BrainTag = fmt === '6x6' ? '6M' : fmt === '8x8' ? '8M' : '5M';
+  const depth: DepthTag = getBotSearchDepth(bot) >= 1 ? 'D1' : 'D0';
+  return { brain, depth };
+}
+
 /** True for botter med 6×6-hjerne (478 inntak). */
 export function isSixBySixBrainBot(bot: Pick<LabTournamentBot, 'brainFormat'>): boolean {
   return bot.brainFormat === '6x6';

@@ -12,7 +12,9 @@ import {
   RATING_BOARD_FORMATS,
   RatingBoardFormat,
   getBotBrainFormat,
-  getBotSearchDepth,
+  getBotTags,
+  BrainTag,
+  DepthTag,
   isRatingApplicable,
 } from '../neuralLab/labTournamentBots';
 import { loadLatestValidCheckpointFromIDB } from '../neuralLab/checkpointStore';
@@ -56,11 +58,6 @@ const FORMAT_LABEL: Record<RatingBoardFormat, string> = {
   '8x8': '8×8',
 };
 
-/** Hjernetagger: 5M = 5×5, 6M = 6×6, 8M = 8×8. */
-type BrainTag = '5M' | '6M' | '8M';
-/** Dybdetagger: D0 = bare eget trekk, D1 = ett svar fremover. */
-type DepthTag = 'D0' | 'D1';
-
 const BRAIN_TAGS: BrainTag[] = ['5M', '6M', '8M'];
 const DEPTH_TAGS: DepthTag[] = ['D0', 'D1'];
 
@@ -72,14 +69,6 @@ interface TagFilter {
 
 const TAG_FILTER_EMPTY: TagFilter = { brain: [], depth: [] };
 const TAG_FILTER_STORAGE_KEY = 'openzero_labbots_tag_filter_v1';
-
-/** Regner ut taggene for en bot fra det den allerede har. Lagres ikke på botene. */
-function getBotTags(bot: LabTournamentBot): { brain: BrainTag; depth: DepthTag } {
-  const fmt = getBotBrainFormat(bot);
-  const brain: BrainTag = fmt === '6x6' ? '6M' : fmt === '8x8' ? '8M' : '5M';
-  const depth: DepthTag = getBotSearchDepth(bot) >= 1 ? 'D1' : 'D0';
-  return { brain, depth };
-}
 
 /** Leser lagret filtervalg. Tåler manglende localStorage og ugyldig innhold. */
 function readTagFilter(): TagFilter {
