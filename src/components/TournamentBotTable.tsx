@@ -15,6 +15,7 @@ import {
 } from '../neuralLab/labTournamentBots';
 import type { TournamentBoardFormat } from '../neuralLab/multiBoardTransferEngine';
 import { AVA_BOT_RATING } from '../services/avaBots';
+import { displayBotName } from '../neuralLab/botDisplayName';
 
 const MIN_TOURNAMENT_BOTS = 2;
 const FILTER_STORAGE_KEY = 'openzero_tournament_botfilter_v1';
@@ -658,7 +659,7 @@ export const TournamentBotTable: React.FC<TournamentBotTableProps> = ({
                 return (
                   <tr
                     key={bot.id}
-                    title={bot.name}
+                    title={displayBotName(bot.name)}
                     onClick={() => {
                       if (clickable) toggleBot(bot);
                     }}
@@ -686,7 +687,7 @@ export const TournamentBotTable: React.FC<TournamentBotTableProps> = ({
                         <span
                           className={`font-bold font-sans ${bot.isUserBot ? 'text-purple-200' : 'text-white'}`}
                         >
-                          {bot.isUserBot ? `★ ${bot.name}` : formatBotDisplayTag(bot)}
+                          {bot.isUserBot ? `★ ${displayBotName(bot.name)}` : formatBotDisplayTag(bot)}
                         </span>
                         <span
                           className={`px-1.5 py-0.5 rounded border text-[10px] font-bold ${

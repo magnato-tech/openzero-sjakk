@@ -274,6 +274,228 @@ export function selectMoveNative8x8(
   };
 }
 
+/**
+ * Verdien for botten etter at motstanderen har svart (D1 på 8×8, 842-hjerne).
+ *
+ * Kalles når `chess` står i stillingen etter botens trekk (motstanderen er i trekk).
+ * For hvert lovlig svar r:
+ * - Svaret gir matt mot botten: -1. Annen slutt (remis): 0.
+ * - Ellers vurderes stillingen med 842-nettet. Etter svaret er botten i trekk, og nettet gir
+ *   verdi for den som er i trekk, så verdien er allerede sett fra botens side. (D0 negerer
+ *   fordi nettet vurderes når motstanderen er i trekk.)
+ * Returnerer det svaret som er dårligst for botten (minimum).
+ *
+ * Lar `chess` stå uendret etter kallet. Repetisjonsmappen leses bare.
+ */
+function worstReplyValueNative8x8(
+  chess: Chess,
+  net: MlpValueNetwork,
+  tempInput: Float32Array,
+  repetitionCounts: Map<string, number>
+): number {
+  const replies = chess.moves({ verbose: true });
+  if (replies.length === 0) {
+    return 0.0;
+  }
+
+  let worst = Infinity;
+  for (const r of replies) {
+    chess.move(r);
+    let value: number;
+
+    if (chess.isCheckmate()) {
+      // Motstanderen gir matt: botten er i trekk og er matt.
+      value = -1.0;
+    } else if (chess.isGameOver()) {
+      value = 0.0;
+    } else {
+      encodeState8x8ToTensor(chess, repetitionCounts, tempInput, 0);
+      value = net.forward(tempInput, 0, false);
+    }
+
+    chess.undo();
+
+    if (value < worst) worst = value;
+  }
+
+  return worst;
+}
+
+/**
+ * D1 på 8×8 for 842-hjerner: 2-ply trekkvelger (dybde 1 for motstanderen), samme regel som
+ * selectMoveWith5x5Transfer8x8Depth1, men vurderingen gjøres med 842-hjernen.
+ *
+ * - Finnes det trekk som gir sjakkmatt med en gang, velges ett av dem tilfeldig (via rng)
+ *   uten tie-break-støy.
+ * - Ellers får hvert eget trekk verdien av motstanderens beste svar (minimum for botten):
+ *   matt mot botten gir -1, remis 0, ellers nettverkets vurdering fra bottens side.
+ * - Samme lille støy (kun på ikke-terminale trekk) og uniform tie-break som D0.
+ *
+ * Stillingene etter svar kodes med encodeState8x8ToTensor og den delte repetisjonsmappen.
+ * Kandidatstillinger legges ikke i mappen. Velgeren utfører det valgte trekket på `chess`.
+ * Scorene er fra den bevegendes (botens) perspektiv.
+ */
+export function selectMoveNative8x8Depth1(
+  chess: Chess,
+  net: MlpValueNetwork,
+  rng: SeededRandom,
+  tempInput: Float32Array,
+  tieBreakNoise: number,
+  repetitionCounts: Map<string, number>
+): SelectResult8x8 {
+  if (net.inputDim !== INPUT_DIM_8X8) {
+    throw new Error('selectMoveNative8x8Depth1 krever en 8×8-hjerne (842 inntak)');
+  }
+  if (tempInput.length < INPUT_DIM_8X8) {
+    throw new Error('tempInput er for kort for 8×8-hjernen');
+  }
+
+  const legalMoves = chess.moves({ verbose: true });
+  if (legalMoves.length === 0) {
+    throw new Error('Ingen lovlige trekk i 8x8-stillingen');
+  }
+
+  const moverTurn: PlayerColor = chess.turn() === 'w' ? 1 : -1;
+
+  const scored: {
+    moveObj: (typeof legalMoves)[number];
+    uci: string;
+    fromSq: number;
+    toSq: number;
+    rawScore: number;
+    isTerminal: boolean;
+    isMateForMover: boolean;
+  }[] = [];
+
+  for (const mv of legalMoves) {
+    chess.move(mv);
+    const uci = `${mv.from}${mv.to}${mv.promotion || ''}`;
+    const fromSq = algebraicToSquare8x8(mv.from);
+    const toSq = algebraicToSquare8x8(mv.to);
+
+    let rawScore: number;
+    let isTerm = false;
+    let isMate = false;
+
+    if (chess.isGameOver()) {
+      isTerm = true;
+      if (chess.isCheckmate()) {
+        rawScore = 1.0;
+        isMate = true;
+      } else {
+        rawScore = 0.0;
+      }
+    } else {
+      rawScore = worstReplyValueNative8x8(chess, net, tempInput, repetitionCounts);
+    }
+
+    chess.undo();
+
+    scored.push({
+      moveObj: mv,
+      uci,
+      fromSq,
+      toSq,
+      rawScore,
+      isTerminal: isTerm,
+      isMateForMover: isMate,
+    });
+  }
+
+  let chosen: (typeof scored)[number];
+  const mateMoves = scored.filter((s) => s.isMateForMover);
+
+  if (mateMoves.length > 0) {
+    // Matt i ett: ingen støy, uniform blant matttrekkene.
+    chosen = mateMoves[rng.nextInt(mateMoves.length)];
+  } else {
+    // Samme tie-break som D0: støy kun på ikke-terminale trekk.
+    let bestScore = -Infinity;
+    const noisy = scored.map((s) => {
+      const jitter =
+        tieBreakNoise > 0 && !s.isTerminal
+          ? (rng.nextFloat() - 0.5) * 2 * tieBreakNoise
+          : 0;
+      const noisyScore = s.rawScore + jitter;
+      if (noisyScore > bestScore) bestScore = noisyScore;
+      return { s, noisyScore };
+    });
+
+    const bestCandidates = noisy
+      .filter((n) => Math.abs(n.noisyScore - bestScore) <= 1e-6)
+      .map((n) => n.s);
+    chosen = bestCandidates[rng.nextInt(bestCandidates.length)];
+  }
+
+  // Utfør valgt trekk på chess-instansen
+  chess.move(chosen.moveObj);
+  const { board: finalBoard } = extractInt8Board8x8FromChess(chess);
+
+  let isTerminal = false;
+  let terminalWinner: PlayerColor | 0 | null = null;
+  let terminationReason: string | null = null;
+
+  if (chess.isGameOver()) {
+    isTerminal = true;
+    if (chess.isCheckmate()) {
+      terminalWinner = moverTurn;
+      terminationReason = 'Sjakkmatt';
+    } else if (chess.isStalemate()) {
+      terminalWinner = 0;
+      terminationReason = 'Patt (Remis)';
+    } else if (chess.isThreefoldRepetition()) {
+      terminalWinner = 0;
+      terminationReason = '3× gjentakelse';
+    } else if (chess.isInsufficientMaterial()) {
+      terminalWinner = 0;
+      terminationReason = 'Utilstrekkelig materiell';
+    } else {
+      terminalWinner = 0;
+      terminationReason = '50-trekksregel / Remis';
+    }
+  }
+
+  const allEvaluations = scored
+    .map((s) => ({
+      uci: s.uci,
+      score: s.rawScore,
+      isTerminal: s.isTerminal,
+    }))
+    .sort((a, b) => b.score - a.score);
+
+  return {
+    uci: chosen.uci,
+    san: chosen.moveObj.san,
+    fromSq: chosen.fromSq,
+    toSq: chosen.toSq,
+    score: chosen.rawScore,
+    boardSnapshot: Array.from(finalBoard),
+    isTerminal,
+    terminalWinner,
+    terminationReason,
+    allEvaluations,
+  };
+}
+
+/**
+ * Velger søkedybde for 842-hjerner på 8×8: depth <= 0 gir D0 (selectMoveNative8x8, uendret),
+ * depth >= 1 gir D1 (selectMoveNative8x8Depth1).
+ */
+export function selectMoveNative8x8WithDepth(
+  depth: number,
+  chess: Chess,
+  net: MlpValueNetwork,
+  rng: SeededRandom,
+  tempInput: Float32Array,
+  tieBreakNoise: number,
+  repetitionCounts: Map<string, number>
+): SelectResult8x8 {
+  if (depth <= 0) {
+    return selectMoveNative8x8(chess, net, rng, tempInput, tieBreakNoise, repetitionCounts);
+  }
+  return selectMoveNative8x8Depth1(chess, net, rng, tempInput, tieBreakNoise, repetitionCounts);
+}
+
 export type FileMap8x8 = 'edge' | 'mirror';
 
 export interface EightExpandOptions {

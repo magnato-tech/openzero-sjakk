@@ -28,6 +28,7 @@ import {
 import { BotEmotion, BotEmotionData } from '../types/emotion';
 import { BotMoodIcon } from './BotMoodIcon';
 import { ChessPiece } from './ChessPieces';
+import { displayBotName } from '../neuralLab/botDisplayName';
 
 interface GameSidePanelProps {
   // Move History props
@@ -439,7 +440,7 @@ export const GameSidePanel: React.FC<GameSidePanelProps> = ({
 
               <div>
                 <label className="block text-[10px] font-semibold text-slate-400 mb-1">
-                  Motstanders ELO ({activeBot.name}: {activeBotElo})
+                  Motstanders ELO ({displayBotName(activeBot.name)}: {activeBotElo})
                 </label>
                 <input
                   type="number"
@@ -546,7 +547,7 @@ export const GameSidePanel: React.FC<GameSidePanelProps> = ({
             <div className="flex items-center justify-between">
               <span className="text-[11px] font-bold text-slate-300 uppercase tracking-wider flex items-center gap-1.5">
                 <Trophy className="w-3.5 h-3.5 text-amber-400" />
-                <span>Kampstatistikk mot {activeBot.name}</span>
+                <span>Kampstatistikk mot {displayBotName(activeBot.name)}</span>
               </span>
               {stats.total > 0 && (
                 <button
@@ -603,7 +604,7 @@ export const GameSidePanel: React.FC<GameSidePanelProps> = ({
                 <BotMoodIcon emotion={emotion} color={activeBot.avatarColor} className="w-6 h-6" />
                 <div>
                   <h4 className="text-xs font-bold text-slate-100 flex items-center gap-1.5">
-                    {activeBot.name}
+                    {displayBotName(activeBot.name)}
                     <span className="text-[10px] font-mono px-1.5 py-0.2 rounded bg-amber-400/10 text-amber-400 border border-amber-400/20">
                       {activeBot.version}
                     </span>

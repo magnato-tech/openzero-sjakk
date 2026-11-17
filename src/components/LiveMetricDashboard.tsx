@@ -86,7 +86,7 @@ export const LiveMetricDashboard: React.FC<LiveMetricDashboardProps> = ({
             </span>
             {snapshot.isPreTrainingBaseline && (
               <span className="px-2 py-0.5 rounded bg-amber-500/20 border border-amber-400/40 text-amber-200 text-[10px] font-mono">
-                Startprofil ved steg 0 (M0) — oppdateres direkte ved treningsstart
+                Startprofil ved steg 0 (5M0) — oppdateres direkte ved treningsstart
               </span>
             )}
           </div>
@@ -228,7 +228,7 @@ export const LiveMetricDashboard: React.FC<LiveMetricDashboardProps> = ({
                   className="rounded border-white/20"
                 />
                 <span className="w-2.5 h-0.5 border-b border-dashed border-amber-300 inline-block" />
-                <span>M0-startfordeling (steg 0)</span>
+                <span>5M0-startfordeling (steg 0)</span>
               </label>
             </div>
           </div>
@@ -605,7 +605,7 @@ export const LiveMetricDashboard: React.FC<LiveMetricDashboardProps> = ({
                       V_target: {inspectedBin.targetCount} ({(inspectedBin.targetFraction * 100).toFixed(1)} %)
                     </span>
                     <span className="text-amber-300">
-                      M0: {(inspectedBin.m0BaselineFraction * 100).toFixed(1)} %
+                      5M0: {(inspectedBin.m0BaselineFraction * 100).toFixed(1)} %
                     </span>
                     <span className="text-slate-400">
                       Snitt dybde: {inspectedBin.avgPly.toFixed(1)} ply
@@ -722,11 +722,11 @@ export const LiveMetricDashboard: React.FC<LiveMetricDashboardProps> = ({
                   <div className="text-sm font-bold text-sky-300 mt-0.5">
                     σ = {snapshot.stdDev.toFixed(3)}{' '}
                     <span className="text-[10px] text-emerald-300">
-                      ({spreadRatio.toFixed(1)}× M0)
+                      ({spreadRatio.toFixed(1)}× 5M0)
                     </span>
                   </div>
                   <div className="text-[10px] text-slate-400 mt-0.5">
-                    M0-start σ: {snapshot.m0BaselineStdDev.toFixed(3)}
+                    5M0-start σ: {snapshot.m0BaselineStdDev.toFixed(3)}
                   </div>
                 </div>
 

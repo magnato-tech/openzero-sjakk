@@ -28,6 +28,7 @@ import { BotMoodIcon } from './BotMoodIcon';
 import { ChessPiece } from './ChessPieces';
 import { LivingBotFigure } from './LivingBotFigure';
 import { SingleClockPill } from './ChessClockBar';
+import { displayBotName } from '../neuralLab/botDisplayName';
 
 interface FullscreenBoardViewProps {
   board: (BoardSquare | null)[][];
@@ -136,7 +137,7 @@ export const FullscreenBoardView: React.FC<FullscreenBoardViewProps> = ({
             />
             <div className="flex flex-col">
               <div className="flex items-center gap-1.5 leading-none">
-                <span className="text-xs font-bold text-slate-100">{activeBot.name}</span>
+                <span className="text-xs font-bold text-slate-100">{displayBotName(activeBot.name)}</span>
                 <span className={`text-[9px] font-bold px-1.5 py-0.2 rounded-full border ${emotionData.badgeClass}`}>
                   {emotionData.label}
                 </span>
@@ -165,7 +166,7 @@ export const FullscreenBoardView: React.FC<FullscreenBoardViewProps> = ({
               />
               <SingleClockPill
                 side="b"
-                playerName={activeBot.name}
+                playerName={displayBotName(activeBot.name)}
                 timeMs={blackTimeMs}
                 isActive={!gameStatus.isOver && turn === 'b'}
                 incrementSeconds={activeTimeControl.incrementSeconds}
@@ -189,7 +190,7 @@ export const FullscreenBoardView: React.FC<FullscreenBoardViewProps> = ({
           ) : (
             <span className="inline-flex items-center gap-1.5 text-xs font-medium text-slate-400 px-3 py-1 rounded-full bg-slate-800/80 border border-slate-700/60">
               <span className="w-2 h-2 rounded-full bg-amber-400 animate-spin" />
-              <span>{activeBot.name} tenker...</span>
+              <span>{displayBotName(activeBot.name)} tenker...</span>
             </span>
           )}
         </div>
@@ -254,7 +255,7 @@ export const FullscreenBoardView: React.FC<FullscreenBoardViewProps> = ({
           <LivingBotFigure
             emotion={emotion}
             emotionData={emotionData}
-            botName={activeBot.name}
+            botName={displayBotName(activeBot.name)}
             botColor={activeBot.avatarColor}
             customFigure={activeBot.customFigure}
             size="lg"

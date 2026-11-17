@@ -15,7 +15,8 @@ import {
 import type { FiveByFiveState, Move5x5, PlayerColor } from '../neuralLab/fiveByFiveEngine';
 import { selectMoveForLabBot5x5WithDepth } from '../neuralLab/depthSearch5x5';
 import { selectMoveWith5x5Transfer8x8WithDepth } from '../neuralLab/depthSearch8x8';
-import { INPUT_DIM_8X8, positionKey8x8, selectMoveNative8x8 } from '../neuralLab/eightByEightBrain';
+import { INPUT_DIM_8X8, positionKey8x8, selectMoveNative8x8WithDepth } from '../neuralLab/eightByEightBrain';
+import { canBotPlayOnBoard } from '../neuralLab/labTournamentBots';
 import { defaultMaxPliesFor, formatTerminationReason } from '../neuralLab/matchRunner';
 import { Chessboard } from './Chessboard';
 import { PromotionModal } from './PromotionModal';
@@ -194,12 +195,9 @@ export const HumanVsBotView: React.FC<HumanVsBotViewProps> = ({ participants, ne
   const temp8Ref = useRef<Float32Array>(new Float32Array(INPUT_DIM_8X8));
   const repRef = useRef<Map<string, number>>(new Map());
 
-  // 5×5-brett: bare 5×5-hjerner. 8×8-brett: 5×5-hjerner, og 6M- og 8M-hjerner bare som D0 (6M spiller 842-nettet).
-  const boardList: Participant[] = participants.filter((p) =>
-    fmt === '5x5'
-      ? p.brainFormat === '5x5'
-      : p.brainFormat === '5x5' || ((p.brainFormat === '8x8' || p.brainFormat === '6x6') && p.searchDepth === 0)
-  );
+  // 5×5-brett: bare 5×5-hjerner. 8×8-brett: 5×5-hjerner, og 6M- og 8M-hjerner med D0 og D1 (842-nettet).
+  // Regler i canBotPlayOnBoard (labTournamentBots.ts).
+  const boardList: Participant[] = participants.filter((p) => canBotPlayOnBoard(p, fmt));
   const depthCounts = countByDepth(boardList, fmt);
   // Listen: D-filter, hjernefilter og alfabetisk sortering
   const available: Participant[] = visibleBots(boardList, depthPick, brainSel, fmt);
@@ -209,15 +207,13 @@ export const HumanVsBotView: React.FC<HumanVsBotViewProps> = ({ participants, ne
     available[0];
 
   const running = !!game && !game.result;
-  // D1 bare for 5×5-hjerner (ikke barnebotter, ikke 8×8-hjerner som alltid er D0)
+  // D1 for 5×5-hjerner på begge brett, og for 6M- og 8M-hjerner på 8×8 (ikke barnebotter)
   const d1Allowed = !!bot && canPlayD1(bot, fmt);
   const depthFilter = effectiveDepth(boardList, depthPick, fmt);
   const effDepth: 0 | 1 = d1Allowed && depthFilter === 1 ? 1 : 0;
 
   let depthNote: string | null = null;
   if (bot?.isKids) depthNote = 'Barnebotter er alltid D0.';
-  else if (bot?.brainFormat === '8x8') depthNote = '8×8-hjerner spiller alltid D0.';
-  else if (bot?.brainFormat === '6x6') depthNote = '6×6-hjerner spiller på 8×8 alltid D0.';
 
   // Bottens trekk: kjøres etter en kort pause når det er bottens tur
   useEffect(() => {
@@ -249,10 +245,11 @@ export const HumanVsBotView: React.FC<HumanVsBotViewProps> = ({ participants, ne
       } else {
         const c = chessRef.current;
         // Velgeren bruker og oppdaterer chess-instansen (samme som turneringen).
-        // 8×8-hjerner (842 inntak) spiller med selectMoveNative8x8 og repetisjonsmappe, som i matchRunner
+        // 8×8-hjerner (842 inntak) spiller med botens dybde og repetisjonsmappe, som i matchRunner
         const sel =
           net.inputDim === INPUT_DIM_8X8
-            ? selectMoveNative8x8(
+            ? selectMoveNative8x8WithDepth(
+                game.config.botDepth,
                 c,
                 net,
                 rngRef.current,

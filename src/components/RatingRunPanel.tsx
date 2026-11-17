@@ -8,24 +8,39 @@ import {
   type RunnerConfig,
   type RunnerStatus,
 } from '../neuralLab/ratingRunner';
+import { displayBotName } from '../neuralLab/botDisplayName';
 import type { ConvergenceReport } from '../neuralLab/ratingEngine';
+import type { CycleProgress } from '../neuralLab/ratingRunner';
+import {
+  SELECTION_MODES,
+  SELECTION_MODE_LABELS,
+  type SelectionMode,
+} from '../neuralLab/ratingSelection';
 
 /** Løpet kjøres alltid på 8×8 i denne fanen. */
 const BOARD = '8x8' as const;
+/** Hurtigvalg for antall botter per kategori. «Alle» settes separat. */
+const QUICK_LIMITS = [6, 8, 12, 16, 24];
 
-type RunMode = 'continuous' | 'count' | 'until';
+type RunMode = 'continuous' | 'cycles' | 'until';
 type SortKey = 'name' | 'category' | 'generation' | 'rating' | 'playedTotal';
 type SortDir = 'asc' | 'desc';
-type CategoryFilter = 'alle' | 'anker' | '5M-D0' | '5M-D1' | '6M' | '8M';
+type StatusLabel = 'Anker' | 'Målt' | 'Anslått' | 'Utenfor utvalget' | 'Venter';
+type CategoryFilter = 'alle' | 'anker' | '5M-D0' | '5M-D1' | '6M' | '6M-D1' | '8M' | '8M-D1';
 
 const CATEGORY_FILTERS: { id: CategoryFilter; label: string }[] = [
   { id: 'alle', label: 'Alle' },
   { id: '5M-D0', label: '5M-D0' },
   { id: '5M-D1', label: '5M-D1' },
   { id: '6M', label: '6M' },
+  { id: '6M-D1', label: '6M-D1' },
   { id: '8M', label: '8M' },
+  { id: '8M-D1', label: '8M-D1' },
   { id: 'anker', label: 'Anker' },
 ];
+
+/** Kategoriene som bare finnes når D1-botter er med i løpet. */
+const D1_CATEGORIES: CategoryFilter[] = ['5M-D1', '6M-D1', '8M-D1'];
 
 export interface RatingRunPanelProps {
   labBots: LabTournamentBot[];
@@ -79,17 +94,29 @@ function phaseLabel(status: RunnerStatus): string {
   }
 }
 
-function statusOf(row: BotRow): 'Anker' | 'Målt' | 'Anslått' | 'Venter' {
+function statusOf(row: BotRow): StatusLabel {
   if (row.isAnchor) return 'Anker';
+  if (row.outsideSample) return 'Utenfor utvalget';
   if (row.measured) return 'Målt';
   if (row.estimated) return 'Anslått';
   return 'Venter';
 }
 
+/** Tekst i tallfeltet til tall (null = alle). Ugyldig verdi gir feil. */
+function parseLimitText(text: string, category: string): number | null {
+  const t = text.trim();
+  if (t === '' || t.toLowerCase() === 'alle') return null;
+  const n = Number(t.replace(',', '.'));
+  if (!Number.isInteger(n) || n < 1) {
+    throw new Error(`${category}: antall botter må være et heltall på minst 1 (tomt eller «Alle» = alle)`);
+  }
+  return n;
+}
+
 function sortValue(row: BotRow, key: SortKey): string | number | null {
   switch (key) {
     case 'name':
-      return row.name;
+      return displayBotName(row.name);
     case 'category':
       return row.category;
     case 'generation':
@@ -140,8 +167,9 @@ export const RatingRunInfo: React.FC = () => {
             </button>
           </div>
           <p>
-            <span className="font-bold text-white">Hva er det?</span> En turnering som går rundt og rundt i en fast
-            sirkel, i timevis om du vil, og som måler ekte rating for alle botter på 8×8.
+            <span className="font-bold text-white">Hva er det?</span> En karusell som går rundt og rundt i en fast
+            sirkel, i timevis om du vil, og som måler ekte rating for alle botter på 8×8. Én syklus er ekstern runde
+            til brohodene er klare, pluss interne runder til alle valgte botter har spilt.
           </p>
           <div className="space-y-1.5">
             <div className="font-bold text-white">Slik virker sirkelen:</div>
@@ -151,7 +179,7 @@ export const RatingRunInfo: React.FC = () => {
               </li>
               <li>
                 Ekstern runde: 8 botter spiller alle mot alle (hvit og svart). Det er 2 barnebotter, én representant
-                fra hver kategori (5M-D0, 6M og 8M, og 5M-D1 hvis D1 er med), og de siste plassene går til de største
+                fra hver kategori (5M-D0, 6M og 8M, og 5M-D1, 6M-D1 og 8M-D1 hvis D1 er med), og de siste plassene går til de største
                 kategoriene. Slik knyttes alle kategoriene til barnebottene. Runden gjentas med de samme
                 representantene til hver kategori har minst ett brohode med usikkerhet ±50 eller bedre, så blir
                 resultatet godt nok til å brukes som fast punkt. Først da starter interne runder.
@@ -162,13 +190,14 @@ export const RatingRunInfo: React.FC = () => {
                 andre botene kalibreres etter dem.
               </li>
               <li>
-                Så ekstern runde igjen, med nye representanter, og slik videre. Etter hvert blir alle botter målt.
+                Når alle botter i utvalget har spilt en intern runde, er syklusen ferdig. Neste syklus starter med ekstern
+                runde igjen, med nye representanter, og slik videre. Etter hvert blir alle botter målt.
               </li>
             </ol>
           </div>
           <p>
-            D1-botter (dypere søk) er tregere og tas bare med hvis du huker av for det. Kategoriene er da 5M-D0, 6M
-            og 8M.
+            D1-botter (dypere søk) er tregere og tas bare med hvis du huker av for det. Kategoriene er da 5M-D0, 5M-D1,
+            6M, 6M-D1, 8M og 8M-D1. 6M- og 8M-D1 spilles på 8×8.
           </p>
           <div className="space-y-1.5">
             <div className="font-bold text-white">Hvordan ratingen regnes ut:</div>
@@ -179,7 +208,14 @@ export const RatingRunInfo: React.FC = () => {
             </p>
           </div>
           <p>
-            <span className="font-bold text-white">Kjøring:</span> Kontinuerlig til du stopper, et antall turneringer,
+            <span className="font-bold text-white">Utvalg per kategori:</span> Du velger hvor mange botter per kategori
+            som er med i sirkelen, og hvordan de plukkes: jevnt over generasjon (eldste og nyeste er alltid med), de
+            nyeste, eller tilfeldig. Brohoder og botter som allerede har partier beholdes. Utvalget endres ikke av seg
+            selv: nye botter tas ikke inn, og slettede erstattes. Botter utenfor utvalget trekkes ikke, men får en
+            anslått rating (≈) fra kategoriens kurve. Mindre utvalg gir kortere sykluser.
+          </p>
+          <p>
+            <span className="font-bold text-white">Kjøring:</span> Kontinuerlig til du stopper, et antall sykluser,
             eller til et klokkeslett. Du kan pause og fortsette, og løpet kan tas opp igjen fra loggen.
           </p>
           <p>
@@ -210,12 +246,15 @@ export const RatingRunPanel: React.FC<RatingRunPanelProps> = ({ labBots, userBot
 
   // Kontroller
   const [runMode, setRunMode] = useState<RunMode>('continuous');
-  const [countText, setCountText] = useState('10');
+  const [cyclesText, setCyclesText] = useState('1');
   const [untilText, setUntilText] = useState('07:00');
   const [restText, setRestText] = useState('0');
   // Av som standard. Settes fra lagret valg når løpet er lastet.
   const [includeD1, setIncludeD1] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
+  // Utvalg per kategori: tekst i tallfeltene (tom = alle) og utvalgsmetode
+  const [limitTexts, setLimitTexts] = useState<Record<string, string>>({});
+  const [selMode, setSelMode] = useState<SelectionMode>('jevnt');
 
   // Publisering
   const [publishMsg, setPublishMsg] = useState<{ kind: 'ok' | 'error'; text: string } | null>(null);
@@ -240,6 +279,9 @@ export const RatingRunPanel: React.FC<RatingRunPanelProps> = ({ labBots, userBot
       .then(() => {
         if (alive) {
           setIncludeD1(runner.getStatus().includeD1);
+          const cfg = runner.getSelectionConfig();
+          setLimitTexts(Object.fromEntries(Object.entries(cfg.perCategory).map(([c, n]) => [c, String(n)])));
+          setSelMode(cfg.mode);
           setLoaded(true);
         }
       })
@@ -263,22 +305,69 @@ export const RatingRunPanel: React.FC<RatingRunPanelProps> = ({ labBots, userBot
   const canStart = loaded && !busy;
   const logEmpty = status.gamesTotal === 0;
 
+  // Utvalg per kategori: låst mens løpet kjører, aktivt når stoppet eller pauset
+  const selectionLocked = !loaded || (status.running && !status.paused);
+  const selectionInfo = runner.getSelectionInfo();
+  const cycle = runner.getCycleEstimate();
+  const cycleMinutes = cycle.minutes < 1 ? 'under 1' : String(Math.round(cycle.minutes));
+
+  /** Grensene som tallfeltene viser, til tall (kun kategorier med tekst). */
+  const limitsFrom = (texts: Record<string, string>): Record<string, number | null> =>
+    Object.fromEntries(Object.entries(texts).map(([cat, t]) => [cat, parseLimitText(t, cat)]));
+
+  /** Bruker endring av utvalget med en gang (stoppet eller pauset). */
+  const commitSelection = (texts: Record<string, string>, mode: SelectionMode, d1: boolean) => {
+    setActionError(null);
+    let limits: Record<string, number | null>;
+    try {
+      limits = limitsFrom(texts);
+    } catch (err) {
+      setActionError(errMsg(err));
+      return;
+    }
+    runner.setSelectionConfig(limits, mode, d1).catch((err: unknown) => setActionError(errMsg(err)));
+  };
+
+  const handleQuickLimit = (n: number | null) => {
+    const next = Object.fromEntries(selectionInfo.map((i) => [i.category, n === null ? '' : String(n)]));
+    setLimitTexts(next);
+    commitSelection(next, selMode, includeD1);
+  };
+
+  const handleLimitBlur = () => commitSelection(limitTexts, selMode, includeD1);
+
+  const handleModeChange = (mode: SelectionMode) => {
+    setSelMode(mode);
+    commitSelection(limitTexts, mode, includeD1);
+  };
+
+  const handleRefreshSelection = () => {
+    setActionError(null);
+    runner.refreshSelection().catch((err: unknown) => setActionError(errMsg(err)));
+  };
+
+  const handleIncludeD1 = (checked: boolean) => {
+    setIncludeD1(checked);
+    if (!busy) commitSelection(limitTexts, selMode, checked);
+  };
+
   // Start, pause, stopp
   const handleStart = () => {
     setActionError(null);
     try {
       const restMs = Math.round(Math.max(0, Number(restText.replace(',', '.')) || 0) * 1000);
+      const perCategory = limitsFrom(limitTexts);
       let config: RunnerConfig;
-      if (runMode === 'count') {
-        const n = Number(countText);
-        if (!Number.isInteger(n) || n < 1) throw new Error('Antall turneringer må være et heltall på minst 1');
-        config = { board: BOARD, mode: 'count', count: n, restMs, includeD1 };
+      if (runMode === 'cycles') {
+        const n = Number(cyclesText);
+        if (!Number.isInteger(n) || n < 1) throw new Error('Antall sykluser må være et heltall på minst 1');
+        config = { board: BOARD, mode: 'cycles', cycles: n, restMs, includeD1, perCategory, selectionMode: selMode };
       } else if (runMode === 'until') {
         const untilMs = nextOccurrenceMs(untilText, Date.now());
         if (untilMs === null) throw new Error('Klokkeslettet må være på formen HH:MM');
-        config = { board: BOARD, mode: 'until', untilMs, restMs, includeD1 };
+        config = { board: BOARD, mode: 'until', untilMs, restMs, includeD1, perCategory, selectionMode: selMode };
       } else {
-        config = { board: BOARD, mode: 'continuous', restMs, includeD1 };
+        config = { board: BOARD, mode: 'continuous', restMs, includeD1, perCategory, selectionMode: selMode };
       }
       runner.start(config);
     } catch (err) {
@@ -327,9 +416,9 @@ export const RatingRunPanel: React.FC<RatingRunPanelProps> = ({ labBots, userBot
     }
   };
 
-  // 5M-D1-filteret finnes bare når D1 er med. Uten D1 faller det tilbake til «Alle».
-  const categoryFilters = CATEGORY_FILTERS.filter((f) => f.id !== '5M-D1' || includeD1);
-  const activeCat: CategoryFilter = catFilter === '5M-D1' && !includeD1 ? 'alle' : catFilter;
+  // D1-filtrene finnes bare når D1 er med. Uten D1 faller de tilbake til «Alle».
+  const categoryFilters = CATEGORY_FILTERS.filter((f) => includeD1 || !D1_CATEGORIES.includes(f.id));
+  const activeCat: CategoryFilter = !includeD1 && D1_CATEGORIES.includes(catFilter) ? 'alle' : catFilter;
 
   // Tabell: filtrer og sorter
   const shownRows = useMemo(() => {
@@ -338,7 +427,7 @@ export const RatingRunPanel: React.FC<RatingRunPanelProps> = ({ labBots, userBot
       if (activeCat === 'anker') return r.isAnchor;
       return r.category === activeCat;
     });
-    const filtered = onlyMeasured ? byCat.filter((r) => r.measured || r.isAnchor) : byCat;
+    const filtered = onlyMeasured ? byCat.filter((r) => (r.measured || r.isAnchor) && !r.outsideSample) : byCat;
     return [...filtered].sort((a, b) => {
       const va = sortValue(a, sortKey);
       const vb = sortValue(b, sortKey);
@@ -366,7 +455,9 @@ export const RatingRunPanel: React.FC<RatingRunPanelProps> = ({ labBots, userBot
   const sortMark = (key: SortKey) => (key === sortKey ? (sortDir === 'asc' ? ' ▲' : ' ▼') : '');
 
   const nonAnchorRows = rows.filter((r) => !r.isAnchor);
-  const measuredRows = nonAnchorRows.filter((r) => r.measured);
+  // Utvalget er det som trekkes: botter utenfor utvalget er ikke med i «målte x av y»
+  const sampleRows = nonAnchorRows.filter((r) => !r.outsideSample);
+  const measuredRows = sampleRows.filter((r) => r.measured);
   const progressPct =
     status.gamesInTournament > 0
       ? Math.min(100, Math.round((status.gameInTournament / status.gamesInTournament) * 100))
@@ -406,20 +497,20 @@ export const RatingRunPanel: React.FC<RatingRunPanelProps> = ({ labBots, userBot
               className="bg-slate-950 border border-slate-700 rounded-md px-2 py-1.5 text-xs text-white disabled:opacity-50"
             >
               <option value="continuous">Kontinuerlig</option>
-              <option value="count">Antall turneringer</option>
+              <option value="cycles">Antall sykluser</option>
               <option value="until">Til klokken</option>
             </select>
           </label>
-          {runMode === 'count' && (
+          {runMode === 'cycles' && (
             <label className="flex flex-col gap-1 text-[11px] text-slate-400">
-              Turneringer
+              Sykluser
               <input
                 type="number"
                 min={1}
                 step={1}
-                value={countText}
+                value={cyclesText}
                 disabled={busy}
-                onChange={(e) => setCountText(e.target.value)}
+                onChange={(e) => setCyclesText(e.target.value)}
                 className="w-24 bg-slate-950 border border-slate-700 rounded-md px-2 py-1.5 text-xs text-white disabled:opacity-50"
               />
             </label>
@@ -437,7 +528,7 @@ export const RatingRunPanel: React.FC<RatingRunPanelProps> = ({ labBots, userBot
             </label>
           )}
           <label className="flex flex-col gap-1 text-[11px] text-slate-400">
-            Hviletid mellom turneringer (sekunder)
+            Hviletid mellom rundene (sekunder)
             <input
               type="number"
               min={0}
@@ -457,12 +548,16 @@ export const RatingRunPanel: React.FC<RatingRunPanelProps> = ({ labBots, userBot
               type="checkbox"
               checked={includeD1}
               disabled={busy}
-              onChange={(e) => setIncludeD1(e.target.checked)}
+              onChange={(e) => handleIncludeD1(e.target.checked)}
               className="accent-amber-400"
             />
             Ta med D1-botter (tregere: 5–8 ganger lengre tid per parti)
           </label>
         </div>
+
+        <p className="text-[11px] text-slate-400">
+          Én syklus = ekstern runde til brohodene er klare, så interne runder til alle botter i alle kategorier har spilt.
+        </p>
 
         <div className="flex flex-wrap items-center gap-2">
           <button
@@ -500,6 +595,88 @@ export const RatingRunPanel: React.FC<RatingRunPanelProps> = ({ labBots, userBot
           </button>
         </div>
 
+        {/* Botter per kategori (plan 021) */}
+        <div className="flex flex-col gap-2.5 rounded-xl border border-slate-800 bg-slate-950/60 p-3">
+          <div className="flex flex-wrap items-end gap-x-4 gap-y-2">
+            <span className="text-[11px] font-semibold text-slate-300">Botter per kategori</span>
+            {selectionInfo.length === 0 && <span className="text-[11px] text-slate-500">Laster botter …</span>}
+            {selectionInfo.map((info) => (
+              <label key={info.category} className="flex items-center gap-1.5 text-[11px] text-slate-400">
+                <span className="text-slate-300">{info.category}</span>
+                <input
+                  type="number"
+                  min={1}
+                  step={1}
+                  inputMode="numeric"
+                  placeholder="Alle"
+                  aria-label={`Antall botter i ${info.category}`}
+                  value={limitTexts[info.category] ?? ''}
+                  disabled={selectionLocked}
+                  onChange={(e) => setLimitTexts((t) => ({ ...t, [info.category]: e.target.value }))}
+                  onBlur={handleLimitBlur}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') handleLimitBlur();
+                  }}
+                  className="w-16 bg-slate-950 border border-slate-700 rounded-md px-2 py-1 text-xs text-white disabled:opacity-50"
+                />
+                <span className="text-slate-500">av {info.total}</span>
+              </label>
+            ))}
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="text-[11px] text-slate-400">Hurtigvalg:</span>
+            {QUICK_LIMITS.map((n) => (
+              <button
+                key={n}
+                type="button"
+                onClick={() => handleQuickLimit(n)}
+                disabled={selectionLocked || selectionInfo.length === 0}
+                className="px-2.5 py-1 rounded-md border border-slate-700 bg-slate-900 text-[11px] font-semibold text-slate-300 hover:text-white hover:border-slate-500 disabled:opacity-40 disabled:cursor-not-allowed"
+              >
+                {n}
+              </button>
+            ))}
+            <button
+              type="button"
+              onClick={() => handleQuickLimit(null)}
+              disabled={selectionLocked || selectionInfo.length === 0}
+              className="px-2.5 py-1 rounded-md border border-slate-700 bg-slate-900 text-[11px] font-semibold text-slate-300 hover:text-white hover:border-slate-500 disabled:opacity-40 disabled:cursor-not-allowed"
+            >
+              Alle
+            </button>
+            <label className="flex items-center gap-1.5 text-[11px] text-slate-400">
+              Utvalg:
+              <select
+                value={selMode}
+                disabled={selectionLocked}
+                onChange={(e) => handleModeChange(e.target.value as SelectionMode)}
+                className="bg-slate-950 border border-slate-700 rounded-md px-2 py-1 text-xs text-white disabled:opacity-50"
+              >
+                {SELECTION_MODES.map((m) => (
+                  <option key={m} value={m}>
+                    {SELECTION_MODE_LABELS[m]}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <button
+              type="button"
+              onClick={handleRefreshSelection}
+              disabled={selectionLocked || selectionInfo.length === 0}
+              title="Plukker utvalget på nytt. Botter med partier og brohoder beholdes."
+              className="px-2.5 py-1 rounded-md border border-slate-700 bg-slate-900 text-[11px] font-semibold text-slate-300 hover:text-white hover:border-slate-500 disabled:opacity-40 disabled:cursor-not-allowed"
+            >
+              Oppdater utvalg
+            </button>
+          </div>
+
+          <p className="text-[11px] text-slate-400">
+            Omtrent {cycle.games.toLocaleString('nb-NO')} partier per syklus, cirka {cycleMinutes} minutter per syklus.
+            {selectionLocked && loaded && <span className="text-slate-500"> Låst mens løpet kjører. Stopp eller pause for å endre.</span>}
+          </p>
+        </div>
+
         {actionError && (
           <div className="rounded-lg border border-red-500/40 bg-red-500/10 px-3 py-2 text-xs text-red-300">
             {actionError}
@@ -524,12 +701,12 @@ export const RatingRunPanel: React.FC<RatingRunPanelProps> = ({ labBots, userBot
             Fase: <span className="font-bold text-white">{phaseLabel(status)}</span>
           </span>
           <span className="text-xs text-slate-400">
-            Turnering:{' '}
+            Runde:{' '}
             <span className="font-bold text-white">
               {status.currentKind === 'external'
-                ? 'Ekstern turnering'
+                ? 'Ekstern runde'
                 : status.currentKind === 'internal'
-                  ? `Intern turnering · ${status.currentCategory ?? ''}`
+                  ? `Intern runde · ${status.currentCategory ?? ''}`
                   : '–'}
             </span>
           </span>
@@ -570,7 +747,7 @@ export const RatingRunPanel: React.FC<RatingRunPanelProps> = ({ labBots, userBot
                     : 'bg-slate-800 border-slate-700 text-slate-200'
                 }`}
               >
-                {p.name}
+                {displayBotName(p.name)}
               </span>
             );
           })}
@@ -579,7 +756,7 @@ export const RatingRunPanel: React.FC<RatingRunPanelProps> = ({ labBots, userBot
         <div className="flex flex-col gap-1">
           <div className="flex justify-between text-[11px] text-slate-400">
             <span>
-              Partier i turneringen: {status.gameInTournament} av {status.gamesInTournament}
+              Partier i runden: {status.gameInTournament} av {status.gamesInTournament}
             </span>
             <span>{progressPct}%</span>
           </div>
@@ -589,13 +766,17 @@ export const RatingRunPanel: React.FC<RatingRunPanelProps> = ({ labBots, userBot
         </div>
 
         <div className="grid grid-cols-2 sm:grid-cols-4 gap-x-4 gap-y-2 text-xs">
-          <Stat label="Turneringer ferdig" value={String(status.tournamentsDone)} />
-          <Stat label="Sykluser ferdig" value={String(status.cyclesDone)} />
+          <Stat
+            label="Sykluser ferdig"
+            value={String(status.cyclesDone)}
+            sub={`ekstern ${status.cycleExternalRounds} runder · intern ${status.cycleInternalTournaments} runder denne syklusen`}
+          />
           <Stat label="Partier totalt i loggen" value={status.gamesTotal.toLocaleString('nb-NO')} />
           <Stat label="Partier denne kjøringen" value={status.gamesThisRun.toLocaleString('nb-NO')} />
           <Stat label="Tid brukt" value={formatDuration(status.elapsedMs)} />
         </div>
 
+        <p className="text-xs text-slate-300">{formatCycleProgress(status.cyclesDone, status.cycleProgress)}</p>
         {status.message && <p className="text-xs text-slate-300">{status.message}</p>}
         {status.lastError && (
           <div className="rounded-lg border border-red-500/40 bg-red-500/10 px-3 py-2 text-xs text-red-300">
@@ -611,7 +792,7 @@ export const RatingRunPanel: React.FC<RatingRunPanelProps> = ({ labBots, userBot
             <div className="text-[11px] text-slate-400">Målte botter</div>
             <div className="text-base font-bold text-white">
               {convergence ? convergence.measuredCount : measuredRows.length} av{' '}
-              {convergence ? convergence.totalCount : nonAnchorRows.length}
+              {convergence ? convergence.totalCount : sampleRows.length}
             </div>
           </div>
           <div className="rounded-xl border border-slate-800 bg-slate-950/60 p-3">
@@ -696,10 +877,13 @@ export const RatingRunPanel: React.FC<RatingRunPanelProps> = ({ labBots, userBot
               )}
               {shownRows.map((r) => {
                 const st = statusOf(r);
-                const estimated = st === 'Anslått';
+                const estimated = r.estimated;
                 return (
-                  <tr key={r.botId} className="border-b border-slate-800/70 hover:bg-slate-800/40">
-                    <td className="px-2 py-1.5 text-slate-100">{r.name}</td>
+                  <tr
+                    key={r.botId}
+                    className={`border-b border-slate-800/70 hover:bg-slate-800/40 ${r.outsideSample ? 'opacity-60' : ''}`}
+                  >
+                    <td className="px-2 py-1.5 text-slate-100">{displayBotName(r.name)}</td>
                     <td className="px-2 py-1.5 text-slate-400">{r.category}</td>
                     <td className="px-2 py-1.5 text-slate-400 tabular-nums">{r.generation}</td>
                     <td className={`px-2 py-1.5 tabular-nums ${estimated ? 'text-slate-500' : 'text-white'}`}>
@@ -721,7 +905,7 @@ export const RatingRunPanel: React.FC<RatingRunPanelProps> = ({ labBots, userBot
                             ? 'text-emerald-300'
                             : st === 'Anker'
                               ? 'text-violet-300'
-                              : st === 'Anslått'
+                              : st === 'Anslått' || st === 'Utenfor utvalget'
                                 ? 'text-slate-500'
                                 : 'text-slate-400'
                         }`}
@@ -775,9 +959,18 @@ export const RatingRunPanel: React.FC<RatingRunPanelProps> = ({ labBots, userBot
   );
 };
 
-const Stat: React.FC<{ label: string; value: string }> = ({ label, value }) => (
+const Stat: React.FC<{ label: string; value: string; sub?: string }> = ({ label, value, sub }) => (
   <div>
     <div className="text-[11px] text-slate-400">{label}</div>
     <div className="font-bold text-white tabular-nums">{value}</div>
+    {sub && <div className="text-[10px] text-slate-500 tabular-nums">{sub}</div>}
   </div>
 );
+
+/** Syklus-fremdriftslinje, f.eks. «Syklus 1 · ekstern fase 3 av maks 8». */
+function formatCycleProgress(cyclesDone: number, cp: CycleProgress): string {
+  const n = cyclesDone + 1;
+  if (cp.phase === 'ekstern') return `Syklus ${n} · ekstern fase ${cp.externalRound} av maks ${cp.externalMax}`;
+  const parts = cp.categories.map((c) => `${c.category} ${c.done} av ${c.total}`);
+  return `Syklus ${n} · intern: ${parts.join(' · ')}`;
+}

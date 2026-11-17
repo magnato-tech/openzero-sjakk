@@ -17,6 +17,7 @@ import {
   ratingTierForGames,
   RATING_TIER_TEXT_CLASS,
 } from '../neuralLab/brainInspection';
+import { displayBotTag } from '../neuralLab/botDisplayName';
 
 interface DepthComparisonViewProps {
   labBots: LabTournamentBot[];
@@ -150,7 +151,7 @@ export const DepthComparisonView: React.FC<DepthComparisonViewProps> = ({ labBot
                           className="px-2.5 py-1 rounded-lg font-bold text-slate-950 inline-block"
                           style={{ backgroundColor: row.baseBot.colorHex }}
                         >
-                          {row.baseBot.mTag}
+                          {displayBotTag(row.baseBot.mTag)}
                         </span>
                       </td>
                       {depths.map((d) => {

@@ -24,6 +24,7 @@ import type {
   ShelfPlan,
 } from '../services/avachessBrainExport';
 import { soundEffects } from '../audio/soundFx';
+import { displayBotName, displayBotTag } from '../neuralLab/botDisplayName';
 
 interface ExportViewProps {
   labBots: LabTournamentBot[];
@@ -164,7 +165,7 @@ export const ExportView: React.FC<ExportViewProps> = ({ labBots }) => {
         ...picked.map((c) => ({
           rating: c.slot,
           params: c.bot.weights.params,
-          label: `${c.bot.mTag} (plass ${c.slot})`,
+          label: `${displayBotTag(c.bot.mTag)} (plass ${c.slot})`,
         })),
       ];
       const result = await buildShelfFile5x5(entries);
@@ -542,7 +543,7 @@ export const ExportView: React.FC<ExportViewProps> = ({ labBots }) => {
                       >
                         {formatBotDisplayTag(c.bot)}
                       </span>
-                      <span className="text-slate-200 truncate max-w-[14rem]">{c.bot.name}</span>
+                      <span className="text-slate-200 truncate max-w-[14rem]">{displayBotName(c.bot.name)}</span>
                       <span className="font-mono text-slate-300">
                         rating {Math.round(c.rating)}
                       </span>
@@ -578,7 +579,7 @@ export const ExportView: React.FC<ExportViewProps> = ({ labBots }) => {
               {plan.excluded.map((e) => (
                 <li key={e.bot.id} className="text-xs text-slate-300">
                   <span className="font-mono font-bold text-slate-200">{formatBotDisplayTag(e.bot)}</span>{' '}
-                  {e.bot.name} – <span className="text-slate-500">{e.reason}</span>
+                  {displayBotName(e.bot.name)} – <span className="text-slate-500">{e.reason}</span>
                 </li>
               ))}
             </ul>

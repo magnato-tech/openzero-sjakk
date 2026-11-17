@@ -14,9 +14,9 @@ import {
   Cpu,
   Grid,
 } from 'lucide-react';
+import { ChessBoardGrid } from './ChessBoardGrid';
 import {
   State5x5,
-  PieceType,
   INPUT_DIM,
   createInitial5x5State,
   formatMove5x5,
@@ -69,6 +69,7 @@ import { soundEffects } from '../audio/soundFx';
 import { db } from '../firebase';
 import { doc, setDoc } from 'firebase/firestore';
 import { RatingRunPanel, RatingRunInfo } from './RatingRunPanel';
+import { displayBotName, displayBotTag } from '../neuralLab/botDisplayName';
 
 
 /**
@@ -152,21 +153,6 @@ export interface LabBotStandingRow {
   vsM0Points: number;
   vsM0Games: number;
 }
-
-const PIECE_UNICODE: Record<number, string> = {
-  [PieceType.King]: '♔',
-  [PieceType.Queen]: '♕',
-  [PieceType.Rook]: '♖',
-  [PieceType.Bishop]: '♗',
-  [PieceType.Knight]: '♘',
-  [PieceType.Pawn]: '♙',
-  [-PieceType.King]: '♚',
-  [-PieceType.Queen]: '♛',
-  [-PieceType.Rook]: '♜',
-  [-PieceType.Bishop]: '♝',
-  [-PieceType.Knight]: '♞',
-  [-PieceType.Pawn]: '♟',
-};
 
 const USER_BOT_COLOR_HEX: Record<string, string> = {
   sky: '#38bdf8',
@@ -333,7 +319,7 @@ export const TournamentView: React.FC<TournamentViewProps> = ({
 
   // Support 2 to 32 participant bots (GenM bots + selected Mine botter bots)
   // Regler per brett og hjerne i canBotPlayOnBoard (labTournamentBots.ts): 5×5-botter som før,
-  // 6M spiller 6×6 og 8×8 (bare D0), 8M spiller bare 8×8 (bare D0).
+  // 6M spiller 6×6 (bare D0) og 8×8 (D0 og D1). 8M spiller bare 8×8 (D0 og D1).
   const isPlayableInFormat = useCallback(
     (b: ExtendedTournamentParticipant) => canBotPlayOnBoard(b, boardFormat),
     [boardFormat]
@@ -1592,7 +1578,7 @@ export const TournamentView: React.FC<TournamentViewProps> = ({
               onClick={() => applyParticipantIds([...DEFAULT_16_TOURNAMENT_BOT_IDS])}
               className="px-2.5 py-1 rounded-lg bg-amber-400 text-slate-950 text-xs font-mono font-bold cursor-pointer shadow"
             >
-              16 botter (M0–M22 bredde)
+              16 botter (5M0–5M22 bredde)
             </button>
             <button
               type="button"
@@ -1905,7 +1891,7 @@ export const TournamentView: React.FC<TournamentViewProps> = ({
               <Award className="w-5 h-5 text-amber-400" />
               <h2 className="text-base sm:text-lg font-bold text-white">
                 Turneringen ({boardFormat}) fullført ({totalCount} partier) —{' '}
-                {standings[0].bot.isUserBot ? standings[0].bot.name : standings[0].bot.mTag} vant med{' '}
+                {standings[0].bot.isUserBot ? displayBotName(standings[0].bot.name) : displayBotTag(standings[0].bot.mTag)} vant med{' '}
                 {standings[0].points.toFixed(1)} poeng!
               </h2>
             </div>
@@ -1937,7 +1923,7 @@ export const TournamentView: React.FC<TournamentViewProps> = ({
                     <div className="text-xs font-semibold text-amber-400">{rankLabels[idx]}</div>
                     <div className="text-sm font-bold text-white truncate">
                       {row.bot.isUserBot
-                        ? `${row.bot.name} [Hjerne: ${row.bot.attachedBrainMTag || 'M0'}]`
+                        ? `${displayBotName(row.bot.name)} [Hjerne: ${displayBotTag(row.bot.attachedBrainMTag || 'M0')}]`
                         : `${formatBotDisplayTag(row.bot)} · ${row.bot.optimizerSteps} steg`}
                     </div>
                     <div className="text-xs text-slate-400 font-mono tabular-nums mt-0.5">
@@ -1986,15 +1972,15 @@ export const TournamentView: React.FC<TournamentViewProps> = ({
                     className="w-8 h-8 rounded-lg font-mono font-bold text-xs flex items-center justify-center text-slate-950 shrink-0"
                     style={{ backgroundColor: activeBlackBot.colorHex }}
                   >
-                    {activeBlackBot.mTag}
+                    {displayBotTag(activeBlackBot.mTag)}
                   </span>
                 )}
                 <div className="min-w-0">
                   <div className="text-xs font-bold text-white truncate">
                     Svart:{' '}
                     {activeBlackBot.isUserBot
-                      ? `${activeBlackBot.name} [Hjerne: ${activeBlackBot.attachedBrainMTag || 'M0'}]`
-                      : `${activeBlackBot.mTag} (${activeBlackBot.optimizerSteps} Adam-steg)`}
+                      ? `${displayBotName(activeBlackBot.name)} [Hjerne: ${displayBotTag(activeBlackBot.attachedBrainMTag || 'M0')}]`
+                      : `${displayBotTag(activeBlackBot.mTag)} (${activeBlackBot.optimizerSteps} Adam-steg)`}
                   </div>
                   <div className="text-[11px] text-slate-400 font-mono tabular-nums">
                     Tildelt Rating {formatRatingDisplay(activeBlackBot, boardFormat)}
@@ -2009,86 +1995,11 @@ export const TournamentView: React.FC<TournamentViewProps> = ({
             </div>
 
             {/* Dynamic 5x5 / 6x6 / 8x8 Board Grid */}
-            {(() => {
-              const dim = boardFormat === '8x8' ? 8 : boardFormat === '6x6' ? 6 : 5;
-              const ranks = Array.from({ length: dim }, (_, i) => dim - 1 - i);
-              const files = Array.from({ length: dim }, (_, i) => i);
-              const fileLabels = ['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h'].slice(0, dim);
-              const gridColsClass =
-                dim === 8
-                  ? 'grid-cols-8 grid-rows-8'
-                  : dim === 6
-                  ? 'grid-cols-6 grid-rows-6'
-                  : 'grid-cols-5 grid-rows-5';
-              const pieceFontSize =
-                dim === 8
-                  ? 'text-xl sm:text-2xl'
-                  : dim === 6
-                  ? 'text-2xl sm:text-3xl'
-                  : 'text-3xl sm:text-4xl';
-
-              return (
-                <div className="relative aspect-square w-full max-w-[360px] mx-auto border-2 border-slate-700 rounded-xl overflow-hidden shadow-inner">
-                  <div className={`grid ${gridColsClass} w-full h-full`}>
-                    {ranks.map((rank) =>
-                      files.map((file) => {
-                        const sqIdx = rank * dim + file;
-                        const isLight = (rank + file) % 2 === 1;
-                        const piece = displayed5x5.board[sqIdx] || 0;
-                        const isLastMoveSq =
-                          displayed5x5.lastMove &&
-                          (displayed5x5.lastMove.from === sqIdx ||
-                            displayed5x5.lastMove.to === sqIdx);
-
-                        return (
-                          <div
-                            key={sqIdx}
-                            className={`relative flex items-center justify-center select-none transition-colors ${
-                              isLastMoveSq
-                                ? 'bg-amber-400/45'
-                                : isLight
-                                ? 'bg-[#cbd5e1] text-slate-900'
-                                : 'bg-[#475569] text-slate-100'
-                            }`}
-                          >
-                            {file === 0 && (
-                              <span
-                                className={`absolute top-0.5 left-1 text-[9px] font-mono font-bold ${
-                                  isLight ? 'text-slate-700' : 'text-slate-200'
-                                }`}
-                              >
-                                {rank + 1}
-                              </span>
-                            )}
-                            {rank === 0 && (
-                              <span
-                                className={`absolute bottom-0.5 right-1 text-[9px] font-mono font-bold ${
-                                  isLight ? 'text-slate-700' : 'text-slate-200'
-                                }`}
-                              >
-                                {fileLabels[file]}
-                              </span>
-                            )}
-
-                            {piece !== 0 && (
-                              <span
-                                className={`${pieceFontSize} leading-none ${
-                                  piece > 0
-                                    ? 'text-white drop-shadow-[0_1px_2px_rgba(0,0,0,0.9)]'
-                                    : 'text-slate-950 drop-shadow-[0_1px_1px_rgba(255,255,255,0.4)]'
-                                }`}
-                              >
-                                {PIECE_UNICODE[piece]}
-                              </span>
-                            )}
-                          </div>
-                        );
-                      })
-                    )}
-                  </div>
-                </div>
-              );
-            })()}
+            <ChessBoardGrid
+              dim={boardFormat === '8x8' ? 8 : boardFormat === '6x6' ? 6 : 5}
+              board={displayed5x5.board}
+              lastMove={displayed5x5.lastMove}
+            />
 
             {/* White Bot Bar */}
             <div className="flex items-center justify-between px-3 py-2 bg-slate-950 rounded-xl border border-slate-800/90">
@@ -2104,15 +2015,15 @@ export const TournamentView: React.FC<TournamentViewProps> = ({
                     className="w-8 h-8 rounded-lg font-mono font-bold text-xs flex items-center justify-center text-slate-950 shrink-0"
                     style={{ backgroundColor: activeWhiteBot.colorHex }}
                   >
-                    {activeWhiteBot.mTag}
+                    {displayBotTag(activeWhiteBot.mTag)}
                   </span>
                 )}
                 <div className="min-w-0">
                   <div className="text-xs font-bold text-white truncate">
                     Hvit:{' '}
                     {activeWhiteBot.isUserBot
-                      ? `${activeWhiteBot.name} [Hjerne: ${activeWhiteBot.attachedBrainMTag || 'M0'}]`
-                      : `${activeWhiteBot.mTag} (${activeWhiteBot.optimizerSteps} Adam-steg)`}
+                      ? `${displayBotName(activeWhiteBot.name)} [Hjerne: ${displayBotTag(activeWhiteBot.attachedBrainMTag || 'M0')}]`
+                      : `${displayBotTag(activeWhiteBot.mTag)} (${activeWhiteBot.optimizerSteps} Adam-steg)`}
                   </div>
                   <div className="text-[11px] text-slate-400 font-mono tabular-nums">
                     Tildelt Rating {formatRatingDisplay(activeWhiteBot, boardFormat)}
@@ -2315,7 +2226,7 @@ export const TournamentView: React.FC<TournamentViewProps> = ({
                     >
                       <Cpu className="w-3.5 h-3.5" />
                       <span>
-                        Tren høyest rangerte ({highestRatedStandingRow.bot.mTag} ·{' '}
+                        Tren høyest rangerte ({displayBotTag(highestRatedStandingRow.bot.mTag)} ·{' '}
                         {highestRatedStandingRow.tournamentElo} Elo) i Lab →
                       </span>
                     </button>
@@ -2452,12 +2363,12 @@ export const TournamentView: React.FC<TournamentViewProps> = ({
                                 <div className="font-bold text-white truncate flex items-center gap-1.5">
                                   <span>
                                     {row.bot.isUserBot
-                                      ? row.bot.name
+                                      ? displayBotName(row.bot.name)
                                       : `Generasjon ${formatBotDisplayTag(row.bot)}`}
                                   </span>
                                   {row.bot.isUserBot && (
                                     <span className="text-[10px] font-mono px-1.5 py-0.2 rounded bg-purple-500/25 text-purple-200 border border-purple-400/40">
-                                      Mine botter · Hjerne: {row.bot.attachedBrainMTag || 'M0'}
+                                      Mine botter · Hjerne: {displayBotTag(row.bot.attachedBrainMTag || 'M0')}
                                     </span>
                                   )}
                                   {!row.bot.isUserBot && row.bot.isTournamentTrainedVariant && (
@@ -2476,7 +2387,7 @@ export const TournamentView: React.FC<TournamentViewProps> = ({
                           <td className="py-2.5 px-2 text-center font-mono">
                             {row.bot.isUserBot ? (
                               <span className="px-2 py-1 rounded-lg text-[11px] font-bold bg-purple-500/15 border border-purple-400/30 text-purple-200">
-                                Kopi av {row.bot.attachedBrainMTag || 'M0'}
+                                Kopi av {displayBotTag(row.bot.attachedBrainMTag || 'M0')}
                               </span>
                             ) : (
                               <span className="text-[11px] text-slate-500">–</span>
@@ -2566,7 +2477,7 @@ export const TournamentView: React.FC<TournamentViewProps> = ({
                                       ? 'bg-emerald-400 hover:bg-emerald-300 text-slate-950 shadow'
                                       : 'bg-slate-800 hover:bg-slate-700 border border-slate-700 text-emerald-300'
                                   }`}
-                                  title={`Velg ${row.bot.mTag} (${row.tournamentElo} Elo) som kandidat og frossen motstander i 5×5 Treningslab`}
+                                  title={`Velg ${displayBotTag(row.bot.mTag)} (${row.tournamentElo} Elo) som kandidat og frossen motstander i 5×5 Treningslab`}
                                 >
                                   {highestRatedStandingRow?.bot.id === row.bot.id
                                     ? '★ Tren #1 i Lab'
@@ -2614,7 +2525,7 @@ export const TournamentView: React.FC<TournamentViewProps> = ({
                       {onTrainBotInLab && (
                         <td className="py-2 px-2.5 text-right text-emerald-300">
                           {highestRatedStandingRow
-                            ? `Høyest: ${highestRatedStandingRow.bot.mTag}`
+                            ? `Høyest: ${displayBotTag(highestRatedStandingRow.bot.mTag)}`
                             : '—'}
                         </td>
                       )}
@@ -2723,14 +2634,14 @@ export const TournamentView: React.FC<TournamentViewProps> = ({
                           <div className="flex flex-col gap-1 min-w-0 flex-1 font-mono text-xs">
                             <div className="flex items-center gap-1.5">
                               <span className="w-2.5 h-2.5 rounded-xs bg-white inline-block shrink-0" />
-                              <span className="font-bold text-white">{wBot?.mTag}</span>
+                              <span className="font-bold text-white">{displayBotTag(wBot?.mTag ?? '')}</span>
                               <span className="text-slate-400 text-[10px]">
                                 ({wBot ? formatRatingDisplay(wBot, boardFormat) : '–'})
                               </span>
                             </div>
                             <div className="flex items-center gap-1.5">
                               <span className="w-2.5 h-2.5 rounded-xs bg-slate-700 border border-slate-500 inline-block shrink-0" />
-                              <span className="font-bold text-slate-200">{bBot?.mTag}</span>
+                              <span className="font-bold text-slate-200">{displayBotTag(bBot?.mTag ?? '')}</span>
                               <span className="text-slate-400 text-[10px]">
                                 ({bBot ? formatRatingDisplay(bBot, boardFormat) : '–'})
                               </span>

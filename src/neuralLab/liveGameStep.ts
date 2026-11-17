@@ -2,7 +2,7 @@ import { Chess } from 'chess.js';
 import { MlpValueNetwork } from './mlpNetwork';
 import { SeededRandom } from './prng';
 import { INPUT_DIM_6X6, selectMoveNative6x6 } from './sixBySixBrain';
-import { INPUT_DIM_8X8, positionKey8x8, selectMoveNative8x8 } from './eightByEightBrain';
+import { INPUT_DIM_8X8, positionKey8x8, selectMoveNative8x8WithDepth } from './eightByEightBrain';
 import { selectMoveWith5x5Transfer8x8WithDepth, Move8x8Selection } from './depthSearch8x8';
 import { State6x6, selectMoveWith5x5Transfer6x6 } from './multiBoardTransferEngine';
 import type { TournamentMove5x5 } from './matchRunner';
@@ -71,7 +71,7 @@ export function liveStep6x6(
 
 /**
  * Ett 8×8-halvtrekk. Endrer `chess` og repetisjonsmappen på stedet, som playOneGame gjør.
- * 842-nett spiller alltid D0. Andre nett bruker 5×5-overføringen med søkedybde.
+ * 842-nett spiller med botens dybde (D0 eller D1). Andre nett bruker 5×5-overføringen med søkedybde.
  * `pliesBefore` er antall halvtrekk som allerede er spilt i partiet.
  */
 export function liveStep8x8(
@@ -85,7 +85,8 @@ export function liveStep8x8(
   const activeDepth = moverTurn === 1 ? o.whiteDepth : o.blackDepth;
   let sel: Move8x8Selection;
   if (activeNet.inputDim === INPUT_DIM_8X8) {
-    sel = selectMoveNative8x8(
+    sel = selectMoveNative8x8WithDepth(
+      activeDepth,
       chess,
       activeNet,
       o.rng,

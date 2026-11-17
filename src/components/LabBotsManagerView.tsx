@@ -28,6 +28,7 @@ import {
   RATING_TIER_TEXT_CLASS,
   MIN_RATING_GAMES,
 } from '../neuralLab/brainInspection';
+import { displayBotName, displayBotTag } from '../neuralLab/botDisplayName';
 
 interface LabBotsManagerViewProps {
   labBots: LabTournamentBot[];
@@ -180,7 +181,7 @@ export const LabBotsManagerView: React.FC<LabBotsManagerViewProps> = ({
     const { checkpoint } = await loadLatestValidCheckpointFromIDB();
     if (!checkpoint) {
       setStatusMessage(
-        'Fant ingen lagret økt i 5×5 Treningslab ennå. Bruk knappen for å bygge M0–M22.'
+        'Fant ingen lagret økt i 5×5 Treningslab ennå. Bruk knappen for å bygge 5M0–5M22.'
       );
       return;
     }
@@ -216,7 +217,7 @@ export const LabBotsManagerView: React.FC<LabBotsManagerViewProps> = ({
     await saveTournamentBotsToIDB(merged);
     onUpdateLabBots(merged, selectedTournamentBotIds);
     setStatusMessage(
-      `Synkroniserte ${extracted.length} modellversjoner fra 5×5 Treningslab og bevarte eksisterende ratinger (totalt ${merged.length} versjoner M0–M${Math.max(0, merged.length - 1)} klare i listen).`
+      `Synkroniserte ${extracted.length} modellversjoner fra 5×5 Treningslab og bevarte eksisterende ratinger (totalt ${merged.length} versjoner 5M0–5M${Math.max(0, merged.length - 1)} klare i listen).`
     );
   };
 
@@ -271,7 +272,7 @@ export const LabBotsManagerView: React.FC<LabBotsManagerViewProps> = ({
           <div>
             <div className="flex flex-wrap items-center gap-2">
               <h1 className="text-lg sm:text-xl font-bold text-white tracking-tight">
-                Våre treningsbotter (M0–M22)
+                Våre treningsbotter (5M0–5M22)
               </h1>
               <span className="px-2.5 py-0.5 rounded-md bg-amber-400/20 border border-amber-400/40 text-amber-300 text-xs font-mono font-bold">
                 {labBots.length} versjoner i listen
@@ -471,7 +472,7 @@ export const LabBotsManagerView: React.FC<LabBotsManagerViewProps> = ({
                     </span>
                   </td>
                   <td className="py-2.5 px-3">
-                    <div className="font-bold text-white font-sans">{ub.name}</div>
+                    <div className="font-bold text-white font-sans">{displayBotName(ub.name)}</div>
                     <div className="text-[11px] text-slate-400">{AVA_BOT_PLAYSTYLE_LABEL}</div>
                   </td>
                   <td className="py-2.5 px-3 text-slate-400">Ingen hjerne</td>
@@ -531,7 +532,7 @@ export const LabBotsManagerView: React.FC<LabBotsManagerViewProps> = ({
                   </td>
                   <td className="py-2.5 px-3">
                     <div className="font-bold text-white font-sans flex flex-wrap items-center gap-1.5">
-                      <span>{bot.name}</span>
+                      <span>{displayBotName(bot.name)}</span>
                       <span className="px-1.5 py-0.5 rounded bg-sky-500/15 border border-sky-500/40 text-[10px] font-mono text-sky-300">
                         {getBotTags(bot).brain}
                       </span>
@@ -542,11 +543,7 @@ export const LabBotsManagerView: React.FC<LabBotsManagerViewProps> = ({
                           {(getBotBrainFormat(bot) === '8x8'
                             ? bot.eightByEightSourceTag
                             : bot.sixBySixSourceTag)
-                            ? ` · fra ${
-                                getBotBrainFormat(bot) === '8x8'
-                                  ? bot.eightByEightSourceTag
-                                  : bot.sixBySixSourceTag
-                              }`
+                            ? ` · fra ${displayBotTag(getBotBrainFormat(bot) === '8x8' ? bot.eightByEightSourceTag ?? '' : bot.sixBySixSourceTag ?? '')}`
                             : ''}
                         </span>
                       )}
@@ -562,7 +559,7 @@ export const LabBotsManagerView: React.FC<LabBotsManagerViewProps> = ({
                     <div className="text-[11px] text-slate-400">{bot.modelVersionId}</div>
                   </td>
                   <td className="py-2.5 px-3 text-sky-300 font-bold">
-                    {bot.defeatedRefId || 'Startanker (M0)'}
+                    {displayBotTag(bot.defeatedRefId ?? '') || 'Startanker (5M0)'}
                   </td>
                   <td className="py-2.5 px-3">
                     {bot.qualifyingWinRate !== null ? (
@@ -635,7 +632,7 @@ export const LabBotsManagerView: React.FC<LabBotsManagerViewProps> = ({
         <div className="flex items-center gap-2">
           <ShieldCheck className="w-4 h-4 text-sky-400 shrink-0" />
           <span>
-            Alle {labBots.length} versjoner (M0–M22) bruker det eksakte 5×5 MLP-verdinettverket fra treningslaboratoriet.
+            Alle {labBots.length} versjoner (5M0–5M22) bruker det eksakte 5×5 MLP-verdinettverket fra treningslaboratoriet.
           </span>
         </div>
         <button

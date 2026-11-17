@@ -15,7 +15,7 @@ import { INPUT_DIM_6X6, selectMoveNative6x6 } from './sixBySixBrain';
 import {
   INPUT_DIM_8X8,
   positionKey8x8,
-  selectMoveNative8x8,
+  selectMoveNative8x8WithDepth,
 } from './eightByEightBrain';
 
 // Gjenbrukt buffer for 6×6-hjerner (478 inntak), så hver trekkvalg slipper ny allokering
@@ -138,11 +138,25 @@ function endKindFromSelector8x8(reason: string | null): GameEndKind {
   }
 }
 
+/** Ett halvtrekk som er spilt, for visning underveis (Duell «Se partiene»). */
+export interface PlyInfo {
+  /** Antall halvtrekk spilt til og med dette trekket (1 for det første). */
+  ply: number;
+  moverTurn: 1 | -1;
+  uci: string;
+  from: number;
+  to: number;
+  /** Brettet etter trekket: 25, 36 eller 64 felt avhengig av brettet. */
+  boardSnapshot: number[];
+  dim: 5 | 6 | 8;
+}
+
 /**
- * Spiller ett parti fra start til slutt med de frosne nettverkene. Samme logikk brukes av
- * turneringen og av Duell-fanen. Stopper når partiet er avsluttet eller maxPlies er nådd.
+ * Spiller ett parti trekk for trekk. Yielder et PlyInfo etter hvert halvtrekk og returnerer
+ * PlayGameResult når partiet er slutt. Rekkefølgen på tilfeldighetskall og resultatet er
+ * identisk med det playOneGame alltid har gjort (playOneGame kjører denne generatoren til ende).
  */
-export function playOneGame(o: PlayGameOptions): PlayGameResult {
+export function* playGameSteps(o: PlayGameOptions): Generator<PlyInfo, PlayGameResult> {
   if (
     o.board !== '6x6' &&
     (o.whiteNet.inputDim === INPUT_DIM_6X6 || o.blackNet.inputDim === INPUT_DIM_6X6)
@@ -182,6 +196,7 @@ export function playOneGame(o: PlayGameOptions): PlayGameResult {
       state6 = sel.nextState;
       plies++;
       lastCandidates = sel.allEvaluations.slice(0, 5);
+      const snapshot = Array.from(state6.board);
       if (recordMoves) {
         moves.push({
           uci: sel.move.uci,
@@ -189,11 +204,20 @@ export function playOneGame(o: PlayGameOptions): PlayGameResult {
           to: sel.move.to,
           moverTurn,
           valueScore: sel.score,
-          boardSnapshot: Array.from(state6.board),
+          boardSnapshot: snapshot,
           plyCount: state6.plyCount,
           halfmoveClock: state6.halfmoveClock,
         });
       }
+      yield {
+        ply: plies,
+        moverTurn,
+        uci: sel.move.uci,
+        from: sel.move.from,
+        to: sel.move.to,
+        boardSnapshot: snapshot,
+        dim: 6,
+      };
     }
     if (state6.isTerminal) {
       terminal = true;
@@ -216,8 +240,9 @@ export function playOneGame(o: PlayGameOptions): PlayGameResult {
       const activeDepth = moverTurn === 1 ? o.whiteDepth : o.blackDepth;
       let sel: Move8x8Selection;
       if (activeNet.inputDim === INPUT_DIM_8X8) {
-        // 842-hjerner spiller alltid D0 (ingen dybde)
-        sel = selectMoveNative8x8(
+        // 842-hjerner spiller med botens dybde (D0 eller D1)
+        sel = selectMoveNative8x8WithDepth(
+          activeDepth,
           chess,
           activeNet,
           o.rng,
@@ -254,6 +279,15 @@ export function playOneGame(o: PlayGameOptions): PlayGameResult {
       isTerm = sel.isTerminal;
       termWinner = sel.terminalWinner;
       termReason = sel.terminationReason;
+      yield {
+        ply: plies,
+        moverTurn,
+        uci: sel.uci,
+        from: sel.fromSq,
+        to: sel.toSq,
+        boardSnapshot: sel.boardSnapshot,
+        dim: 8,
+      };
     }
     if (isTerm) {
       terminal = true;
@@ -278,18 +312,29 @@ export function playOneGame(o: PlayGameOptions): PlayGameResult {
       state = sel.nextState;
       plies++;
       lastCandidates = sel.allEvaluations.slice(0, 5);
+      const uci = formatMove5x5(sel.move);
+      const snapshot = Array.from(state.board);
       if (recordMoves) {
         moves.push({
-          uci: formatMove5x5(sel.move),
+          uci,
           from: sel.move.from,
           to: sel.move.to,
           moverTurn,
           valueScore: sel.score,
-          boardSnapshot: Array.from(state.board),
+          boardSnapshot: snapshot,
           plyCount: state.gamePly,
           halfmoveClock: state.halfmoveClock,
         });
       }
+      yield {
+        ply: plies,
+        moverTurn,
+        uci,
+        from: sel.move.from,
+        to: sel.move.to,
+        boardSnapshot: snapshot,
+        dim: 5,
+      };
     }
     if (state.isTerminal) {
       terminal = true;
@@ -324,4 +369,16 @@ export function playOneGame(o: PlayGameOptions): PlayGameResult {
     moves,
     topCandidatesAtLastMove: lastCandidates,
   };
+}
+
+/**
+ * Spiller ett parti fra start til slutt med de frosne nettverkene. Samme logikk brukes av
+ * turneringen og av Duell-fanen. Stopper når partiet er avsluttet eller maxPlies er nådd.
+ */
+export function playOneGame(o: PlayGameOptions): PlayGameResult {
+  const gen = playGameSteps(o);
+  for (;;) {
+    const step = gen.next();
+    if (step.done) return step.value;
+  }
 }

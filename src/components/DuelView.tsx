@@ -13,8 +13,10 @@ import {
   createNetForBotOnBoard,
   canBotPlayOnBoard,
 } from '../neuralLab/labTournamentBots';
-import { playOneGame, defaultMaxPliesFor } from '../neuralLab/matchRunner';
-import type { GameBoardFormat, GameEndKind } from '../neuralLab/matchRunner';
+import { playOneGame, playGameSteps, defaultMaxPliesFor } from '../neuralLab/matchRunner';
+import type { GameBoardFormat, GameEndKind, PlayGameOptions, PlyInfo } from '../neuralLab/matchRunner';
+import { DuelLiveBoard, DUEL_SPEEDS } from './DuelLiveBoard';
+import type { DuelBotLabel, DuelLivePhase, DuelMoveEntry, DuelSpeed } from './DuelLiveBoard';
 import { BotProfile } from '../types/bot';
 import { createZeroWeightsLike } from '../services/avaBots';
 import { HumanVsBotView } from './HumanVsBotView';
@@ -26,6 +28,7 @@ import {
   effectiveDepth,
   visibleBots,
 } from '../neuralLab/botListFilter';
+import { displayBotName, displayBotTag } from '../neuralLab/botDisplayName';
 
 interface DuelViewProps {
   labBots: LabTournamentBot[];
@@ -60,6 +63,34 @@ interface RunConfig {
   board: GameBoardFormat;
   maxPlies: number;
   total: number;
+  aInfo: DuelBotLabel;
+  bInfo: DuelBotLabel;
+}
+
+/** Partiet som vises trekk for trekk akkurat nå (kun «Se partiene») */
+interface LiveState {
+  gameNo: number;
+  aWhite: boolean;
+  current: PlyInfo | null;
+  moves: DuelMoveEntry[];
+  endNote: string | null;
+}
+
+/** «Bare resultat (raskt)» eller «Se partiene» */
+type ShowMode = 'raskt' | 'se';
+
+const DEFAULT_VISUAL_COUNT = 3;
+const BRAIN_LABEL: Record<Participant['brainFormat'], string> = { '5x5': '5M', '6x6': '6M', '8x8': '8M' };
+
+function botInfo(p: Participant | undefined, depth: number): DuelBotLabel {
+  return {
+    fullName: `${p?.tag ?? '?'}-D${depth}`,
+    brain: !p ? '' : p.isKids ? 'Barn' : BRAIN_LABEL[p.brainFormat],
+  };
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => window.setTimeout(resolve, ms));
 }
 
 const COUNT_PRESETS = [20, 50, 100, 200, 500];
@@ -188,8 +219,8 @@ export const DuelView: React.FC<DuelViewProps> = ({ labBots, userBots }) => {
   const participants = useMemo<Participant[]>(() => {
     const list: Participant[] = labSorted.map((b) => ({
       key: `lab:${b.id}`,
-      label: `${formatBotDisplayTag(b)} · ${b.name}`,
-      tag: b.mTag,
+      label: `${formatBotDisplayTag(b)} · ${displayBotName(b.name)}`,
+      tag: displayBotTag(b.mTag),
       isKids: false,
       weights: b.weights,
       searchDepth: getBotSearchDepth(b),
@@ -201,8 +232,8 @@ export const DuelView: React.FC<DuelViewProps> = ({ labBots, userBots }) => {
       for (const ub of userBots) {
         list.push({
           key: `kids:${ub.id}`,
-          label: `★ ${ub.name}`,
-          tag: ub.name,
+          label: `★ ${displayBotName(ub.name)}`,
+          tag: displayBotName(ub.name),
           isKids: true,
           weights: zero,
           searchDepth: 0,
@@ -229,9 +260,9 @@ export const DuelView: React.FC<DuelViewProps> = ({ labBots, userBots }) => {
   // «Meg mot bot» har eget brettvalg (5×5 og 8×8). Nettene der bygges for 8×8, så 6M-botter (D0) spiller 842-nettet.
   const humanNetByKey = useMemo(() => netByKeyForBoard('8x8'), [labSorted, participants]);
 
-  // 6M-botter (D0) vises i «Meg mot bot»; HumanVsBotView velger selv brett og filtrerer på hjerne
+  // Botter som kan spille på 8×8 (6M og 8M med D0 og D1, 5M og barnebotter). HumanVsBotView velger selv brett og filtrerer på hjerne
   const humanParticipants = useMemo<Participant[]>(
-    () => participants.filter((p) => p.brainFormat !== '6x6' || p.searchDepth === 0),
+    () => participants.filter((p) => canBotPlayOnBoard(p, '8x8')),
     [participants]
   );
 
@@ -252,6 +283,11 @@ export const DuelView: React.FC<DuelViewProps> = ({ labBots, userBots }) => {
   // Hjernefilter per side (tom = alle)
   const [aBrain, setABrain] = useState<Set<string>>(() => new Set());
   const [bBrain, setBBrain] = useState<Set<string>>(() => new Set());
+  // Visning: rask («Bare resultat») eller trekk for trekk («Se partiene»)
+  const [viewMode, setViewMode] = useState<ShowMode>('raskt');
+  const [speed, setSpeed] = useState<DuelSpeed>('normal');
+  const [visAlle, setVisAlle] = useState<boolean>(false);
+  const [visCountInput, setVisCountInput] = useState<number>(DEFAULT_VISUAL_COUNT);
 
   // Hvem spiller: bot mot bot (duellen) eller meg mot bot
   const [mode, setMode] = useState<DuelMode>('bot-mot-bot');
@@ -270,7 +306,14 @@ export const DuelView: React.FC<DuelViewProps> = ({ labBots, userBots }) => {
   const [startedAt, setStartedAt] = useState<number>(0);
   const [endedAt, setEndedAt] = useState<number | null>(null);
   const [now, setNow] = useState<number>(() => Date.now());
+  const [live, setLive] = useState<LiveState | null>(null);
+  const [visualPlaying, setVisualPlaying] = useState<boolean>(false);
+  const [paused, setPaused] = useState<boolean>(false);
+  const [lastStopped, setLastStopped] = useState<boolean>(false);
   const stopRef = useRef<boolean>(false);
+  const pausedRef = useRef<boolean>(false);
+  const skipRef = useRef<boolean>(false);
+  const speedRef = useRef<DuelSpeed>('normal');
 
   useEffect(() => {
     return () => {
@@ -284,19 +327,10 @@ export const DuelView: React.FC<DuelViewProps> = ({ labBots, userBots }) => {
     return () => window.clearInterval(h);
   }, [running]);
 
-  // Hvilke botter som er med per brett:
-  // 5×5: bare 5×5-hjerner. 6×6: D0-5×5-botter, barnebotter og 6×6-hjerner (bare D0).
-  // 8×8: 5×5-hjerner (D1 tillatt) og 8×8-hjerner (bare D0).
-  const boardParticipants: Participant[] = participants.filter((p) => {
-    if (board === '5x5') return p.brainFormat === '5x5';
-    if (board === '6x6') {
-      return p.brainFormat === '6x6' || (p.brainFormat === '5x5' && (p.isKids || p.searchDepth === 0));
-    }
-    return (
-      p.brainFormat === '5x5' ||
-      ((p.brainFormat === '8x8' || p.brainFormat === '6x6') && p.searchDepth === 0)
-    );
-  });
+  // Hvilke botter som er med per brett (regler i canBotPlayOnBoard, labTournamentBots.ts):
+  // 5×5: bare 5×5-hjerner. 6×6: 5×5-botter med D0 (og barnebotter), 6M med D0.
+  // 8×8: 5×5-hjerner (D0 og D1), 6M og 8M (D0 og D1), barnebotter.
+  const boardParticipants: Participant[] = participants.filter((p) => canBotPlayOnBoard(p, board));
   const depthCounts = countByDepth(boardParticipants, board);
   const brainCounts = countByBrain(boardParticipants);
   // Listene for A og B: D-filter, hjernefilter og alfabetisk sortering, hver for seg
@@ -311,7 +345,7 @@ export const DuelView: React.FC<DuelViewProps> = ({ labBots, userBots }) => {
   const aP = pickFrom(aList, aKeyPick ?? defaultAKey);
   const bP = pickFrom(bList, bKeyPick ?? defaultBKey);
 
-  // D1 på 5×5 og 8×8 for 5×5-lab-botter. 6M- og 8M-hjerner er alltid D0, barnebotter er alltid D0.
+  // D1 på 5×5 og 8×8 for 5×5-lab-botter, og på 8×8 for 6M- og 8M-hjerner. Barnebotter er alltid D0.
   const depthAllowed = (p: Participant | undefined) => !!p && canPlayD1(p, board);
   const aD = depthAllowed(aP) ? aDFilter : 0;
   const bD = depthAllowed(bP) ? bDFilter : 0;
@@ -338,6 +372,15 @@ export const DuelView: React.FC<DuelViewProps> = ({ labBots, userBots }) => {
   const maxPliesForBoard = defaultMaxPliesFor(board);
   const canStart = !running && !!aP && !!bP && participants.length > 0;
 
+  // Antall partier som vises trekk for trekk (tallfeltet, eller alle)
+  const visCount = Number.isFinite(visCountInput)
+    ? Math.min(MAX_GAMES, Math.max(1, Math.round(visCountInput)))
+    : DEFAULT_VISUAL_COUNT;
+
+  function speedMs(): number {
+    return DUEL_SPEEDS.find((s) => s.id === speedRef.current)?.ms ?? 1200;
+  }
+
   function startDuel() {
     if (!canStart || !aP || !bP) return;
     const aNet = netByKey.get(aP.key);
@@ -352,36 +395,128 @@ export const DuelView: React.FC<DuelViewProps> = ({ labBots, userBots }) => {
       board,
       maxPlies: maxPliesForBoard,
       total,
+      aInfo: botInfo(aP, aD),
+      bInfo: botInfo(bP, bD),
     };
     stopRef.current = false;
+    skipRef.current = false;
+    pausedRef.current = false;
+    speedRef.current = speed;
     const t0 = Date.now();
+    // Hvor mange av de første partiene som vises trekk for trekk. Alle partier spilles etter samme seed som før.
+    const visualN = viewMode === 'se' ? (visAlle ? total : Math.min(total, visCount)) : 0;
     setRunConfig(cfg);
     setGames([]);
     setStartedAt(t0);
     setNow(t0);
     setEndedAt(null);
+    setLive(null);
+    setPaused(false);
+    setLastStopped(false);
+    setVisualPlaying(visualN > 0);
     setRunning(true);
 
     const tempInput = new Float32Array(INPUT_DIM);
+    // Oppsett for parti nummer i: farger, dybder og seed følger indeksen (samme som før)
+    const gameOpts = (i: number, recordMoves: boolean): PlayGameOptions => {
+      const aWhite = i % 2 === 0;
+      return {
+        board,
+        whiteNet: aWhite ? aNet : bNet,
+        blackNet: aWhite ? bNet : aNet,
+        whiteDepth: aWhite ? aD : bD,
+        blackDepth: aWhite ? bD : aD,
+        rng: new SeededRandom(SEED_BASE + i * 97),
+        tempInput,
+        tieBreakNoise: TIE_BREAK_NOISE,
+        maxPlies: maxPliesForBoard,
+        recordMoves,
+      };
+    };
+
+    // Pause: venter til Fortsett, Neste parti eller Stopp
+    const waitWhilePaused = async () => {
+      while (pausedRef.current && !stopRef.current && !skipRef.current) {
+        await sleep(100);
+      }
+    };
+    // Venter ms, men avbrytes straks ved Neste parti eller Stopp. Ved 0 (Maks) gis bare en runde til tegning.
+    const pauseMs = async (ms: number) => {
+      if (ms <= 0 || skipRef.current) {
+        await sleep(0);
+        return;
+      }
+      const end = Date.now() + ms;
+      while (!skipRef.current && !stopRef.current) {
+        const left = end - Date.now();
+        if (left <= 0) break;
+        await sleep(Math.min(50, left));
+      }
+    };
+    const endPauseMs = () => {
+      const ms = speedMs();
+      // Pausen mellom partier: 1,5–3 s for Rolig/Normal/Lynrask, ingen pause for Maks
+      return ms <= 0 ? 0 : Math.max(1500, Math.min(3000, Math.floor(ms)));
+    };
+
+    // Spiller ett parti trekk for trekk. Returnerer null hvis duellen stoppes midt i partiet (ikke telt).
+    const playVisualGame = async (i: number): Promise<GameRec | null> => {
+      const aWhite = i % 2 === 0;
+      skipRef.current = false;
+      const gen = playGameSteps(gameOpts(i, false));
+      setLive({ gameNo: i + 1, aWhite, current: null, moves: [], endNote: null });
+      let step = gen.next();
+      while (!step.done) {
+        await waitWhilePaused();
+        if (stopRef.current) return null;
+        const info = step.value;
+        setLive((prev) =>
+          prev
+            ? {
+                ...prev,
+                current: info,
+                moves: [...prev.moves, { uci: info.uci, moverTurn: info.moverTurn }],
+              }
+            : prev
+        );
+        await pauseMs(speedMs());
+        if (stopRef.current) return null;
+        step = gen.next();
+      }
+      const res = step.value;
+      const rec: GameRec = {
+        aWhite,
+        result: res.result,
+        endKind: res.endKind,
+        plies: res.plies,
+        aScore: scoreFor(aWhite, res.result),
+      };
+      const winnerText = rec.aScore === 1 ? 'A vant' : rec.aScore === 0 ? 'B vant' : 'Remis';
+      setLive((prev) =>
+        prev ? { ...prev, endNote: `Parti ${i + 1}: ${winnerText} · ${END_LABELS[rec.endKind]}` } : prev
+      );
+      await waitWhilePaused();
+      await pauseMs(endPauseMs());
+      skipRef.current = false;
+      return rec;
+    };
+
     const runGames = async () => {
       let i = 0;
       while (i < total && !stopRef.current) {
+        if (i < visualN) {
+          const rec = await playVisualGame(i);
+          if (!rec) break;
+          setGames((prev) => [...prev, rec]);
+          i++;
+          if (i >= visualN) setVisualPlaying(false);
+          continue;
+        }
         const batch: GameRec[] = [];
         const batchStart = performance.now();
         while (i < total && !stopRef.current && performance.now() - batchStart < BATCH_MS) {
           const aWhite = i % 2 === 0;
-          const res = playOneGame({
-            board,
-            whiteNet: aWhite ? aNet : bNet,
-            blackNet: aWhite ? bNet : aNet,
-            whiteDepth: aWhite ? aD : bD,
-            blackDepth: aWhite ? bD : aD,
-            rng: new SeededRandom(SEED_BASE + i * 97),
-            tempInput,
-            tieBreakNoise: TIE_BREAK_NOISE,
-            maxPlies: maxPliesForBoard,
-            recordMoves: false,
-          });
+          const res = playOneGame(gameOpts(i, false));
           batch.push({
             aWhite,
             result: res.result,
@@ -396,6 +531,10 @@ export const DuelView: React.FC<DuelViewProps> = ({ labBots, userBots }) => {
         }
         await new Promise<void>((resolve) => setTimeout(resolve, 0));
       }
+      pausedRef.current = false;
+      setPaused(false);
+      setVisualPlaying(false);
+      setLastStopped(stopRef.current);
       setRunning(false);
       setEndedAt(Date.now());
     };
@@ -404,6 +543,25 @@ export const DuelView: React.FC<DuelViewProps> = ({ labBots, userBots }) => {
 
   function stopDuel() {
     stopRef.current = true;
+    pausedRef.current = false;
+    setPaused(false);
+  }
+
+  function togglePause() {
+    pausedRef.current = !pausedRef.current;
+    setPaused(pausedRef.current);
+  }
+
+  // Neste parti: spill det pågående partiet ferdig raskt og gå videre
+  function skipGame() {
+    skipRef.current = true;
+    pausedRef.current = false;
+    setPaused(false);
+  }
+
+  function changeSpeed(s: DuelSpeed) {
+    speedRef.current = s;
+    setSpeed(s);
   }
 
   const stats = useMemo(
@@ -441,6 +599,14 @@ export const DuelView: React.FC<DuelViewProps> = ({ labBots, userBots }) => {
   const runTotal = runConfig?.total ?? total;
   const etaMs =
     running && played > 0 ? ((runTotal - played) * elapsedMs) / played : null;
+
+  const livePhase: DuelLivePhase = running
+    ? visualPlaying
+      ? 'visning'
+      : 'bakgrunn'
+    : lastStopped
+    ? 'stoppet'
+    : 'ferdig';
 
   const boardOptions: { id: GameBoardFormat | '7x7'; label: string; enabled: boolean }[] = [
     { id: '5x5', label: '5×5', enabled: true },
@@ -605,6 +771,66 @@ export const DuelView: React.FC<DuelViewProps> = ({ labBots, userBots }) => {
           </p>
         </div>
 
+        <div className="space-y-2">
+          <div className="text-xs text-slate-400 font-semibold">Visning</div>
+          <div className="flex flex-wrap gap-2">
+            <Pill active={viewMode === 'raskt'} disabled={running} onClick={() => setViewMode('raskt')}>
+              Bare resultat (raskt)
+            </Pill>
+            <Pill active={viewMode === 'se'} disabled={running} onClick={() => setViewMode('se')}>
+              Se partiene
+            </Pill>
+          </div>
+          {viewMode === 'se' && (
+            <div className="space-y-3 rounded-xl bg-slate-950/60 border border-slate-800 p-3">
+              <div className="space-y-2">
+                <div className="text-xs text-slate-400 font-semibold">Fart</div>
+                <div className="flex flex-wrap gap-2">
+                  {DUEL_SPEEDS.map((s) => (
+                    <Pill
+                      key={s.id}
+                      active={speed === s.id}
+                      disabled={running}
+                      onClick={() => changeSpeed(s.id)}
+                    >
+                      {s.label}
+                    </Pill>
+                  ))}
+                </div>
+              </div>
+              <div className="space-y-2">
+                <div className="text-xs text-slate-400 font-semibold">Hvor mange partier skal vises</div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <Pill active={!visAlle} disabled={running} onClick={() => setVisAlle(false)}>
+                    De første
+                  </Pill>
+                  <input
+                    type="number"
+                    min={1}
+                    max={MAX_GAMES}
+                    value={visCountInput}
+                    disabled={running || visAlle}
+                    onChange={(e) => setVisCountInput(Number(e.target.value))}
+                    className="w-20 bg-slate-950 border border-slate-700 rounded-lg px-2 py-1.5 text-sm font-mono text-slate-100 disabled:opacity-50"
+                  />
+                  <span className="text-xs text-slate-400">partier</span>
+                  <Pill active={visAlle} disabled={running} onClick={() => setVisAlle(true)}>
+                    Alle
+                  </Pill>
+                </div>
+                <p className="text-[11px] text-slate-500">
+                  Resten av partiene spilles raskt i bakgrunnen og telles i resultatet.
+                </p>
+              </div>
+              {(aD === 1 || bD === 1) && (
+                <p className="text-[11px] text-amber-300">
+                  D1 er tregere: ett trekk kan ta lang tid, særlig på 8×8.
+                </p>
+              )}
+            </div>
+          )}
+        </div>
+
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
           {renderBotCard('A', 'Bot A', aP, aList, aBrain, aDFilter)}
           {renderBotCard('B', 'Bot B', bP, bList, bBrain, bDFilter)}
@@ -631,6 +857,30 @@ export const DuelView: React.FC<DuelViewProps> = ({ labBots, userBots }) => {
           )}
         </div>
       </section>
+
+      {/* Se partiene: brettet mens partiene spilles, og siste stilling etterpå */}
+      {viewMode === 'se' && live && runConfig && (
+        <DuelLiveBoard
+          dim={runConfig.board === '8x8' ? 8 : runConfig.board === '6x6' ? 6 : 5}
+          botA={runConfig.aInfo}
+          botB={runConfig.bInfo}
+          aWhite={live.aWhite}
+          current={live.current}
+          moves={live.moves}
+          maxPlies={runConfig.maxPlies}
+          gameNo={live.gameNo}
+          gameTotal={runConfig.total}
+          score={{ aWins: stats.total.w, bWins: stats.total.l, draws: stats.total.d }}
+          phase={livePhase}
+          paused={paused}
+          speed={speed}
+          endNote={live.endNote}
+          onTogglePause={togglePause}
+          onNext={skipGame}
+          onSpeedChange={changeSpeed}
+          onStop={stopDuel}
+        />
+      )}
 
       {/* Resultat */}
       <section className="rounded-2xl bg-slate-900 border border-slate-800 p-4 sm:p-5 space-y-5">

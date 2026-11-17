@@ -11,6 +11,7 @@ import {
 } from './labTournamentBots';
 import { getRegisteredRating } from './brainInspection';
 import { buildDepthComparisonRows } from './depthComparison';
+import { displayBotTag } from './botDisplayName';
 
 /** Standard økning per versjon når for få D0-botter er målt. */
 export const DEFAULT_STEP_PER_VERSION = 12;
@@ -199,7 +200,7 @@ function provisionalFor(
       const sourceRating = effectiveRating(source, ctx, guard, nextVisited);
       return {
         rating: Math.round(sourceRating),
-        explanation: `Utvidet fra ${source.mTag} (${sourceRating})`,
+        explanation: `Utvidet fra ${displayBotTag(source.mTag)} (${sourceRating})`,
       };
     }
   }
@@ -219,14 +220,14 @@ function provisionalFor(
     const sourceTag = source?.mTag ?? bot.eightByEightSourceTag;
     const sourceIs6x6 = source ? isSixBySixBrainBot(source) : /^6M\d+/.test(sourceTag ?? '');
     if (sourceIs6x6 && source?.id !== bot.id) {
-      return fallback(`Utvidet fra ${sourceTag} (ikke målt)`);
+      return fallback(`Utvidet fra ${displayBotTag(sourceTag ?? '')} (ikke målt)`);
     }
     if (source && source.id !== bot.id && getBotFormatGames(source, '8x8') > 0) {
       const sourceRating = getBotFormatRating(source, '8x8');
       if (sourceRating !== null) {
         return {
           rating: Math.round(sourceRating),
-          explanation: `Utvidet fra ${source.mTag} (${Math.round(sourceRating)})`,
+          explanation: `Utvidet fra ${displayBotTag(source.mTag)} (${Math.round(sourceRating)})`,
         };
       }
     }
@@ -245,7 +246,7 @@ function provisionalFor(
     const basis = step.usedDefault ? '(standard)' : `(snitt av ${step.basisCount} målte)`;
     return {
       rating: Math.round(parentRating + step.step),
-      explanation: `${parent.mTag} (${parentRating}) + ${step.step} per versjon ${basis}`,
+      explanation: `${displayBotTag(parent.mTag)} (${parentRating}) + ${step.step} per versjon ${basis}`,
     };
   }
 

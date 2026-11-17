@@ -33,6 +33,7 @@ import {
   buildEightByEightStartBot,
   saveTournamentBotsToIDB,
 } from '../neuralLab/labTournamentBots';
+import { displayBotTag } from '../neuralLab/botDisplayName';
 
 export interface EightByEightTrainingLabViewProps {
   labTournamentBots: LabTournamentBot[];
@@ -354,7 +355,7 @@ export const EightByEightTrainingLabView: React.FC<EightByEightTrainingLabViewPr
         runStart = newStart;
         runOpponent = newStart;
         nextIndex = index + 1;
-        creationText = `Ny 8×8-rekke: ${newStart.mTag} ble laget som utvidet kopi av ${source.mTag} (${filledCount} lite trente ruter fylt) og lagret i Treningsbotter.`;
+        creationText = `Ny 8×8-rekke: ${displayBotTag(newStart.mTag)} ble laget som utvidet kopi av ${displayBotTag(source.mTag)} (${filledCount} lite trente ruter fylt) og lagret i Treningsbotter.`;
       } else {
         // Fortsett rekken: trener videre fra valgt 8×8-bot mot valgt motstander
         runStart = startBotObj;
@@ -511,8 +512,8 @@ export const EightByEightTrainingLabView: React.FC<EightByEightTrainingLabViewPr
           }
 
           showTemporaryToast(
-            `Ny bot ${promoted.refId} laget og lagret i Treningsbotter (slo ${
-              promoted.defeatedRefId
+            `Ny bot ${displayBotTag(promoted.refId)} laget og lagret i Treningsbotter (slo ${
+              displayBotTag(promoted.defeatedRefId ?? '')
             }, ${(promoted.winRate * 100).toFixed(1)} %). Den blir neste motstander.`
           );
         }
@@ -623,8 +624,8 @@ export const EightByEightTrainingLabView: React.FC<EightByEightTrainingLabViewPr
   const summaryText = !startBotObj
     ? 'Fant ingen bot å trene fra.'
     : startIsSix
-    ? `Ny 8×8-rekke utvidet fra ${startBotObj.mTag} · D0 · ${summaryGoalText} · ${summaryRuleText}`
-    : `Trener videre fra ${startBotObj.mTag} mot ${opponentBotObj?.mTag ?? '—'} · D0 · ${summaryGoalText} · ${summaryRuleText}`;
+    ? `Ny 8×8-rekke utvidet fra ${displayBotTag(startBotObj.mTag)} · D0 · ${summaryGoalText} · ${summaryRuleText}`
+    : `Trener videre fra ${displayBotTag(startBotObj.mTag)} mot ${opponentBotObj?.mTag ?? '—'} · D0 · ${summaryGoalText} · ${summaryRuleText}`;
 
   return (
     <div className="w-full max-w-[1600px] mx-auto px-3 sm:px-6 py-4 space-y-5 text-slate-100">
@@ -673,7 +674,7 @@ export const EightByEightTrainingLabView: React.FC<EightByEightTrainingLabViewPr
             {status === 'running' ? 'TRENER NÅ' : 'KLAR / STOPPET'}
           </span>
           <span className="px-2.5 py-1 rounded-lg bg-slate-900 border border-white/10 text-sky-300">
-            Motstander: <strong>{activeRefId}</strong>
+            Motstander: <strong>{displayBotTag(activeRefId)}</strong>
           </span>
           <span className="px-2.5 py-1 rounded-lg bg-slate-900 border border-white/10 text-amber-300">
             Mål: <strong>&ge; {thresholdPct} % seier</strong>
@@ -719,7 +720,7 @@ export const EightByEightTrainingLabView: React.FC<EightByEightTrainingLabViewPr
                   const rating = is6 ? getBotFormatRating(b, '6x6') : getBotFormatRating(b, '8x8');
                   return (
                     <option key={b.id} value={b.id}>
-                      {`${b.mTag} · ${is6 ? '6×6' : '8×8'}: ${rating ?? 'ikke målt'}`}
+                      {`${displayBotTag(b.mTag)} · ${is6 ? '6×6' : '8×8'}: ${rating ?? 'ikke målt'}`}
                     </option>
                   );
                 })}
@@ -749,7 +750,7 @@ export const EightByEightTrainingLabView: React.FC<EightByEightTrainingLabViewPr
                   >
                     {eightBotsNewest.map((b) => (
                       <option key={b.id} value={b.id}>
-                        {`${b.mTag} · ${b.optimizerSteps.toLocaleString('nb-NO')} steg`}
+                        {`${displayBotTag(b.mTag)} · ${b.optimizerSteps.toLocaleString('nb-NO')} steg`}
                       </option>
                     ))}
                   </select>
@@ -1067,7 +1068,7 @@ export const EightByEightTrainingLabView: React.FC<EightByEightTrainingLabViewPr
                   <div className="flex items-center gap-2">
                     <Eye className="w-4 h-4 text-sky-400" />
                     <h2 className="text-sm font-bold text-white">
-                      {`Kandidat mot Frossen ${activeRefId} (8×8)`}
+                      {`Kandidat mot Frossen ${displayBotTag(activeRefId)} (8×8)`}
                     </h2>
                   </div>
                 </div>
@@ -1222,7 +1223,7 @@ export const EightByEightTrainingLabView: React.FC<EightByEightTrainingLabViewPr
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div className="text-xs font-mono text-slate-300">
                     Pågående måleblokk <strong>#{(lab ? lab.blockCounter : 0) + 1}</strong> mot{' '}
-                    <strong className="text-sky-300">{blk.refId || '—'}</strong>:
+                    <strong className="text-sky-300">{displayBotTag(blk.refId ?? '') || '—'}</strong>:
                   </div>
                   <div className="text-xs font-mono font-bold text-sky-300">
                     {liveDecided} / {neededDecided} avgjorte partier ({Math.round(blockProgressPct)} %)
@@ -1350,10 +1351,10 @@ export const EightByEightTrainingLabView: React.FC<EightByEightTrainingLabViewPr
                         <tr key={row.refId} className="hover:bg-white/5">
                           <td className="p-2.5">
                             <span className="px-2.5 py-1 rounded-lg bg-emerald-400 text-slate-950 font-bold">
-                              {row.refId}
+                              {displayBotTag(row.refId ?? '')}
                             </span>
                           </td>
-                          <td className="p-2.5 text-sky-300 font-bold">Mot {row.defeatedRefId ?? '—'}</td>
+                          <td className="p-2.5 text-sky-300 font-bold">Mot {displayBotTag(row.defeatedRefId ?? '—')}</td>
                           <td className="p-2.5">
                             <span className="px-2 py-0.5 rounded bg-emerald-500/20 border border-emerald-400/40 text-emerald-300 font-bold">
                               {(row.winRate * 100).toFixed(1)} %
@@ -1371,7 +1372,7 @@ export const EightByEightTrainingLabView: React.FC<EightByEightTrainingLabViewPr
                           </td>
                           <td className="p-2.5 text-slate-300">{formatIsoTimestamp(row.createdAtIso)}</td>
                           <td className="p-2.5 text-slate-400 italic">
-                            {row.sourceTag ? `Utvidet fra ${row.sourceTag} (ikke målt)` : 'Ikke målt'}
+                            {row.sourceTag ? `Utvidet fra ${displayBotTag(row.sourceTag ?? '')} (ikke målt)` : 'Ikke målt'}
                           </td>
                           <td className="p-2.5">
                             <span className="px-2 py-0.5 rounded bg-sky-500/15 border border-sky-400/40 text-sky-200 text-[10px]">

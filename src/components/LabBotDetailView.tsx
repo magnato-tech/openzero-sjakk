@@ -31,6 +31,7 @@ import {
   MIN_RATING_GAMES,
   LayerStats,
 } from '../neuralLab/brainInspection';
+import { displayBotName, displayBotTag } from '../neuralLab/botDisplayName';
 
 interface LabBotDetailViewProps {
   bot: LabTournamentBot;
@@ -614,7 +615,7 @@ export const LabBotDetailView: React.FC<LabBotDetailViewProps> = ({
   const weightLength = bot.weights?.params?.length ?? 0;
   const sourceLabel = SOURCE_LABEL[bot.source];
   const typeLabel = bot.isTournamentTrainedVariant
-    ? `${sourceLabel} · variant #${bot.variantNumber} av M${bot.parentGenerationIndex}`
+    ? `${sourceLabel} · variant #${bot.variantNumber} av 5M${bot.parentGenerationIndex}`
     : sourceLabel;
 
   return (
@@ -636,7 +637,7 @@ export const LabBotDetailView: React.FC<LabBotDetailViewProps> = ({
             >
               {formatBotDisplayTag(bot)}
             </span>
-            <h1 className="text-xl sm:text-2xl font-bold text-white tracking-tight">{bot.name}</h1>
+            <h1 className="text-xl sm:text-2xl font-bold text-white tracking-tight">{displayBotName(bot.name)}</h1>
           </div>
           <div className="text-xs text-slate-400 font-mono">{bot.modelVersionId}</div>
         </div>
@@ -646,7 +647,7 @@ export const LabBotDetailView: React.FC<LabBotDetailViewProps> = ({
       <Section title="1. Hvem botten er">
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
           <InfoTile label="Bot-ID" value={bot.id} mono />
-          <InfoTile label="M-nummer" value={bot.mTag} mono />
+          <InfoTile label="M-nummer" value={displayBotTag(bot.mTag)} mono />
           <InfoTile label="Generasjon" value={nb(bot.generationIndex)} mono />
           <div className="bg-slate-950/70 border border-slate-800 rounded-xl px-3.5 py-3 min-w-0 sm:col-span-2 lg:col-span-3">
             <div className="text-[11px] uppercase text-slate-500 tracking-wide">Dybde (D)</div>
@@ -663,6 +664,9 @@ export const LabBotDetailView: React.FC<LabBotDetailViewProps> = ({
             </p>
             {getBotSearchDepth(bot) === 0 && onCreateDepthVariant && (
               <div className="mt-3">
+                {getBotBrainFormat(bot) === '6x6' && (
+                  <p className="text-xs text-slate-400 mb-2">D1 er bare spillbar på 8×8.</p>
+                )}
                 {existingDepthVariant ? (
                   <button
                     type="button"
@@ -674,8 +678,9 @@ export const LabBotDetailView: React.FC<LabBotDetailViewProps> = ({
                 ) : confirmingDepthVariant ? (
                   <div className="flex flex-col gap-2 rounded-lg border border-sky-500/40 bg-sky-500/10 p-3">
                     <p className="text-xs text-sky-100 leading-relaxed">
-                      Lage {bot.mTag}-D1? Den får samme hjerne (vekter) som {bot.mTag}-D0, ser ett
-                      halvtrekk lenger, og starter uten rating («Ikke målt»). {bot.mTag}-D0 endres ikke.
+                      Lage {displayBotTag(bot.mTag)}-D1? Den får samme hjerne (vekter) som {displayBotTag(bot.mTag)}-D0, ser ett
+                      halvtrekk lenger, og starter uten rating («Ikke målt»). {displayBotTag(bot.mTag)}-D0 endres ikke.
+                      {getBotBrainFormat(bot) === '6x6' && ' D1 er bare spillbar på 8×8.'}
                     </p>
                     <div className="flex flex-wrap gap-2">
                       <button
@@ -683,7 +688,7 @@ export const LabBotDetailView: React.FC<LabBotDetailViewProps> = ({
                         onClick={handleCreateDepthVariant}
                         className="px-3 py-1.5 rounded-lg bg-sky-500 hover:bg-sky-400 text-xs font-bold text-slate-950 transition-colors cursor-pointer"
                       >
-                        Ja, lag {bot.mTag}-D1
+                        Ja, lag {displayBotTag(bot.mTag)}-D1
                       </button>
                       <button
                         type="button"
@@ -746,7 +751,7 @@ export const LabBotDetailView: React.FC<LabBotDetailViewProps> = ({
           <InfoTile label="Avgjorte partier" value={nb(bot.decidedGames)} mono />
           <InfoTile label="Treningssteg" value={nb(bot.optimizerSteps)} mono />
           <InfoTile label="Treningstid" value={formatDuration(bot.trainingMs)} mono />
-          <InfoTile label="Slo referanse" value={bot.defeatedRefId || 'Startanker (M0)'} />
+          <InfoTile label="Slo referanse" value={displayBotTag(bot.defeatedRefId ?? '') || 'Startanker (5M0)'} />
           <InfoTile
             label="Seiersandel da den kvalifiserte"
             value={bot.qualifyingWinRate !== null ? `${nb(bot.qualifyingWinRate * 100, 1)} %` : '–'}

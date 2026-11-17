@@ -4,6 +4,7 @@ import { GameStatus, PieceColor } from '../types/chess';
 import { BotProfile, DEFAULT_BOT } from '../types/bot';
 import { BotEmotion, BotEmotionData } from '../types/emotion';
 import { Dice5, Sparkles, ChevronRight, Users, Smile } from 'lucide-react';
+import { displayBotName } from '../neuralLab/botDisplayName';
 
 interface OpponentCardProps {
   isThinking: boolean;
@@ -30,19 +31,19 @@ export const OpponentCard: React.FC<OpponentCardProps> = ({
   const speechText = emotionData?.speechText || (
     gameStatus.isOver
       ? gameStatus.winner === 'w'
-        ? `Gratulerer med seieren! Du fant sjakkmatt mot ${activeBot.name}.`
+        ? `Gratulerer med seieren! Du fant sjakkmatt mot ${displayBotName(activeBot.name)}.`
         : gameStatus.winner === 'b'
-        ? `Oi, sjakkmatt! ${activeBot.name} traff visst blink. Godt kjempet!`
+        ? `Oi, sjakkmatt! ${displayBotName(activeBot.name)} traff visst blink. Godt kjempet!`
         : 'Partiet endte med remis! Det var et spennende parti.'
       : gameStatus.inCheck
       ? turn === 'w'
         ? 'Pass på kongen din! Den står i sjakk nå.'
-        : `Hjelp! Kongen til ${activeBot.name} er i sjakk!`
+        : `Hjelp! Kongen til ${displayBotName(activeBot.name)} er i sjakk!`
       : isThinking
       ? 'Beregner alle lovlige trekk og gjør mitt beste...'
       : turn === 'w'
       ? 'Din tur! Ta deg god tid til å finne et smart trekk.'
-      : `${activeBot.name} gjør seg klar til å trekke...`
+      : `${displayBotName(activeBot.name)} gjør seg klar til å trekke...`
   );
 
   return (
@@ -72,7 +73,7 @@ export const OpponentCard: React.FC<OpponentCardProps> = ({
                 onClick={() => onOpenProfile?.(activeBot.id)}
                 className="text-base font-bold text-slate-100 hover:text-amber-400 transition-colors text-left flex items-center gap-1 group cursor-pointer"
               >
-                <span>{activeBot.name}</span>
+                <span>{displayBotName(activeBot.name)}</span>
                 <ChevronRight className="w-3.5 h-3.5 text-slate-500 group-hover:text-amber-400 group-hover:translate-x-0.5 transition-all" />
               </button>
               <span className="text-[10px] font-semibold tracking-wide uppercase px-2 py-0.5 rounded-full bg-amber-500/10 text-amber-400 border border-amber-500/30 flex items-center gap-1">
@@ -136,7 +137,7 @@ export const OpponentCard: React.FC<OpponentCardProps> = ({
         <Sparkles className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
         <div>
           <span className="font-semibold text-slate-300">
-            {activeBot.name} ({activeBot.version}):{' '}
+            {displayBotName(activeBot.name)} ({activeBot.version}):{' '}
           </span>
           <span>
             {activeBot.status}. Selvlærende nevrale nettverk og egne modellvekter aktiveres i en senere versjon.

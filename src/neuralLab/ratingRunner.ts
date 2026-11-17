@@ -10,6 +10,7 @@
  * ved publisering.
  */
 import type { LabTournamentBot, PlayableBoardFormat } from './labTournamentBots';
+import { displayBotName, displayBotTag } from './botDisplayName';
 import {
   canBotPlayOnBoard,
   createNetForBotOnBoard,
@@ -24,8 +25,10 @@ import { defaultMaxPliesFor, playOneGame } from './matchRunner';
 import { INPUT_DIM } from './fiveByFiveEngine';
 import type { MlpValueNetwork } from './mlpNetwork';
 import { SeededRandom } from './prng';
+import { pickSample, type SelectionMode, SELECTION_MODES } from './ratingSelection';
 import { createZeroWeightsLike } from '../services/avaBots';
 import {
+  BRIDGE_CATEGORY_MIN,
   BRIDGE_MAX_SE,
   DEFAULT_ENGINE_OPTIONS,
   MAX_EXTERNAL_REPEATS,
@@ -68,8 +71,15 @@ const PREVIOUS_RANKINGS_KEPT = 5;
 const DEFAULT_SEED = 20261117;
 /** Antall partier i en turnering med 8 botter (alle mot alle, hvit og svart). */
 const GAMES_PER_TOURNAMENT_DEFAULT = 56;
+/** Faste brohoder per intern turnering, og plasser til andre botter (8 botter totalt). */
+const INTERNAL_FIXED = 2;
+const INTERNAL_OTHERS = DEFAULT_ENGINE_OPTIONS.tournamentSize - INTERNAL_FIXED;
 /** Fast rating for barnebotter (ankere). */
 const ANCHOR_RATING = DEFAULT_ENGINE_OPTIONS.anchorRating;
+/** Standard utvalgsmetode når ingen er valgt (plan 021). */
+const DEFAULT_SELECTION_MODE: SelectionMode = 'jevnt';
+/** Antatt tid per parti før noen partier er spilt (ms). */
+const DEFAULT_GAME_MS = 1000;
 
 /** Nøkkel for løpets tilstand i IndexedDB. Aldri botlisten-nøkkelen. */
 const RUN_KEY_PREFIX = 'rating_run_v1_';
@@ -103,7 +113,18 @@ export interface RunnerStatus {
   currentCategory: string | null;
   currentParticipants: { id: string; name: string }[];
   tournamentsDone: number;
+  /** Fullførte sykluser (ekstern fase og intern fase ferdig i alle kategorier). */
   cyclesDone: number;
+  /** Ekstern-runder i pågående syklus. */
+  cycleExternalRounds: number;
+  /** Interne turneringer i pågående syklus. */
+  cycleInternalTournaments: number;
+  /** Ekstern-runder i forrige fullførte syklus. */
+  lastCycleExternalRounds: number;
+  /** Interne turneringer i forrige fullførte syklus. */
+  lastCycleInternalTournaments: number;
+  /** Fremdrift i pågående syklus. */
+  cycleProgress: CycleProgress;
   /** Partier som er forsøkt i pågående turnering (spilt eller hoppet over). */
   gameInTournament: number;
   /** Partier i pågående turnering (56 for 8 botter). */
@@ -142,12 +163,60 @@ export interface BotRow {
   measured: boolean;
   estimated: boolean;
   bridgehead: boolean;
+  /** Botten er ikke valgt i utvalget for sin kategori. Trekkes ikke, har anslått rating (plan 021). */
+  outsideSample: boolean;
+}
+
+/** Utvalg for én kategori (getSelectionInfo). */
+export interface SelectionInfo {
+  category: string;
+  /** Botter i kategorien som kan spille brettet (uten ankere). */
+  total: number;
+  /** Botter i kategorien som er med i utvalget. */
+  selected: number;
+  mode: SelectionMode;
+  /** Valgt grense, eller null for alle. */
+  limit: number | null;
+}
+
+/** Anslag for hvor lang en syklus er (getCycleEstimate). */
+export interface CycleEstimate {
+  games: number;
+  minutes: number;
+}
+
+/** Fremdrift for én kategori i syklusen: botter i utvalget (uten brohoder) som har / ikke har spilt intern. */
+export interface CycleCategoryProgress {
+  category: string;
+  done: number;
+  total: number;
+}
+
+/** Fremdrift i pågående syklus (status.cycleProgress). */
+export interface CycleProgress {
+  phase: 'ekstern' | 'intern';
+  externalRound: number;
+  externalMax: number;
+  categories: CycleCategoryProgress[];
 }
 
 export interface RunnerConfig {
   board: PlayableBoardFormat;
-  mode: 'continuous' | 'count' | 'until';
-  /** Antall turneringer i denne kjøringen (mode 'count'). */
+  /**
+   * 'continuous': til du stopper. 'cycles': et antall sykluser (cycles). 'until': til et klokkeslett.
+   * 'count' er gammel verdi for 'cycles' og tolkes som 'cycles' (med antallet i count).
+   */
+  mode: 'continuous' | 'cycles' | 'until' | 'count';
+  /** Antall sykluser i denne kjøringen (mode 'cycles'). Standard 1. */
+  cycles?: number;
+  /**
+   * Hvor mange botter per kategori som er med (plan 021). Null eller mangler = alle i kategorien.
+   * Standard: ingen grense. Gjelder fra neste turnering og lagres i løpets tilstand.
+   */
+  perCategory?: Record<string, number | null>;
+  /** Hvordan utvalget plukkes. Standard 'jevnt'. */
+  selectionMode?: SelectionMode;
+  /** Gammelt felt for mode 'count': tolkes som antall sykluser. */
   count?: number;
   /** Epoketid i ms (mode 'until'). Sjekkes mellom turneringer. */
   untilMs?: number;
@@ -210,6 +279,11 @@ export interface PersistedRun {
   schedulerState: SchedulerPosition;
   tournamentsDone: number;
   cyclesDone: number;
+  /** Tellere for syklusen som pågår, og for forrige fullførte syklus. Manglende felt betyr 0. */
+  cycleExternalRounds?: number;
+  cycleInternalTournaments?: number;
+  lastCycleExternalRounds?: number;
+  lastCycleInternalTournaments?: number;
   firstExternalDone: boolean;
   startedAtMs: number | null;
   /** Siste rangeringer (høyst fem), eldste først. */
@@ -218,6 +292,19 @@ export interface PersistedRun {
   includeD1?: boolean;
   /** Brohodekravet (±Elo). Manglende felt betyr BRIDGE_MAX_SE. */
   bridgeMaxSe?: number;
+  /** Valgt grense per kategori (plan 021). Manglende felt betyr alle. */
+  perCategory?: Record<string, number>;
+  /** Utvalgsmetode. Manglende felt betyr 'jevnt'. */
+  selectionMode?: SelectionMode;
+  /** Utvalget per kategori: de valgte engine-id-ene. Endres bare ved start, endring eller «Oppdater utvalg». */
+  selection?: Record<string, string[]>;
+  /** Grense og modus som hvert lagret utvalg ble plukket med. */
+  selectionMeta?: Record<string, { limit: number; mode: SelectionMode }>;
+  /** Teller for «Oppdater utvalg», så en ny trekning med tilfeldig modus blir annerledes. */
+  selectionRound?: number;
+  /** Totalt tid og antall spilte partier, for tidsanslaget. */
+  gameMsTotal?: number;
+  gameMsCount?: number;
   updatedAt: string;
 }
 
@@ -297,10 +384,12 @@ function labEngineId(bot: Pick<LabTournamentBot, 'id' | 'weightsChecksum'>): str
   return `${bot.id}#${bot.weightsChecksum}`;
 }
 
-/** 5M-D1: 5×5-botter med søkedybde 1. Kategorien heter «5M-D1» i løpet. */
+/**
+ * D1-bot (5M, 6M eller 8M med søkedybde 1). Kategorien heter «5M-D1», «6M-D1» eller «8M-D1» i løpet.
+ * Barnebotter er ikke med her (de er ikke i labBots).
+ */
 function isD1Bot(bot: Pick<LabTournamentBot, 'brainFormat' | 'searchDepth'>): boolean {
-  const tags = getBotTags(bot);
-  return tags.brain === '5M' && tags.depth === 'D1';
+  return getBotTags(bot).depth === 'D1';
 }
 
 /** Fjerner 8×8-ratingen fra en bot. Andre brett røres ikke. */
@@ -312,6 +401,32 @@ function clear8x8(bot: LabTournamentBot): LabTournamentBot {
   delete gamesByFormat['8x8'];
   delete ratingUpdatedAtByFormat['8x8'];
   return { ...bot, ratingByFormat, gamesByFormat, ratingUpdatedAtByFormat };
+}
+
+/** Gyldige grenser per kategori. null, undefined og tom verdi betyr alle, så de utelates. */
+function normalizeLimits(raw: Record<string, number | null | undefined> | undefined): Record<string, number> {
+  const out: Record<string, number> = {};
+  if (!raw) return out;
+  for (const [cat, v] of Object.entries(raw)) {
+    if (v === null || v === undefined) continue;
+    if (!(Number.isInteger(v) && v >= 1)) {
+      throw new Error(`Antall botter i ${cat} må være et heltall på minst 1`);
+    }
+    out[cat] = v;
+  }
+  return out;
+}
+
+function assertSelectionMode(mode: unknown): SelectionMode {
+  if (typeof mode === 'string' && (SELECTION_MODES as string[]).includes(mode)) return mode as SelectionMode;
+  throw new Error(`Ukjent utvalgsmetode: ${String(mode)}`);
+}
+
+/** Stabil 32-bits hash av kategorinavnet, så hver kategori får sitt eget frø. */
+function hashCategory(cat: string): number {
+  let h = 0;
+  for (let i = 0; i < cat.length; i++) h = (Math.imul(h, 31) + cat.charCodeAt(i)) | 0;
+  return h >>> 0;
 }
 
 // ---------------------------------------------------------------------------
@@ -452,6 +567,12 @@ export class RatingRunner {
   private log: RatingLog = createLog();
   private tournamentsDone = 0;
   private cyclesDone = 0;
+  /** Sykluser fullført i denne kjøringen (for mode 'cycles'). */
+  private cyclesThisRun = 0;
+  private cycleExternalRounds = 0;
+  private cycleInternalTournaments = 0;
+  private lastCycleExternalRounds = 0;
+  private lastCycleInternalTournaments = 0;
   private firstExternalDone = false;
   private startedAtMs: number | null = null;
   private previousRankings: string[][] = [];
@@ -461,6 +582,22 @@ export class RatingRunner {
   private bridgeMaxSe = BRIDGE_MAX_SE;
   /** Ekstern runde nummer N på rad i gjentatt ekstern fase. Undefinert ellers. */
   private externalRepeat: number | undefined = undefined;
+  /** Grense per kategori (antall botter). Kategorier uten grense er med alle. */
+  private perCategory: Record<string, number> = {};
+  private selectionMode: SelectionMode = DEFAULT_SELECTION_MODE;
+  /** Utvalget per kategori: de valgte engine-id-ene. */
+  private selection: Record<string, string[]> = {};
+  /** Grense og modus som hvert utvalg ble plukket med. Utvalget plukkes på nytt når de endrer seg. */
+  private selectionMeta: Record<string, { limit: number; mode: SelectionMode }> = {};
+  /** Teller for «Oppdater utvalg». */
+  private selectionRound = 0;
+  /** Botter (ikke-ankere) som ikke er med i utvalget for sin kategori. */
+  private outsideSet = new Set<string>();
+  /** Deltakerne som kan trekkes: ankere og botter i utvalget. */
+  private active: Participant[] = [];
+  /** Tid brukt på spilte partier (ms), til tidsanslaget. */
+  private gameMsTotal = 0;
+  private gameMsCount = 0;
 
   // Lastet og kjøring
   private loadPromise: Promise<void> | null = null;
@@ -523,7 +660,7 @@ export class RatingRunner {
 
   getStatus(): RunnerStatus {
     const bridgeheads = bridgeheadStatus(
-      this.participants.map(toInfo),
+      this.active.map(toInfo),
       this.estimates,
       this.engineOpts(),
     );
@@ -538,6 +675,11 @@ export class RatingRunner {
       currentParticipants: this.currentParticipants.map((p) => ({ ...p })),
       tournamentsDone: this.tournamentsDone,
       cyclesDone: this.cyclesDone,
+      cycleExternalRounds: this.cycleExternalRounds,
+      cycleInternalTournaments: this.cycleInternalTournaments,
+      lastCycleExternalRounds: this.lastCycleExternalRounds,
+      lastCycleInternalTournaments: this.lastCycleInternalTournaments,
+      cycleProgress: this.cycleProgressNow(),
       gameInTournament: this.gameInTournament,
       gamesInTournament: this.gamesInTournament,
       gamesTotal: this.log.games,
@@ -559,8 +701,8 @@ export class RatingRunner {
       const rating = e && Number.isFinite(e.rating) ? e.rating : p.isAnchor ? ANCHOR_RATING : null;
       return {
         botId: p.id,
-        name: p.name,
-        mTag: p.mTag,
+        name: displayBotName(p.name),
+        mTag: displayBotTag(p.mTag),
         category: p.category,
         generation: p.generation,
         isAnchor: p.isAnchor,
@@ -571,12 +713,95 @@ export class RatingRunner {
         measured: e?.measured ?? false,
         estimated: e?.estimated ?? false,
         bridgehead: e?.bridgehead ?? false,
+        outsideSample: !p.isAnchor && this.outsideSet.has(p.id),
       };
     });
   }
 
   getConvergence(): ConvergenceReport | null {
     return this.convergenceReport;
+  }
+
+  /** Valgt grense per kategori og utvalgsmetode, slik UI skal vise dem. */
+  getSelectionConfig(): { perCategory: Record<string, number>; mode: SelectionMode } {
+    return { perCategory: { ...this.perCategory }, mode: this.selectionMode };
+  }
+
+  /** Antall botter per kategori, og hvor mange som er i utvalget. */
+  getSelectionInfo(): SelectionInfo[] {
+    const byCat = new Map<string, { total: number; selected: number }>();
+    for (const p of this.participants) {
+      if (p.isAnchor) continue;
+      const e = byCat.get(p.category) ?? { total: 0, selected: 0 };
+      e.total++;
+      if (!this.outsideSet.has(p.id)) e.selected++;
+      byCat.set(p.category, e);
+    }
+    return [...byCat.entries()]
+      .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+      .map(([category, v]) => ({
+        category,
+        total: v.total,
+        selected: v.selected,
+        mode: this.selectionMode,
+        limit: this.perCategory[category] ?? null,
+      }));
+  }
+
+  /**
+   * Anslag for en syklus (plan 024): ekstern-runder (1 når brohoder finnes, ellers 4 som anslag)
+   * pluss interne turneringer per kategori med brohode, ceil((utvalg - 2) / 6), minst 1. Bare
+   * botene i utvalget telles. Tiden per parti er løpende snitt av spilte partier (standard 1000 ms).
+   */
+  getCycleEstimate(): CycleEstimate {
+    const members = new Map<string, { size: number; bridges: number }>();
+    for (const p of this.active) {
+      if (p.isAnchor) continue;
+      const e = members.get(p.category) ?? { size: 0, bridges: 0 };
+      e.size++;
+      if (this.estimates.get(p.id)?.bridgehead === true) e.bridges++;
+      members.set(p.category, e);
+    }
+    const anyBridge = [...members.values()].some((e) => e.bridges > 0);
+    const rounds = anyBridge ? 1 : 4;
+    let internal = 0;
+    for (const e of members.values()) {
+      if (e.size < BRIDGE_CATEGORY_MIN || e.bridges === 0) continue;
+      internal += Math.max(1, Math.ceil((e.size - INTERNAL_FIXED) / INTERNAL_OTHERS));
+    }
+    const games = GAMES_PER_TOURNAMENT_DEFAULT * (rounds + internal);
+    const avgMs = this.gameMsCount > 0 ? this.gameMsTotal / this.gameMsCount : DEFAULT_GAME_MS;
+    return { games, minutes: (games * avgMs) / 60000 };
+  }
+
+  /** Fremdrift i pågående syklus, per kategori med minst fire botter i utvalget. */
+  private cycleProgressNow(): CycleProgress {
+    const pos = this.scheduler.getState();
+    const seen = new Set(pos.internalSeen);
+    const byCat = new Map<string, Participant[]>();
+    for (const p of this.active) {
+      if (p.isAnchor) continue;
+      const list = byCat.get(p.category) ?? [];
+      list.push(p);
+      byCat.set(p.category, list);
+    }
+    const categories: CycleCategoryProgress[] = [...byCat.entries()]
+      .filter(([, list]) => list.length >= BRIDGE_CATEGORY_MIN)
+      .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+      .map(([category, list]) => {
+        const nonBridge = list.filter((p) => this.estimates.get(p.id)?.bridgehead !== true);
+        return {
+          category,
+          done: nonBridge.filter((p) => seen.has(p.id)).length,
+          total: nonBridge.length,
+        };
+      });
+    return {
+      phase: Object.keys(pos.internalRuns).length > 0 ? 'intern' : 'ekstern',
+      externalRound: this.cycleExternalRounds,
+      externalMax: MAX_EXTERNAL_REPEATS,
+      categories,
+    };
   }
 
   setBotProvider(fn: BotProvider): void {
@@ -626,7 +851,7 @@ export class RatingRunner {
     if (!this.running) {
       this.message =
         this.tournamentsDone > 0 || this.log.games > 0
-          ? `Løp gjenopprettet: ${this.tournamentsDone} turneringer, ${this.log.games} partier`
+          ? `Løp gjenopprettet: ${this.cyclesDone} sykluser, ${this.log.games} partier`
           : 'Nytt løp. Trykk Start for å begynne.';
     }
     this.notify();
@@ -638,6 +863,8 @@ export class RatingRunner {
     if (!this.running) {
       this.includeD1 = run?.includeD1 === true;
       this.bridgeMaxSe = run?.bridgeMaxSe ?? BRIDGE_MAX_SE;
+      this.perCategory = normalizeLimits(run?.perCategory);
+      this.selectionMode = run?.selectionMode ?? DEFAULT_SELECTION_MODE;
     }
     if (!run) return;
     this.log = deserializeLog(run.logJson);
@@ -645,9 +872,19 @@ export class RatingRunner {
     this.scheduler.setState(run.schedulerState);
     this.tournamentsDone = run.tournamentsDone;
     this.cyclesDone = run.cyclesDone;
+    this.cycleExternalRounds = run.cycleExternalRounds ?? 0;
+    this.cycleInternalTournaments = run.cycleInternalTournaments ?? 0;
+    this.lastCycleExternalRounds = run.lastCycleExternalRounds ?? 0;
+    this.lastCycleInternalTournaments = run.lastCycleInternalTournaments ?? 0;
     this.firstExternalDone = run.firstExternalDone;
     this.startedAtMs = run.startedAtMs;
     this.previousRankings = run.previousRankings.map((r) => [...r]);
+    // Utvalget leses alltid: start() kan ha kjørt før lasting, og utvalget skal fortsatt gjelde
+    this.selection = Object.fromEntries(Object.entries(run.selection ?? {}).map(([k, v]) => [k, [...v]]));
+    this.selectionMeta = { ...(run.selectionMeta ?? {}) };
+    this.selectionRound = run.selectionRound ?? 0;
+    this.gameMsTotal = run.gameMsTotal ?? 0;
+    this.gameMsCount = run.gameMsCount ?? 0;
   }
 
   private async ensureLoaded(): Promise<void> {
@@ -661,11 +898,22 @@ export class RatingRunner {
       schedulerState: this.scheduler.getState(),
       tournamentsDone: this.tournamentsDone,
       cyclesDone: this.cyclesDone,
+      cycleExternalRounds: this.cycleExternalRounds,
+      cycleInternalTournaments: this.cycleInternalTournaments,
+      lastCycleExternalRounds: this.lastCycleExternalRounds,
+      lastCycleInternalTournaments: this.lastCycleInternalTournaments,
       firstExternalDone: this.firstExternalDone,
       startedAtMs: this.startedAtMs,
       previousRankings: this.previousRankings.map((r) => [...r]),
       includeD1: this.includeD1,
       bridgeMaxSe: this.bridgeMaxSe,
+      perCategory: { ...this.perCategory },
+      selectionMode: this.selectionMode,
+      selection: Object.fromEntries(Object.entries(this.selection).map(([k, v]) => [k, [...v]])),
+      selectionMeta: { ...this.selectionMeta },
+      selectionRound: this.selectionRound,
+      gameMsTotal: this.gameMsTotal,
+      gameMsCount: this.gameMsCount,
       updatedAt: new Date(this.now()).toISOString(),
     };
     await this.storage.saveState(this.board, run);
@@ -679,6 +927,11 @@ export class RatingRunner {
     this.scheduler = createScheduler();
     this.tournamentsDone = 0;
     this.cyclesDone = 0;
+    this.cyclesThisRun = 0;
+    this.cycleExternalRounds = 0;
+    this.cycleInternalTournaments = 0;
+    this.lastCycleExternalRounds = 0;
+    this.lastCycleInternalTournaments = 0;
     this.firstExternalDone = false;
     this.startedAtMs = null;
     this.previousRankings = [];
@@ -687,7 +940,9 @@ export class RatingRunner {
     this.consecutiveErrors = 0;
     this.lastError = null;
     this.convergenceReport = null;
-    await this.storage.saveState(this.board, null);
+    // Valgt utvalg og grenser er innstillinger, og beholdes. Uten grenser slettes tilstanden som før.
+    if (Object.keys(this.perCategory).length > 0) await this.persist();
+    else await this.storage.saveState(this.board, null);
     await this.refreshBots();
     this.message = 'Loggen er nullstilt. Trykk Start for å begynne på nytt.';
     this.notify();
@@ -753,30 +1008,81 @@ export class RatingRunner {
     if (config.board !== this.board) {
       throw new Error(`Denne motoren er for ${this.board}, ikke ${config.board}`);
     }
-    if (config.mode === 'count' && !(Number.isInteger(config.count) && (config.count ?? 0) >= 1)) {
-      throw new Error('Antall turneringer må være et heltall på minst 1');
+    // Gammel verdi 'count' tolkes som 'cycles', med antallet i count
+    const legacyCount = config.mode === 'count';
+    const runMode: RunnerConfig['mode'] = legacyCount ? 'cycles' : config.mode;
+    const cycles = legacyCount ? (config.count ?? config.cycles ?? 1) : (config.cycles ?? 1);
+    if (runMode === 'cycles' && !(Number.isInteger(cycles) && cycles >= 1)) {
+      throw new Error('Antall sykluser må være et heltall på minst 1');
     }
-    if (config.mode === 'until' && !Number.isFinite(config.untilMs)) {
+    if (runMode === 'until' && !Number.isFinite(config.untilMs)) {
       throw new Error('Sluttidspunkt mangler');
     }
-    const cfg: RunnerConfig = { ...config, restMs: Math.max(0, config.restMs ?? 0) };
+    const cfg: RunnerConfig = { ...config, mode: runMode, cycles, restMs: Math.max(0, config.restMs ?? 0) };
     if (config.bridgeMaxSe !== undefined && !(Number.isFinite(config.bridgeMaxSe) && config.bridgeMaxSe > 0)) {
       throw new Error('Brohodekravet må være et positivt tall');
     }
+    // Mangler perCategory, er alle botter med (som før)
+    const limits = normalizeLimits(config.perCategory);
+    const mode = config.selectionMode === undefined ? DEFAULT_SELECTION_MODE : assertSelectionMode(config.selectionMode);
     // Valget gjelder fra neste turnering (refreshBots kjøres ved starten av hver)
     this.includeD1 = config.includeD1 === true;
     this.bridgeMaxSe = config.bridgeMaxSe ?? BRIDGE_MAX_SE;
+    this.perCategory = limits;
+    this.selectionMode = mode;
     this.externalRepeat = undefined;
     this.running = true;
     this.paused = false;
     this.stopRequested = false;
     this.gamesThisRun = 0;
     this.tournamentsThisRun = 0;
+    this.cyclesThisRun = 0;
     this.consecutiveErrors = 0;
     this.phase = 'planning';
     this.message = 'Starter…';
     this.notify();
     this.loopDone = this.mainLoop(cfg);
+  }
+
+  /**
+   * Endrer grenser per kategori og utvalgsmetode. Krever at løpet er stoppet eller pauset.
+   * Utvalget plukkes på nytt for kategoriene som endres. Gjelder fra neste turnering.
+   * includeD1 settes bare når det er gitt, så UI kan vise D1-kategoriene før start.
+   */
+  async setSelectionConfig(
+    perCategory: Record<string, number | null>,
+    mode: SelectionMode,
+    includeD1?: boolean,
+  ): Promise<void> {
+    if (this.running && !this.paused) throw new Error('Stopp eller pause løpet før du endrer utvalget');
+    const limits = normalizeLimits(perCategory);
+    const nextMode = assertSelectionMode(mode);
+    await this.ensureLoaded();
+    this.perCategory = limits;
+    this.selectionMode = nextMode;
+    if (includeD1 !== undefined) this.includeD1 = includeD1;
+    await this.refreshBots();
+    await this.persist();
+    this.updateConvergenceFromEstimates();
+    if (!this.running) this.message = 'Utvalget er oppdatert. Gjelder fra neste turnering.';
+    this.notify();
+  }
+
+  /**
+   * Plukker utvalget på nytt for alle kategorier med grense. Botter som har partier i loggen
+   * og brohoder beholdes så langt det går. Krever at løpet er stoppet eller pauset.
+   */
+  async refreshSelection(): Promise<void> {
+    if (this.running && !this.paused) throw new Error('Stopp eller pause løpet før du oppdaterer utvalget');
+    await this.ensureLoaded();
+    this.selectionRound++;
+    this.selection = {};
+    this.selectionMeta = {};
+    await this.refreshBots();
+    await this.persist();
+    this.updateConvergenceFromEstimates();
+    if (!this.running) this.message = 'Utvalget er plukket på nytt. Gjelder fra neste turnering.';
+    this.notify();
   }
 
   /** Pauser etter pågående parti. */
@@ -822,8 +1128,9 @@ export class RatingRunner {
     return new Promise<void>((resolve) => this.resumeWaiters.push(resolve));
   }
 
+  /** Stoppregel som sjekkes mellom turneringer. 'cycles' stopper først når en syklus er helt ferdig. */
   private limitReached(cfg: RunnerConfig): boolean {
-    if (cfg.mode === 'count') return this.tournamentsThisRun >= (cfg.count ?? 0);
+    if (cfg.mode === 'cycles') return this.cyclesThisRun >= (cfg.cycles ?? 1);
     if (cfg.mode === 'until') return this.now() >= (cfg.untilMs ?? Infinity);
     return false;
   }
@@ -834,8 +1141,8 @@ export class RatingRunner {
       while (!this.stopRequested) {
         if (this.limitReached(cfg)) {
           this.message =
-            cfg.mode === 'count'
-              ? `Ferdig: ${this.tournamentsThisRun} turneringer kjørt`
+            cfg.mode === 'cycles'
+              ? `Ferdig: ${this.cyclesThisRun} ${this.cyclesThisRun === 1 ? 'syklus' : 'sykluser'} kjørt`
               : 'Stoppet ved valgt sluttidspunkt';
           break;
         }
@@ -845,7 +1152,7 @@ export class RatingRunner {
         }
         const outcome = await this.runOneTournament();
         if (outcome === 'stopped') break;
-        if (outcome === 'done' && cfg.restMs && cfg.restMs > 0 && !this.stopRequested) {
+        if (outcome === 'done' && cfg.restMs && cfg.restMs > 0 && !this.stopRequested && !this.limitReached(cfg)) {
           await this.rest(cfg.restMs);
         }
       }
@@ -870,7 +1177,7 @@ export class RatingRunner {
   private async rest(ms: number): Promise<void> {
     const end = this.now() + ms;
     this.phase = 'idle';
-    this.message = `Hviler ${Math.round(ms / 1000)} sekunder mellom turneringer`;
+    this.message = `Hviler ${Math.round(ms / 1000)} sekunder mellom rundene`;
     this.notify();
     while (!this.stopRequested && !this.paused && this.now() < end) {
       await sleep(Math.min(250, Math.max(1, end - this.now())));
@@ -904,30 +1211,30 @@ export class RatingRunner {
 
   private async runOneTournament(): Promise<'done' | 'stopped' | 'blocked'> {
     this.phase = 'planning';
-    this.message = 'Henter botliste og planlegger turnering…';
+    this.message = 'Henter botliste og planlegger runde…';
     this.notify();
 
     await this.refreshBots();
-    if (this.participants.length < 2) {
+    if (this.active.length < 2) {
       return this.block(`Ingen botter kan spille på ${this.board} ennå. Legg inn botter og trykk Fortsett.`);
     }
 
-    const bots = this.participants.map(toInfo);
+    const bots = this.active.map(toInfo);
     const state: RatingState = {
       bots,
       estimates: this.estimates,
       gamesCount: new Map<string, number>(),
-      cycleIndex: this.cyclesDone,
+      cycleIndex: this.cyclesDone + 1,
       firstExternalDone: this.firstExternalDone,
     };
     for (const [id, e] of this.estimates) state.gamesCount.set(id, e.playedTotal);
 
     const tRng = new SeededRandom(this.tournamentSeed());
     const plan: TournamentPlan = this.scheduler.next(state, tRng, this.engineOpts());
-    this.cyclesDone = state.cycleIndex;
+    const cycleNo = this.cyclesDone + 1;
     this.firstExternalDone = state.firstExternalDone;
     if (plan.ids.length < 2) {
-      return this.block('Kunne ikke lage en turnering med minst to botter. Trykk Fortsett for å prøve igjen.');
+      return this.block('Kunne ikke lage en runde med minst to botter. Trykk Fortsett for å prøve igjen.');
     }
 
     const bridges = bridgeheadStatus(bots, this.estimates, this.engineOpts());
@@ -936,16 +1243,17 @@ export class RatingRunner {
     const weakCats = plan.kind === 'internal' && plan.weak ? ` · svakt brohode (midlertidig)` : '';
     this.externalRepeat = plan.kind === 'external' && !allReady ? plan.repeat : undefined;
     let phaseMessage: string;
-    if (plan.kind === 'external' && !allReady) {
+    if (plan.kind === 'external') {
       const cap = plan.repeat >= MAX_EXTERNAL_REPEATS ? ' Tak nådd: svake brohoder brukes der de mangler.' : '';
-      phaseMessage = `Ekstern runde ${plan.repeat}: sikrer brohoder (${readyCount} av ${bridges.length} kategorier har brohode).${cap}`;
-    } else if (plan.kind === 'external') {
-      phaseMessage = `Syklus ${state.cycleIndex}: ekstern turnering (${plan.ids.length} botter)`;
+      phaseMessage = `Syklus ${cycleNo}: ekstern runde ${plan.repeat} av maks ${MAX_EXTERNAL_REPEATS} (${readyCount} av ${bridges.length} kategorier har brohode).${cap}`;
     } else {
-      phaseMessage = `Syklus ${state.cycleIndex}: intern turnering ${plan.category} (${plan.ids.length} botter)${weakCats}`;
+      // Fremdrift før denne turneringen: hvor mange botter i kategorien har spilt intern
+      const prog = this.cycleProgressNow().categories.find((c) => c.category === plan.category);
+      const frac = prog ? `${prog.done} av ${prog.total}` : `${plan.ids.length} av ${plan.ids.length}`;
+      phaseMessage = `Syklus ${cycleNo}: intern fase, ${plan.category} ${frac} botter har spilt${weakCats}`;
     }
 
-    const byId = new Map(this.participants.map((p) => [p.id, p]));
+    const byId = new Map(this.active.map((p) => [p.id, p]));
     const pairings = roundRobinPairings(plan.ids, tRng);
     const results: GameResult[] = [];
 
@@ -976,7 +1284,10 @@ export class RatingRunner {
         continue;
       }
       try {
+        const t0 = performance.now();
         const score = await this.playGame(this.ctx(w), this.ctx(b), new SeededRandom(this.gameSeed(g)));
+        this.gameMsTotal += performance.now() - t0;
+        this.gameMsCount++;
         results.push({ white: pair.white, black: pair.black, scoreWhite: score });
         this.consecutiveErrors = 0;
         this.gamesThisRun++;
@@ -995,7 +1306,7 @@ export class RatingRunner {
 
     // Partiene som ble spilt, legges inn også ved stopp. Avbrutte partier telles ikke.
     this.phase = 'saving';
-    this.message = 'Lagrer turneringen…';
+    this.message = 'Lagrer runden…';
     this.notify();
     if (results.length > 0) recordTournament(this.log, plan, results);
     if (!stopped) {
@@ -1003,7 +1314,36 @@ export class RatingRunner {
       this.tournamentsThisRun++;
     }
 
-    this.estimates = computeEstimates(bots, this.log, this.engineOpts());
+    // Alle botter får estimat (også utenfor utvalget), men bare utvalget er med i konvergensen
+    this.estimates = this.withOutside(computeEstimates(this.participants.map(toInfo), this.log, this.engineOpts()));
+
+    // Ved avbrudd telles bare botene som faktisk spilte. Fullførte turneringer teller alle deltakerne.
+    const playedIds = stopped ? Array.from(new Set(results.flatMap((r) => [r.white, r.black]))) : plan.ids;
+    const cycleDone = this.scheduler.recordPlayed(
+      {
+        bots: this.active.map(toInfo),
+        estimates: this.estimates,
+        gamesCount: new Map<string, number>(),
+        cycleIndex: cycleNo,
+        firstExternalDone: this.firstExternalDone,
+      },
+      plan,
+      playedIds,
+      this.engineOpts(),
+    );
+    if (!stopped) {
+      if (plan.kind === 'external') this.cycleExternalRounds++;
+      else this.cycleInternalTournaments++;
+    }
+    if (cycleDone) {
+      this.lastCycleExternalRounds = this.cycleExternalRounds;
+      this.lastCycleInternalTournaments = this.cycleInternalTournaments;
+      this.cycleExternalRounds = 0;
+      this.cycleInternalTournaments = 0;
+      this.cyclesDone++;
+      this.cyclesThisRun++;
+    }
+
     if (!stopped) {
       const prev = this.previousRankings.length > 0 ? this.previousRankings[0] : null;
       this.convergenceReport = convergence(this.estimates, prev, bots, this.engineOpts());
@@ -1020,7 +1360,11 @@ export class RatingRunner {
       await this.persist();
       if (!this.paused) {
         this.phase = 'idle';
-        if (!stopped) this.message = `Turnering ${this.tournamentsDone} ferdig (${results.length} partier)`;
+        if (cycleDone) {
+          this.message = `Syklus ${cycleNo} ferdig: ${this.lastCycleExternalRounds} ekstern runder, ${this.lastCycleInternalTournaments} intern runder`;
+        } else if (!stopped) {
+          this.message = `Runde ${this.tournamentsDone} ferdig (${results.length} partier)`;
+        }
       }
     } catch (err) {
       this.lastError = `Lagring feilet: ${errMsg(err)}`;
@@ -1079,11 +1423,85 @@ export class RatingRunner {
     const labs = fromStorage && fromStorage.length > 0 ? fromStorage : provided.labBots;
     this.labBotsCache = labs;
     this.participants = this.buildParticipants(labs, provided.userBots);
-    this.estimates = computeEstimates(this.participants.map(toInfo), this.log, this.engineOpts());
+    // Estimatene regnes over alle botter, så utvalget ikke endrer ratingen til de som er med
+    const fit = computeEstimates(this.participants.map(toInfo), this.log, this.engineOpts());
+    this.ensureSelection(fit);
+    this.estimates = this.withOutside(fit);
+    this.active = this.participants.filter((p) => p.isAnchor || !this.outsideSet.has(p.id));
     const ids = new Set(this.participants.map((p) => p.id));
     for (const key of [...this.netCache.keys()]) {
       if (!ids.has(key)) this.netCache.delete(key);
     }
+  }
+
+  /**
+   * Sørger for at hver kategori med grense har et utvalg som passer (samme grense og modus).
+   * Nye botter tas ikke inn i et lagret utvalg. Slettede erstattes. Uten grense: alle botter.
+   */
+  private ensureSelection(estimates: Map<string, RatingEstimate>): void {
+    const byCat = new Map<string, Participant[]>();
+    for (const p of this.participants) {
+      if (p.isAnchor) continue;
+      const list = byCat.get(p.category) ?? [];
+      list.push(p);
+      byCat.set(p.category, list);
+    }
+    const gamesOf = (id: string): number => estimates.get(id)?.playedTotal ?? 0;
+    const nextSel: Record<string, string[]> = {};
+    const nextMeta: Record<string, { limit: number; mode: SelectionMode }> = {};
+    const outside = new Set<string>();
+
+    for (const [cat, list] of byCat) {
+      const limit: number | undefined = this.perCategory[cat];
+      if (limit === undefined) continue;
+      const rng = new SeededRandom((this.seed ^ hashCategory(cat) ^ Math.imul(this.selectionRound + 1, 2654435761)) >>> 0);
+      const cands = list.map((p) => ({ id: p.id, generation: p.generation }));
+      const stored = this.selection[cat];
+      const meta = this.selectionMeta[cat];
+      let chosen: string[];
+      if (stored && meta && meta.limit === limit && meta.mode === this.selectionMode) {
+        const present = new Set(list.map((p) => p.id));
+        const survivors = stored.filter((id) => present.has(id));
+        if (survivors.length === stored.length) {
+          chosen = [...stored];
+        } else {
+          // Slettede (eller endrede) botter erstattes, og de som er igjen beholdes
+          const kept = new Set(survivors);
+          const rest = cands.filter((c) => !kept.has(c.id));
+          const fill = pickSample(rest, Math.max(0, limit - survivors.length), this.selectionMode, new Set(), rng, gamesOf);
+          chosen = [...survivors, ...fill];
+        }
+      } else {
+        const mustKeep = new Set(
+          list
+            .filter((p) => gamesOf(p.id) > 0 || estimates.get(p.id)?.bridgehead === true)
+            .map((p) => p.id)
+        );
+        chosen = pickSample(cands, limit, this.selectionMode, mustKeep, rng, gamesOf);
+      }
+      nextSel[cat] = chosen;
+      nextMeta[cat] = { limit, mode: this.selectionMode };
+      const chosenSet = new Set(chosen);
+      for (const p of list) if (!chosenSet.has(p.id)) outside.add(p.id);
+    }
+    this.selection = nextSel;
+    this.selectionMeta = nextMeta;
+    this.outsideSet = outside;
+  }
+
+  /**
+   * Botter utenfor utvalget får anslått rating og merkes som anslått, ikke målt. De får ikke
+   * brohode, og de publiseres ikke. Estimatene for resten røres ikke.
+   */
+  private withOutside(est: Map<string, RatingEstimate>): Map<string, RatingEstimate> {
+    if (this.outsideSet.size === 0) return est;
+    const out = new Map(est);
+    for (const id of this.outsideSet) {
+      const e = est.get(id);
+      if (!e) continue;
+      out.set(id, { ...e, measured: false, estimated: Number.isFinite(e.rating), bridgehead: false });
+    }
+    return out;
   }
 
   private buildParticipants(labBots: LabTournamentBot[], userBots: UserBotLike[]): Participant[] {
@@ -1117,13 +1535,11 @@ export class RatingRunner {
     }
 
     for (const bot of labBots) {
-      // Om botten kan være med: etter botens egen dybde (6M/8M-D1 finnes ikke på 8×8).
-      // Partiene spilles med dybde 0 for 6M og 8M.
-      const brain = getBotBrainFormat(bot);
+      // Om botten kan være med på brettet, med botens egen dybde (regler i canBotPlayOnBoard).
       if (!canBotPlayOnBoard(bot, this.board)) continue;
-      // 5M-D1 er tregere (dypere søk) og tas bare med når det er valgt
+      // D1-botter (5M, 6M og 8M) er tregere (dypere søk) og tas bare med når det er valgt
       if (!this.includeD1 && isD1Bot(bot)) continue;
-      const depth = brain === '5x5' ? getBotSearchDepth(bot) : 0;
+      const depth = getBotSearchDepth(bot);
       const id = labEngineId(bot);
       if (seen.has(id)) continue;
       seen.add(id);
@@ -1132,7 +1548,7 @@ export class RatingRunner {
         id,
         name: bot.name,
         mTag: formatBotDisplayTag(bot),
-        category: tags.brain === '5M' ? `5M-${tags.depth}` : tags.brain,
+        category: tags.brain === '5M' || tags.depth === 'D1' ? `${tags.brain}-${tags.depth}` : tags.brain,
         generation: bot.generationIndex,
         isAnchor: false,
         depth,
@@ -1143,12 +1559,12 @@ export class RatingRunner {
   }
 
   private updateConvergenceFromEstimates(): void {
-    if (this.participants.length === 0) {
+    if (this.active.length === 0) {
       this.convergenceReport = null;
       return;
     }
     const prev = this.previousRankings.length > 0 ? this.previousRankings[0] : null;
-    this.convergenceReport = convergence(this.estimates, prev, this.participants.map(toInfo), this.engineOpts());
+    this.convergenceReport = convergence(this.estimates, prev, this.active.map(toInfo), this.engineOpts());
   }
 }
 

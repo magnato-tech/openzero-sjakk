@@ -27,6 +27,7 @@ import {
   loadModelGenerationFromIDB,
   saveAtomicCheckpointToIDB,
 } from './checkpointStore';
+import { displayBotTag } from './botDisplayName';
 
 export interface LabTournamentBot {
   id: string;
@@ -211,7 +212,8 @@ export type PlayableBoardFormat = '5x5' | '6x6' | '8x8';
 
 /**
  * Om botten kan spille på brettet. 5×5-botter: alle brett (D1 bare utenom 6×6, som før).
- * 6M-botter: 6×6 og 8×8, bare D0. 8M-botter: bare 8×8, bare D0.
+ * 6M-botter: 6×6 bare D0. 8×8 med D0 og D1.
+ * 8M-botter: bare 8×8, med D0 og D1.
  * Dybden er botens egen hvis den ikke er gitt.
  */
 export function canBotPlayOnBoard(
@@ -222,8 +224,8 @@ export function canBotPlayOnBoard(
   const d = depth ?? getBotSearchDepth(bot);
   const brain = getBotBrainFormat(bot);
   if (brain === '5x5') return board !== '6x6' || d === 0;
-  if (brain === '6x6') return (board === '6x6' || board === '8x8') && d === 0;
-  return board === '8x8' && d === 0;
+  if (brain === '6x6') return board === '6x6' ? d === 0 : board === '8x8';
+  return board === '8x8';
 }
 
 /** Utvidede 8×8-nett per bot og vektsum (plan 014). Bygges én gang per økt, ikke per parti. */
@@ -399,9 +401,9 @@ export function formatBotDepthTag(bot: Pick<LabTournamentBot, 'searchDepth'>): s
   return 'D' + getBotSearchDepth(bot);
 }
 
-/** Visningsmerke for bot med dybde, f.eks. 'M21-D0'. Kun visning. */
+/** Visningsmerke for bot med dybde, f.eks. '5M21-D0' (5×5-botter får 5 foran). Kun visning. */
 export function formatBotDisplayTag(bot: Pick<LabTournamentBot, 'mTag' | 'searchDepth'>): string {
-  return `${bot.mTag}-D${getBotSearchDepth(bot)}`;
+  return displayBotTag(`${bot.mTag}-D${getBotSearchDepth(bot)}`);
 }
 
 /**
@@ -1071,7 +1073,7 @@ export async function trainEightLabGenerationsProgression(options?: {
       options.onProgress({
         currentStage: nextGenIndex,
         totalStages,
-        stageLabel: `Ferdigstilte ${nextRefId} (slo ${prevRefId} med ${Math.round(winRate * 100)}%)`,
+        stageLabel: `Ferdigstilte ${displayBotTag(nextRefId)} (slo ${displayBotTag(prevRefId)} med ${Math.round(winRate * 100)}%)`,
         totalGamesPlayed: lab.totalTrainingGames,
         optimizerSteps: lab.candidate.optimizerSteps,
       });
@@ -1309,8 +1311,8 @@ export function computeRatingCalibration100To300(
       : mode === 'direct_centered_200'
       ? `Ikke i turnering (beholder profilrating ${bot.initialLabElo})`
       : g === 0
-      ? `Startanker M0 = ${selectedNewRating}`
-      : `Interpolert på 100–300-skala (M${g}) = ${selectedNewRating}`;
+      ? `Startanker 5M0 = ${selectedNewRating}`
+      : `Interpolert på 100–300-skala (5M${g}) = ${selectedNewRating}`;
 
     previewRows.push({
       botId: bot.id,
@@ -1537,7 +1539,7 @@ export function evaluateVariantRatingSlot(
       isEven,
       occupiedByBot,
       eligible: false,
-      reason: `Rating ${roundedRating} er allerede opptatt av ${occupiedByBot.mTag}`,
+      reason: `Rating ${roundedRating} er allerede opptatt av ${displayBotTag(occupiedByBot.mTag)}`,
     };
   }
 

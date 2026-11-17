@@ -89,6 +89,7 @@ import { subscribeToPublicPuzzles, uploadPuzzlesToFirestore } from './services/p
 import { useBotEmotion } from './hooks/useBotEmotion';
 import { soundEffects } from './audio/soundFx';
 import { AVA_BOT_RATING } from './services/avaBots';
+import { displayBotName } from './neuralLab/botDisplayName';
 
 // User bots have no brain: force the fixed rating and drop any old attached brain.
 function normalizeAvaBot(bot: BotProfile): BotProfile {
@@ -893,7 +894,7 @@ export default function App() {
               }`}
             >
               <Layers className="w-3.5 h-3.5" />
-              <span>Treningsbotter (M0–M22)</span>
+              <span>Treningsbotter</span>
               {labTournamentBots.length > 0 && (
                 <span
                   className={`text-[10px] px-1.5 py-0.2 rounded-full font-mono ${
@@ -1177,7 +1178,7 @@ export default function App() {
                     customFigure={activeBot.customFigure}
                     className="w-5 h-5"
                   />
-                  <span className="font-bold text-slate-200">Motstander: {activeBot.name}</span>
+                  <span className="font-bold text-slate-200">Motstander: {displayBotName(activeBot.name)}</span>
                 </div>
                 <span className={`text-[10px] font-bold px-2 py-0.2 rounded-full border ${emotionData.badgeClass}`}>
                   {emotionData.label}
@@ -1330,7 +1331,7 @@ export default function App() {
                     />
                     <SingleClockPill
                       side="b"
-                      playerName={`Svart (${activeBot.name})`}
+                      playerName={`Svart (${displayBotName(activeBot.name)})`}
                       timeMs={blackTimeMs}
                       isActive={!gameStatus.isOver && turn === 'b'}
                       incrementSeconds={activeTimeControl.incrementSeconds}
@@ -1353,7 +1354,7 @@ export default function App() {
                   <LivingBotFigure
                     emotion={emotion}
                     emotionData={emotionData}
-                    botName={activeBot.name}
+                    botName={displayBotName(activeBot.name)}
                     botColor={activeBot.avatarColor}
                     customFigure={activeBot.customFigure}
                     size="md"
@@ -1471,7 +1472,7 @@ export default function App() {
                                 ? 'bg-slate-950 border-amber-400/80 ring-1 ring-amber-400/30 shadow-md'
                                 : 'bg-slate-950/60 border-slate-800/90 hover:border-slate-700 hover:bg-slate-900'
                             }`}
-                            title={`Velg ${bot.name} som motstander`}
+                            title={`Velg ${displayBotName(bot.name)} som motstander`}
                           >
                             <div
                               className={`w-9 h-9 rounded-lg flex items-center justify-center p-1 shrink-0 border overflow-hidden transition-transform group-hover:scale-105 ${
@@ -1488,7 +1489,7 @@ export default function App() {
                             </div>
                             <div className="min-w-0 flex-1">
                               <div className="text-xs font-bold text-white truncate group-hover:text-amber-300 transition-colors">
-                                {bot.name}
+                                {displayBotName(bot.name)}
                               </div>
                               <div className="text-[10px] truncate mt-0.5 flex items-center gap-1">
                                 <span className="font-mono text-slate-400 tabular-nums">
@@ -1517,7 +1518,7 @@ export default function App() {
                     blackTimeMs={blackTimeMs}
                     turn={turn}
                     isGameOver={gameStatus.isOver}
-                    botName={activeBot.name}
+                    botName={displayBotName(activeBot.name)}
                     lastIncrementBonus={lastIncrementBonus}
                     onToggleClock={onToggleClock}
                     onSelectTimeControl={onSelectTimeControl}
@@ -1600,7 +1601,7 @@ export default function App() {
           status={gameStatus}
           moveHistory={moveHistory}
           materialDifference={materialDifference}
-          botName={activeBot.name}
+          botName={displayBotName(activeBot.name)}
           activeBot={activeBot}
           eloResult={lastEloChange}
           playerRatings={playerRatings}

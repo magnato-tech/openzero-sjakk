@@ -29,6 +29,7 @@ import {
   summarizeRunGoal,
   timeUpReason,
 } from '../neuralLab/trainingDuration';
+import { displayBotTag } from '../neuralLab/botDisplayName';
 
 export interface SixBySixTrainingLabViewProps {
   labTournamentBots: LabTournamentBot[];
@@ -314,7 +315,7 @@ export const SixBySixTrainingLabView: React.FC<SixBySixTrainingLabViewProps> = (
         runStart = newStart;
         runOpponent = newStart;
         nextIndex = index + 1;
-        creationText = `Ny 6×6-rekke: ${newStart.mTag} ble laget som utvidet kopi av ${source.mTag} (${filledCount} lite trente ruter fylt) og lagret i Treningsbotter.`;
+        creationText = `Ny 6×6-rekke: ${displayBotTag(newStart.mTag)} ble laget som utvidet kopi av ${displayBotTag(source.mTag)} (${filledCount} lite trente ruter fylt) og lagret i Treningsbotter.`;
       } else {
         // Fortsett rekken: trener videre fra valgt 6×6-bot mot valgt motstander
         runStart = startBotObj;
@@ -470,8 +471,8 @@ export const SixBySixTrainingLabView: React.FC<SixBySixTrainingLabViewProps> = (
           }
 
           showTemporaryToast(
-            `Ny bot ${promoted.refId} laget og lagret i Treningsbotter (slo ${
-              promoted.defeatedRefId
+            `Ny bot ${displayBotTag(promoted.refId)} laget og lagret i Treningsbotter (slo ${
+              displayBotTag(promoted.defeatedRefId ?? '')
             }, ${(promoted.winRate * 100).toFixed(1)} %). Den blir neste motstander.`
           );
         }
@@ -572,8 +573,8 @@ export const SixBySixTrainingLabView: React.FC<SixBySixTrainingLabViewProps> = (
   const summaryText = !startBotObj
     ? 'Fant ingen bot å trene fra.'
     : startIsFive
-    ? `Ny 6×6-rekke utvidet fra ${startBotObj.mTag} · D0 · ${summaryGoalText} · ${summaryRuleText}`
-    : `Trener videre fra ${startBotObj.mTag} mot ${opponentBotObj?.mTag ?? '—'} · D0 · ${summaryGoalText} · ${summaryRuleText}`;
+    ? `Ny 6×6-rekke utvidet fra ${displayBotTag(startBotObj.mTag)} · D0 · ${summaryGoalText} · ${summaryRuleText}`
+    : `Trener videre fra ${displayBotTag(startBotObj.mTag)} mot ${opponentBotObj?.mTag ?? '—'} · D0 · ${summaryGoalText} · ${summaryRuleText}`;
 
   return (
     <div className="w-full max-w-[1600px] mx-auto px-3 sm:px-6 py-4 space-y-5 text-slate-100">
@@ -622,7 +623,7 @@ export const SixBySixTrainingLabView: React.FC<SixBySixTrainingLabViewProps> = (
             {status === 'running' ? 'TRENER NÅ' : 'KLAR / STOPPET'}
           </span>
           <span className="px-2.5 py-1 rounded-lg bg-slate-900 border border-white/10 text-sky-300">
-            Motstander: <strong>{activeRefId}</strong>
+            Motstander: <strong>{displayBotTag(activeRefId)}</strong>
           </span>
           <span className="px-2.5 py-1 rounded-lg bg-slate-900 border border-white/10 text-amber-300">
             Mål: <strong>&ge; {thresholdPct} % seier</strong>
@@ -670,7 +671,7 @@ export const SixBySixTrainingLabView: React.FC<SixBySixTrainingLabViewProps> = (
                       const games = getBotFormatGames(b, '6x6');
                       return (
                         <option key={b.id} value={b.id}>
-                          {`${b.mTag} · 6×6: ${rating ?? 'ikke målt'}${
+                          {`${displayBotTag(b.mTag)} · 6×6: ${rating ?? 'ikke målt'}${
                             games ? ` (${games} partier)` : ''
                           } · 5×5: ${Math.round(b.initialLabElo)}`}
                         </option>
@@ -682,7 +683,7 @@ export const SixBySixTrainingLabView: React.FC<SixBySixTrainingLabViewProps> = (
                   <optgroup label="Fortsett rekke: 6×6-bot">
                     {sixBotsNewest.map((b) => (
                       <option key={b.id} value={b.id}>
-                        {`${b.mTag} · ${b.optimizerSteps.toLocaleString('nb-NO')} steg`}
+                        {`${displayBotTag(b.mTag)} · ${b.optimizerSteps.toLocaleString('nb-NO')} steg`}
                       </option>
                     ))}
                   </optgroup>
@@ -713,7 +714,7 @@ export const SixBySixTrainingLabView: React.FC<SixBySixTrainingLabViewProps> = (
                   >
                     {sixBotsNewest.map((b) => (
                       <option key={b.id} value={b.id}>
-                        {`${b.mTag} · ${b.optimizerSteps.toLocaleString('nb-NO')} steg`}
+                        {`${displayBotTag(b.mTag)} · ${b.optimizerSteps.toLocaleString('nb-NO')} steg`}
                       </option>
                     ))}
                   </select>
@@ -1031,7 +1032,7 @@ export const SixBySixTrainingLabView: React.FC<SixBySixTrainingLabViewProps> = (
                   <div className="flex items-center gap-2">
                     <Eye className="w-4 h-4 text-sky-400" />
                     <h2 className="text-sm font-bold text-white">
-                      {`Kandidat mot Frossen ${activeRefId} (6×6)`}
+                      {`Kandidat mot Frossen ${displayBotTag(activeRefId)} (6×6)`}
                     </h2>
                   </div>
                 </div>
@@ -1196,7 +1197,7 @@ export const SixBySixTrainingLabView: React.FC<SixBySixTrainingLabViewProps> = (
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div className="text-xs font-mono text-slate-300">
                     Pågående måleblokk <strong>#{(lab ? lab.blockCounter : 0) + 1}</strong> mot{' '}
-                    <strong className="text-sky-300">{blk.refId || '—'}</strong>:
+                    <strong className="text-sky-300">{displayBotTag(blk.refId ?? '') || '—'}</strong>:
                   </div>
                   <div className="text-xs font-mono font-bold text-sky-300">
                     {liveDecided} / {neededDecided} avgjorte partier ({Math.round(blockProgressPct)} %)
@@ -1324,10 +1325,10 @@ export const SixBySixTrainingLabView: React.FC<SixBySixTrainingLabViewProps> = (
                         <tr key={row.refId} className="hover:bg-white/5">
                           <td className="p-2.5">
                             <span className="px-2.5 py-1 rounded-lg bg-emerald-400 text-slate-950 font-bold">
-                              {row.refId}
+                              {displayBotTag(row.refId ?? '')}
                             </span>
                           </td>
-                          <td className="p-2.5 text-sky-300 font-bold">Mot {row.defeatedRefId ?? '—'}</td>
+                          <td className="p-2.5 text-sky-300 font-bold">Mot {displayBotTag(row.defeatedRefId ?? '—')}</td>
                           <td className="p-2.5">
                             <span className="px-2 py-0.5 rounded bg-emerald-500/20 border border-emerald-400/40 text-emerald-300 font-bold">
                               {(row.winRate * 100).toFixed(1)} %

@@ -105,6 +105,7 @@ import {
   summarizeRunGoal,
   timeUpReason,
 } from '../neuralLab/trainingDuration';
+import { displayBotName, displayBotTag } from '../neuralLab/botDisplayName';
 
 export interface NeuralTrainingLabViewProps {
   labTournamentBots?: LabTournamentBot[];
@@ -489,7 +490,7 @@ export const NeuralTrainingLabView: React.FC<NeuralTrainingLabViewProps> = ({
               title: 'Siste gyldige treningstilstand ble lastet inn automatisk',
               detail: `Kjøring ${ckpt.runId}: ${ckpt.totalTrainingGames} spilte partier (${
                 labRef.current.candidate.optimizerSteps
-              } optimizer-steg), aktiv frossen referanse ${activeRefId} (${
+              } optimizer-steg), aktiv frossen referanse ${displayBotTag(activeRefId)} (${
                 labRef.current.references.length
               } lagrede generasjoner: ${labRef.current.references
                 .map((r) => r.refId)
@@ -657,8 +658,8 @@ export const NeuralTrainingLabView: React.FC<NeuralTrainingLabViewProps> = ({
               }
 
               showTemporaryToast(
-                `Ny bot ${gen.refId} laget og lagret i Treningsbotter (slo ${
-                  gen.defeatedRefId
+                `Ny bot ${displayBotTag(gen.refId)} laget og lagret i Treningsbotter (slo ${
+                  displayBotTag(gen.defeatedRefId ?? '')
                 }, ${(gen.winRate * 100).toFixed(1)} %). Den blir neste motstander.`
               );
               saveCompleteLabStateAndSyncFirestore(lab, 25000)
@@ -684,8 +685,8 @@ export const NeuralTrainingLabView: React.FC<NeuralTrainingLabViewProps> = ({
                   )} % i fullført måleblokk): Kandidaten oppnådde ${(gen.winRate * 100).toFixed(
                     1
                   )} % (${gen.wins}/${gen.decidedGames} avgjorte, +${gen.draws} remiser) mot ${
-                    gen.defeatedRefId
-                  } i blokk #${row.blockNumber}. Kandidatens modell er frosset som ${gen.refId} og lagt i «Nye frosne versjoner i denne økten».`
+                    displayBotTag(gen.defeatedRefId ?? '')
+                  } i blokk #${row.blockNumber}. Kandidatens modell er frosset som ${displayBotTag(gen.refId)} og lagt i «Nye frosne versjoner i denne økten».`
                 );
                 return;
               } else {
@@ -699,7 +700,7 @@ export const NeuralTrainingLabView: React.FC<NeuralTrainingLabViewProps> = ({
                   .then(setCheckpointMeta)
                   .catch(() => {});
                 showTemporaryToast(
-                  `Terskel nådd i blokk #${row.blockNumber}! Frosset som ${gen.refId}.`
+                  `Terskel nådd i blokk #${row.blockNumber}! Frosset som ${displayBotTag(gen.refId)}.`
                 );
               }
             }
@@ -952,7 +953,7 @@ export const NeuralTrainingLabView: React.FC<NeuralTrainingLabViewProps> = ({
     }
     setUiTick((t) => t + 1);
     showTemporaryToast(
-      `Uttrykkelig nytt eksperiment (${freshLab.runId}) opprettet med nye tilfeldige vekter (seed=${seedDraft}): Startmodellen er frosset som M0.`
+      `Uttrykkelig nytt eksperiment (${freshLab.runId}) opprettet med nye tilfeldige vekter (seed=${seedDraft}): Startmodellen er frosset som 5M0.`
     );
   };
 
@@ -1006,7 +1007,7 @@ export const NeuralTrainingLabView: React.FC<NeuralTrainingLabViewProps> = ({
     showTemporaryToast(
       `Lastet inn checkpoint (${ckpt.runId || 'kjøring'}, ${
         ckpt.totalTrainingGames
-      } partier, aktiv frossen referanse ${labRef.current.getActiveReference().refId}). Klikk «Fortsett kjøring» for å trene videre.`
+      } partier, aktiv frossen referanse ${displayBotTag(labRef.current.getActiveReference().refId)}). Klikk «Fortsett kjøring» for å trene videre.`
     );
   };
 
@@ -1023,7 +1024,7 @@ export const NeuralTrainingLabView: React.FC<NeuralTrainingLabViewProps> = ({
     setSeedDraft(ckpt.seed);
     setUiTick((t) => t + 1);
     showTemporaryToast(
-      `Gjenopprettet modell og treningstilstand fra stopp-punkt ${stopPointId} (${ckpt.totalTrainingGames} partier, aktiv referanse ${labRef.current.getActiveReference().refId}).`
+      `Gjenopprettet modell og treningstilstand fra stopp-punkt ${stopPointId} (${ckpt.totalTrainingGames} partier, aktiv referanse ${displayBotTag(labRef.current.getActiveReference().refId)}).`
     );
   };
 
@@ -1310,7 +1311,7 @@ export const NeuralTrainingLabView: React.FC<NeuralTrainingLabViewProps> = ({
 
       setUiTick((t) => t + 1);
       showTemporaryToast(
-        `Satt opp for videre trening: Kandidat = ${candBot.mTag} (${candBot.initialLabElo} Elo) · Frossen motstander = ${oppBot.mTag} (${oppBot.initialLabElo} Elo). Klikk «Start» for å trene!`
+        `Satt opp for videre trening: Kandidat = ${displayBotTag(candBot.mTag)} (${candBot.initialLabElo} Elo) · Frossen motstander = ${displayBotTag(oppBot.mTag)} (${oppBot.initialLabElo} Elo). Klikk «Start» for å trene!`
       );
     },
     [botsSortedByRatingDesc, highestRatedLabBot, showTemporaryToast]
@@ -1661,7 +1662,7 @@ export const NeuralTrainingLabView: React.FC<NeuralTrainingLabViewProps> = ({
             {status === 'running' ? 'TRENER NÅ' : 'KLAR / STOPPET'}
           </span>
           <span className="px-2.5 py-1 rounded-lg bg-slate-900 border border-white/10 text-sky-300">
-            Motstander: <strong>{activeRef.refId}</strong>
+            Motstander: <strong>{displayBotTag(activeRef.refId ?? '')}</strong>
           </span>
           <span className="px-2.5 py-1 rounded-lg bg-slate-900 border border-white/10 text-amber-300">
             Mål: <strong>&ge; {Math.round(lab.params.promotionWinRateThreshold * 100)} % seier</strong>
@@ -1699,7 +1700,7 @@ export const NeuralTrainingLabView: React.FC<NeuralTrainingLabViewProps> = ({
                 >
                   {d0BotsNewestFirst.map((b) => (
                     <option key={b.id} value={b.id}>
-                      {b.mTag} · {b.optimizerSteps.toLocaleString('nb-NO')} steg
+                      {displayBotTag(b.mTag)} · {b.optimizerSteps.toLocaleString('nb-NO')} steg
                     </option>
                   ))}
                 </select>
@@ -1722,7 +1723,7 @@ export const NeuralTrainingLabView: React.FC<NeuralTrainingLabViewProps> = ({
                 >
                   {d0BotsNewestFirst.map((b) => (
                     <option key={b.id} value={b.id}>
-                      {b.mTag} · {b.optimizerSteps.toLocaleString('nb-NO')} steg
+                      {displayBotTag(b.mTag)} · {b.optimizerSteps.toLocaleString('nb-NO')} steg
                     </option>
                   ))}
                 </select>
@@ -1973,7 +1974,7 @@ export const NeuralTrainingLabView: React.FC<NeuralTrainingLabViewProps> = ({
             <div className="bg-slate-950/90 border border-white/10 rounded-xl p-3 flex flex-col lg:flex-row lg:items-center justify-between gap-3">
               <p className="text-xs font-mono text-slate-200 leading-relaxed">
                 <span className="text-emerald-300 font-bold">Oppsummering: </span>
-                {`Trener videre fra ${startBotObj?.mTag ?? '—'} mot ${opponentBotObj?.mTag ?? '—'} · D0 · ${summarizeRunGoal(
+                {`Trener videre fra ${displayBotTag(startBotObj?.mTag ?? '—')} mot ${displayBotTag(opponentBotObj?.mTag ?? '—')} · D0 · ${summarizeRunGoal(
                   durationCfg,
                   targetNewBots
                 )} · ny bot ved ≥ ${Math.round(
@@ -2037,7 +2038,7 @@ export const NeuralTrainingLabView: React.FC<NeuralTrainingLabViewProps> = ({
                       <Eye className="w-4 h-4 text-sky-400" />
                       <h2 className="text-sm font-bold text-white">
                         {boardMode === 'live_selfplay'
-                          ? `Kandidat mot Frossen ${activeRef.refId} (5×5)`
+                          ? `Kandidat mot Frossen ${displayBotTag(activeRef.refId ?? '')} (5×5)`
                           : `Spill mot: ${selectedOpponentEntry.generationId} (5×5)`}
                       </h2>
                     </div>
@@ -2353,7 +2354,7 @@ export const NeuralTrainingLabView: React.FC<NeuralTrainingLabViewProps> = ({
                     <div className="bg-slate-900/90 border border-white/5 rounded-xl p-2.5">
                       <span className="text-[10px] text-slate-400 block">Neste versjon ved &ge; 60 %</span>
                       <span className="font-bold text-emerald-300 mt-0.5 block">
-                        Fryses som M{lab.references.length}
+                        Fryses som 5M{lab.references.length}
                       </span>
                     </div>
                     <div className="bg-slate-900/90 border border-white/5 rounded-xl p-2.5">
@@ -2406,10 +2407,10 @@ export const NeuralTrainingLabView: React.FC<NeuralTrainingLabViewProps> = ({
                           <tr key={row.refId} className="hover:bg-white/5">
                             <td className="p-2.5">
                               <span className="px-2.5 py-1 rounded-lg bg-emerald-400 text-slate-950 font-bold">
-                                {row.refId}
+                                {displayBotTag(row.refId ?? '')}
                               </span>
                             </td>
-                            <td className="p-2.5 text-sky-300 font-bold">Mot {row.defeatedRefId ?? '—'}</td>
+                            <td className="p-2.5 text-sky-300 font-bold">Mot {displayBotTag(row.defeatedRefId ?? '—')}</td>
                             <td className="p-2.5">
                               <span className="px-2 py-0.5 rounded bg-emerald-500/20 border border-emerald-400/40 text-emerald-300 font-bold">
                                 {(row.winRate * 100).toFixed(1)} %
@@ -2666,7 +2667,7 @@ export const NeuralTrainingLabView: React.FC<NeuralTrainingLabViewProps> = ({
                           onClick={() => applySelection([...DEFAULT_16_TOURNAMENT_BOT_IDS])}
                           className="px-2.5 py-1 rounded-lg bg-amber-400 text-slate-950 text-xs font-mono font-bold cursor-pointer"
                         >
-                          16 botter (M0–M22 bredde)
+                          16 botter (5M0–5M22 bredde)
                         </button>
                         <button
                           type="button"
@@ -2692,7 +2693,7 @@ export const NeuralTrainingLabView: React.FC<NeuralTrainingLabViewProps> = ({
                           }
                           className="px-2.5 py-1 rounded-lg bg-emerald-500/20 hover:bg-emerald-500/30 border border-emerald-400/40 text-emerald-200 text-xs font-mono cursor-pointer"
                         >
-                          Topp 16 (M7–M22)
+                          Topp 16 (5M7–5M22)
                         </button>
                         <button
                           type="button"
@@ -2734,9 +2735,9 @@ export const NeuralTrainingLabView: React.FC<NeuralTrainingLabViewProps> = ({
                                   className="w-5 h-5 rounded-md font-bold text-[10px] flex items-center justify-center text-slate-950 shrink-0"
                                   style={{ backgroundColor: bot.colorHex }}
                                 >
-                                  {bot.mTag}
+                                  {displayBotTag(bot.mTag)}
                                 </span>
-                                <span className="font-bold text-white truncate">{bot.mTag}</span>
+                                <span className="font-bold text-white truncate">{displayBotTag(bot.mTag)}</span>
                               </div>
                             ) : (
                               <div className="text-[10px] text-slate-500 py-0.5">Ledig</div>
@@ -2801,7 +2802,7 @@ export const NeuralTrainingLabView: React.FC<NeuralTrainingLabViewProps> = ({
                       </button>
                       {highestRatedLabBot && (
                         <span className="font-mono text-amber-300 font-bold">
-                          #1 Rating: {highestRatedLabBot.mTag} ({highestRatedLabBot.initialLabElo} Elo)
+                          #1 Rating: {displayBotTag(highestRatedLabBot.mTag)} ({highestRatedLabBot.initialLabElo} Elo)
                         </span>
                       )}
                     </div>
@@ -2899,7 +2900,7 @@ export const NeuralTrainingLabView: React.FC<NeuralTrainingLabViewProps> = ({
                                       className="px-2.5 py-1 rounded-lg font-bold text-slate-950 inline-block"
                                       style={{ backgroundColor: bot.colorHex }}
                                     >
-                                      {bot.mTag}
+                                      {displayBotTag(bot.mTag)}
                                     </span>
                                     {isTopRated && (
                                       <span className="px-1.5 py-0.5 rounded bg-amber-400 text-slate-950 text-[10px] font-bold">
@@ -2909,11 +2910,11 @@ export const NeuralTrainingLabView: React.FC<NeuralTrainingLabViewProps> = ({
                                   </div>
                                 </td>
                                 <td className="p-2.5">
-                                  <div className="font-bold text-white font-sans">{bot.name}</div>
+                                  <div className="font-bold text-white font-sans">{displayBotName(bot.name)}</div>
                                   <div className="text-[11px] text-slate-400">{bot.modelVersionId}</div>
                                 </td>
                                 <td className="p-2.5 text-sky-300 font-bold">
-                                  {bot.defeatedRefId ? `Mot ${bot.defeatedRefId}` : 'Startanker (Steg 0)'}
+                                  {bot.defeatedRefId ? `Mot ${displayBotTag(bot.defeatedRefId ?? '')}` : 'Startanker (Steg 0)'}
                                 </td>
                                 <td className="p-2.5">
                                   {bot.qualifyingWinRate !== null ? (
@@ -2955,7 +2956,7 @@ export const NeuralTrainingLabView: React.FC<NeuralTrainingLabViewProps> = ({
                                           ? 'bg-emerald-400 hover:bg-emerald-300 text-slate-950 shadow'
                                           : 'bg-emerald-500/20 hover:bg-emerald-500/30 border border-emerald-400/40 text-emerald-200'
                                       }`}
-                                      title={`Sett ${bot.mTag} (${bot.initialLabElo} Elo) som både Kandidat og Frossen motstander i Aktiv Trening`}
+                                      title={`Sett ${displayBotTag(bot.mTag)} (${bot.initialLabElo} Elo) som både Kandidat og Frossen motstander i Aktiv Trening`}
                                     >
                                       {isTopRated
                                         ? '★ Sett #1 som Kandidat & Frossen'
@@ -3008,7 +3009,7 @@ export const NeuralTrainingLabView: React.FC<NeuralTrainingLabViewProps> = ({
                   onChangePhaseFilter={setMetricPhaseFilter}
                   onRefreshSample={handleRefreshValueDistributionSample}
                   candidateModelLabel={candidate.getModelVersionLabel()}
-                  activeReferenceId={activeRef.refId}
+                  activeReferenceId={displayBotTag(activeRef.refId)}
                   optimizerSteps={candidate.optimizerSteps}
                   lastHuberLoss={candidate.lastLoss}
                   lastTdError={candidate.lastTdError}
@@ -3019,7 +3020,7 @@ export const NeuralTrainingLabView: React.FC<NeuralTrainingLabViewProps> = ({
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div>
                     <h3 className="text-sm font-bold text-white">
-                      Sammenhengende Treningshistorikk med Markerte Referansebytter (M0 → M1 → M2 …)
+                      Sammenhengende Treningshistorikk med Markerte Referansebytter (5M0 → 5M1 → 5M2 …)
                     </h3>
                     <p className="text-xs text-slate-400">
                       Ett råmålepunkt per fullført blokk for kandidaten. Y-akse: Seiersandel{' '}
@@ -3060,11 +3061,11 @@ export const NeuralTrainingLabView: React.FC<NeuralTrainingLabViewProps> = ({
                     <div className="w-full h-full flex flex-col items-center justify-center text-center text-xs text-slate-400 space-y-2">
                       <Activity className="w-6 h-6 text-sky-400 animate-pulse" />
                       <div>
-                        Ingen fullførte måleblokker ennå (Pågående blokk mot {activeRef.refId}:{' '}
+                        Ingen fullførte måleblokker ennå (Pågående blokk mot {displayBotTag(activeRef.refId ?? '')}:{' '}
                         {liveDecided} / {lab.params.decidedGamesPerBlock} avgjorte partier).
                       </div>
                       <div className="text-[11px] text-slate-500">
-                        Klikk «Start trening mot M0» eller «Fullfør pågående måleblokk nå» for å
+                        Klikk «Start trening mot 5M0» eller «Fullfør pågående måleblokk nå» for å
                         plotte første blokkpunkt.
                       </div>
                     </div>
@@ -3156,7 +3157,7 @@ export const NeuralTrainingLabView: React.FC<NeuralTrainingLabViewProps> = ({
                             textAnchor="end"
                             className="text-[9px] font-mono fill-emerald-400 font-bold"
                           >
-                            60 % opprykksterskel (fryser ny referanse M1, M2…)
+                            60 % opprykksterskel (fryser ny referanse 5M1, 5M2…)
                           </text>
                           <text
                             x={W - padR - 4}
@@ -3288,7 +3289,7 @@ export const NeuralTrainingLabView: React.FC<NeuralTrainingLabViewProps> = ({
                           className="w-2.5 h-2.5 rounded-full"
                           style={{ backgroundColor: getColorForRefId(ref.refId) }}
                         />
-                        <span className="text-slate-300">Segment mot {ref.refId}</span>
+                        <span className="text-slate-300">Segment mot {displayBotTag(ref.refId ?? '')}</span>
                       </div>
                     ))}
                   </div>
@@ -3327,7 +3328,7 @@ export const NeuralTrainingLabView: React.FC<NeuralTrainingLabViewProps> = ({
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div>
                     <h3 className="text-sm font-bold text-white">
-                      Treningsmengde fra 50 % til 60 % per Referansegenerasjon (M0, M1, M2 …)
+                      Treningsmengde fra 50 % til 60 % per Referansegenerasjon (5M0, 5M1, 5M2 …)
                     </h3>
                     <p className="text-xs text-slate-400">
                       Én rad per frossen referansegenerasjon som kandidaten møter i modellforløpet.
@@ -3487,14 +3488,14 @@ export const NeuralTrainingLabView: React.FC<NeuralTrainingLabViewProps> = ({
                   <div>
                     <div className="flex flex-wrap items-center gap-2">
                       <h3 className="text-sm font-bold text-white">
-                        Generasjonstabell (M0, M1, M2 …): Dato passert, Spilte partier per generasjon, Gjennomsnittlig seiersandel & Oppnådd rating
+                        Generasjonstabell (5M0, 5M1, 5M2 …): Dato passert, Spilte partier per generasjon, Gjennomsnittlig seiersandel & Oppnådd rating
                       </h3>
                       <span className="px-2 py-0.5 rounded bg-amber-500/20 border border-amber-400/40 text-amber-200 text-[10px] font-mono tabular-nums">
-                        M0 = {customEloConfig.m0AnchorElo} • Skala S = {customEloConfig.logisticScale} • Prior α = {customEloConfig.bayesianPriorGames}
+                        5M0 = {customEloConfig.m0AnchorElo} • Skala S = {customEloConfig.logisticScale} • Prior α = {customEloConfig.bayesianPriorGames}
                       </span>
                     </div>
                     <p className="text-xs text-slate-400 mt-0.5">
-                      Oversikt over hver generasjon <strong>M0, M1, M2 …</strong> (samt pågående kandidat <strong>M{lab.references.length}</strong>) med tidspunkt passert, totalt antall spilte partier per generasjon, gjennomsnittlig seiersandel og oppnådd 5×5 Elo-rating.
+                      Oversikt over hver generasjon <strong>5M0, 5M1, 5M2 …</strong> (samt pågående kandidat <strong>5M{lab.references.length}</strong>) med tidspunkt passert, totalt antall spilte partier per generasjon, gjennomsnittlig seiersandel og oppnådd 5×5 Elo-rating.
                     </p>
                   </div>
 
@@ -3507,7 +3508,7 @@ export const NeuralTrainingLabView: React.FC<NeuralTrainingLabViewProps> = ({
                       className="px-2.5 py-1.5 rounded-xl bg-slate-900 hover:bg-slate-800 border border-white/15 text-slate-200 text-xs font-mono cursor-pointer"
                     >
                       {mVersionSortOrder === 'm_asc'
-                        ? 'Sortering: M0 → M-Kandidat'
+                        ? 'Sortering: 5M0 → M-Kandidat'
                         : 'Sortering: Høyest Rating'}
                     </button>
                     <button
@@ -3564,7 +3565,7 @@ export const NeuralTrainingLabView: React.FC<NeuralTrainingLabViewProps> = ({
                                 </span>
                                 {row.opponentId ? (
                                   <span className="text-[10px] text-sky-300">
-                                    mot {row.opponentId}
+                                    mot {displayBotTag(row.opponentId ?? '')}
                                   </span>
                                 ) : (
                                   <span className="text-[10px] text-slate-400">
@@ -3587,7 +3588,7 @@ export const NeuralTrainingLabView: React.FC<NeuralTrainingLabViewProps> = ({
                                         Passert til {row.nextGenerationId}: {formatFullDateTime(row.passedNextAtIso)}
                                       </div>
                                       <div className="text-[10px] text-slate-400">
-                                        Opprettet (M0): {formatFullDateTime(row.createdAtIso)}
+                                        Opprettet (5M0): {formatFullDateTime(row.createdAtIso)}
                                       </div>
                                     </>
                                   ) : (
@@ -3607,7 +3608,7 @@ export const NeuralTrainingLabView: React.FC<NeuralTrainingLabViewProps> = ({
                                     Pågår (sikter mot ≥ {(lab.params.promotionWinRateThreshold * 100).toFixed(0)} %)
                                   </div>
                                   <div className="text-[10px] text-slate-400">
-                                    Startet mot {row.opponentId}: {formatFullDateTime(row.createdAtIso)}
+                                    Startet mot {displayBotTag(row.opponentId ?? '')}: {formatFullDateTime(row.createdAtIso)}
                                   </div>
                                 </div>
                               ) : (
@@ -3661,7 +3662,7 @@ export const NeuralTrainingLabView: React.FC<NeuralTrainingLabViewProps> = ({
                               ) : row.botKey === 'M0' ? (
                                 <div>
                                   <span className="text-slate-300 font-bold">50.0 % (Startanker)</span>
-                                  <div className="text-[10px] text-slate-500">0 partier spilt mot M0 ennå</div>
+                                  <div className="text-[10px] text-slate-500">0 partier spilt mot 5M0 ennå</div>
                                 </div>
                               ) : (
                                 <span className="text-slate-500">Ikke spilt avgjorte partier ennå</span>
@@ -3685,7 +3686,7 @@ export const NeuralTrainingLabView: React.FC<NeuralTrainingLabViewProps> = ({
                                     {row.ratingDeltaFromPrev >= 0
                                       ? `+${row.ratingDeltaFromPrev}`
                                       : row.ratingDeltaFromPrev}{' '}
-                                    mot {row.opponentId}
+                                    mot {displayBotTag(row.opponentId ?? '')}
                                   </span>
                                 )}
                               </div>
@@ -3696,7 +3697,7 @@ export const NeuralTrainingLabView: React.FC<NeuralTrainingLabViewProps> = ({
                                       row.ratingDeltaFromM0 >= 0
                                         ? `+${row.ratingDeltaFromM0}`
                                         : row.ratingDeltaFromM0
-                                    } Elo over M0${
+                                    } Elo over 5M0${
                                       row.ratingCiLower !== null && row.ratingCiUpper !== null
                                         ? ` • 95% KI [${row.ratingCiLower}, ${row.ratingCiUpper}]`
                                         : ''
@@ -3743,7 +3744,7 @@ export const NeuralTrainingLabView: React.FC<NeuralTrainingLabViewProps> = ({
               <div className="flex flex-wrap items-center justify-between gap-3">
                 <div>
                   <h3 className="text-base font-bold text-white">
-                    Kjøringsrapport og CSV-eksport (Ett Modellforløp M0 → M1 → M2 …)
+                    Kjøringsrapport og CSV-eksport (Ett Modellforløp 5M0 → 5M1 → 5M2 …)
                   </h3>
                   <p className="text-xs text-slate-400">
                     Inneholder konfigurasjon, start- og sluttid, aktiv treningstid, stoppårsak,
@@ -3781,7 +3782,7 @@ export const NeuralTrainingLabView: React.FC<NeuralTrainingLabViewProps> = ({
                     className="flex items-center gap-1.5 px-3 py-2 rounded-xl bg-emerald-500/20 hover:bg-emerald-500/30 border border-emerald-400/30 text-emerald-200 font-bold text-xs cursor-pointer"
                   >
                     <FileSpreadsheet className="w-3.5 h-3.5" />
-                    <span>CSV: Generasjonshistorikk (M0, M1…)</span>
+                    <span>CSV: Generasjonshistorikk (5M0, 5M1…)</span>
                   </button>
                   <button
                     onClick={() => downloadStopPointsCsv(lab.stopPoints)}
@@ -3835,12 +3836,12 @@ export const NeuralTrainingLabView: React.FC<NeuralTrainingLabViewProps> = ({
 
                 <div className="bg-slate-900/90 border border-white/10 rounded-xl p-3.5 space-y-1.5">
                   <div className="text-emerald-300 font-bold uppercase">
-                    Modellforløp og Progresjonsregel (M0 → M1 → M2 …)
+                    Modellforløp og Progresjonsregel (5M0 → 5M1 → 5M2 …)
                   </div>
                   <div className="flex justify-between">
                     <span className="text-slate-400">Startmodell:</span>
                     <span className="text-white font-bold">
-                      Frosset som referanse M0 ved steg 0
+                      Frosset som referanse 5M0 ved steg 0
                     </span>
                   </div>
                   <div className="flex justify-between">
@@ -3860,7 +3861,7 @@ export const NeuralTrainingLabView: React.FC<NeuralTrainingLabViewProps> = ({
                   <div className="flex justify-between">
                     <span className="text-slate-400">Ved &ge; 60 % seire:</span>
                     <span className="text-sky-300">
-                      Frys som M{lab.references.length}, bytt motpart og fortsett fra opparbeidet tilstand
+                      Frys som 5M{lab.references.length}, bytt motpart og fortsett fra opparbeidet tilstand
                     </span>
                   </div>
                   <div className="flex justify-between">
@@ -3875,7 +3876,7 @@ export const NeuralTrainingLabView: React.FC<NeuralTrainingLabViewProps> = ({
               {/* 2. Generasjonshistorikk (M0, M1, M2...) i rapporten */}
               <div className="space-y-2">
                 <div className="text-xs font-bold uppercase tracking-wider text-sky-300">
-                  Generasjonshistorikk (M0, M1, M2 …)
+                  Generasjonshistorikk (5M0, 5M1, 5M2 …)
                 </div>
                 <div className="overflow-x-auto rounded-xl border border-white/10">
                   <table className="w-full text-left border-collapse text-xs font-mono">
@@ -3896,9 +3897,9 @@ export const NeuralTrainingLabView: React.FC<NeuralTrainingLabViewProps> = ({
                     <tbody className="divide-y divide-white/5">
                       {lab.references.map((ref) => (
                         <tr key={ref.refId}>
-                          <td className="p-2 font-bold text-sky-300">{ref.refId}</td>
+                          <td className="p-2 font-bold text-sky-300">{displayBotTag(ref.refId ?? '')}</td>
                           <td className="p-2 text-slate-300">
-                            {ref.defeatedRefId || 'Startmodell'}
+                            {displayBotTag(ref.defeatedRefId ?? '') || 'Startmodell'}
                           </td>
                           <td className="p-2 text-white">{ref.candidateModelVersion}</td>
                           <td className="p-2 text-emerald-400 font-bold">
@@ -3938,7 +3939,7 @@ export const NeuralTrainingLabView: React.FC<NeuralTrainingLabViewProps> = ({
                     Måleblokker i det Sammenhengende Modellforløpet
                   </h3>
                   <p className="text-xs text-slate-400">
-                    Filtrer etter frossen referansegenerasjon (M0, M1, M2 …). En ufullført måleblokk
+                    Filtrer etter frossen referansegenerasjon (5M0, 5M1, 5M2 …). En ufullført måleblokk
                     ved stopp merkes «Ufullført (gir ikke opprykk)».
                   </p>
                 </div>
@@ -3949,10 +3950,10 @@ export const NeuralTrainingLabView: React.FC<NeuralTrainingLabViewProps> = ({
                     onChange={(e) => setFilterRefId(e.target.value)}
                     className="bg-slate-900 border border-white/15 rounded-lg px-2.5 py-1.5 font-mono text-white"
                   >
-                    <option value="ALL">Alle referansegenerasjoner (M0, M1…)</option>
+                    <option value="ALL">Alle referansegenerasjoner (5M0, 5M1…)</option>
                     {lab.references.map((r) => (
                       <option key={r.refId} value={r.refId}>
-                        Mot {r.refId}
+                        Mot {displayBotTag(r.refId ?? '')}
                       </option>
                     ))}
                   </select>
@@ -3990,7 +3991,7 @@ export const NeuralTrainingLabView: React.FC<NeuralTrainingLabViewProps> = ({
                     {allBlockRowsIncludingIncomplete.length === 0 ? (
                       <tr>
                         <td colSpan={12} className="p-8 text-center text-slate-500">
-                          Ingen måleblokker er startet ennå. Klikk «Start trening mot M0» eller
+                          Ingen måleblokker er startet ennå. Klikk «Start trening mot 5M0» eller
                           «Fullfør pågående måleblokk nå».
                         </td>
                       </tr>
@@ -4147,11 +4148,11 @@ export const NeuralTrainingLabView: React.FC<NeuralTrainingLabViewProps> = ({
                 <div>
                   <div className="flex flex-wrap items-center gap-2">
                     <h3 className="text-base font-bold text-white">
-                      Alle AI-versjoner med M-nummer og Estimert Elo (M0 … M
-                      {lab.references.length - 1} + M{lab.references.length}-Kandidat)
+                      Alle AI-versjoner med M-nummer og Estimert Elo (5M0 … M
+                      {lab.references.length - 1} + 5M{lab.references.length}-Kandidat)
                     </h3>
                     <span className="px-2 py-0.5 rounded bg-amber-500/20 border border-amber-400/40 text-amber-200 text-[10px] font-mono tabular-nums">
-                      Intern 5×5 Elo-skala (M0 anker = {customEloConfig.m0AnchorElo})
+                      Intern 5×5 Elo-skala (5M0 anker = {customEloConfig.m0AnchorElo})
                     </span>
                   </div>
                   <p className="text-xs text-slate-400 mt-0.5">
@@ -4170,7 +4171,7 @@ export const NeuralTrainingLabView: React.FC<NeuralTrainingLabViewProps> = ({
                     className="px-3 py-1.5 rounded-xl bg-slate-900 hover:bg-slate-800 border border-white/15 text-slate-200 text-xs font-mono cursor-pointer"
                   >
                     {mVersionSortOrder === 'm_asc'
-                      ? 'Rekkefølge: M0 → M-Kandidat'
+                      ? 'Rekkefølge: 5M0 → M-Kandidat'
                       : 'Rekkefølge: Høyest Elo først'}
                   </button>
                   <button
@@ -4197,7 +4198,7 @@ export const NeuralTrainingLabView: React.FC<NeuralTrainingLabViewProps> = ({
                     <Calculator className="w-4 h-4 text-amber-400 shrink-0" />
                     <div>
                       <h4 className="text-xs sm:text-sm font-bold text-white">
-                        Tilpasset Elo-kalkulator for 5×5-simuleringen (M0 → M1 → M2 …)
+                        Tilpasset Elo-kalkulator for 5×5-simuleringen (5M0 → 5M1 → 5M2 …)
                       </h4>
                       <p className="text-[11px] text-slate-400">
                         Tilpasset vårt kontinuerlige modellforløp der kun kandidaten lærer mot én aktiv frossen referanse, remiser logges utenfor opprykksnevneren som standard, og opprykk skjer ved &ge; {(lab.params.promotionWinRateThreshold * 100).toFixed(0)} % seire.
@@ -4219,7 +4220,7 @@ export const NeuralTrainingLabView: React.FC<NeuralTrainingLabViewProps> = ({
                 <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3 text-xs font-mono">
                   <div className="bg-slate-950/90 border border-white/10 rounded-xl p-2.5 space-y-1">
                     <label className="block text-[10px] text-slate-400 uppercase">
-                      1. Start-anker R(M0)
+                      1. Start-anker R(5M0)
                     </label>
                     <input
                       type="number"
@@ -4236,7 +4237,7 @@ export const NeuralTrainingLabView: React.FC<NeuralTrainingLabViewProps> = ({
                       className="w-full bg-slate-900 border border-white/15 rounded-lg px-2 py-1 text-white font-bold tabular-nums"
                     />
                     <div className="text-[10px] text-slate-500">
-                      Nullpunkt for M0 i 5×5
+                      Nullpunkt for 5M0 i 5×5
                     </div>
                   </div>
 
@@ -4354,7 +4355,7 @@ export const NeuralTrainingLabView: React.FC<NeuralTrainingLabViewProps> = ({
                         }}
                         className="px-2.5 py-1 rounded-lg bg-sky-500/20 hover:bg-sky-500/30 border border-sky-400/30 text-[11px] font-mono text-sky-200 cursor-pointer"
                       >
-                        Hent pågående blokk ({candidate.currentBlock.wins}S/{candidate.currentBlock.losses}T mot {activeRef.refId})
+                        Hent pågående blokk ({candidate.currentBlock.wins}S/{candidate.currentBlock.losses}T mot {displayBotTag(activeRef.refId ?? '')})
                       </button>
                       {lab.blockLog.length > 0 && (
                         <button
@@ -4386,7 +4387,7 @@ export const NeuralTrainingLabView: React.FC<NeuralTrainingLabViewProps> = ({
                       >
                         {sortedMVersionList.map((e) => (
                           <option key={`calc_opt_${e.botKey}`} value={e.botKey}>
-                            {e.mNumber} ({e.estimatedSimElo} Elo)
+                            {displayBotTag(e.mNumber)} ({e.estimatedSimElo} Elo)
                           </option>
                         ))}
                       </select>
@@ -4502,10 +4503,10 @@ export const NeuralTrainingLabView: React.FC<NeuralTrainingLabViewProps> = ({
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div>
                     <h4 className="text-xs sm:text-sm font-bold text-white">
-                      Generasjonsoversikt (M0, M1, M2 …): Dato passert, Totalt antall spilte partier per generasjon, Gjennomsnittlig seiersandel & Oppnådd rating
+                      Generasjonsoversikt (5M0, 5M1, 5M2 …): Dato passert, Totalt antall spilte partier per generasjon, Gjennomsnittlig seiersandel & Oppnådd rating
                     </h4>
                     <p className="text-[11px] text-slate-400">
-                      Oppsummerer hver generasjon fra startmodellen M0 til pågående kandidat M{lab.references.length}.
+                      Oppsummerer hver generasjon fra startmodellen 5M0 til pågående kandidat 5M{lab.references.length}.
                     </p>
                   </div>
                 </div>
@@ -4549,7 +4550,7 @@ export const NeuralTrainingLabView: React.FC<NeuralTrainingLabViewProps> = ({
                                 {row.generationId}
                               </span>
                               <div className="text-[10px] text-slate-400 mt-0.5">
-                                {row.opponentId ? `Mot ${row.opponentId}` : 'Startmodell (Steg 0)'}
+                                {row.opponentId ? `Mot ${displayBotTag(row.opponentId ?? '')}` : 'Startmodell (Steg 0)'}
                               </div>
                             </td>
                             <td className="p-2.5">
@@ -4679,7 +4680,7 @@ export const NeuralTrainingLabView: React.FC<NeuralTrainingLabViewProps> = ({
                                     : 'bg-slate-800 text-slate-200 border border-white/15'
                                 }`}
                               >
-                                {entry.mNumber}
+                                {displayBotTag(entry.mNumber)}
                               </span>
                               {entry.opponentMNumber && (
                                 <div className="text-[10px] text-slate-400 mt-1">
@@ -4690,7 +4691,7 @@ export const NeuralTrainingLabView: React.FC<NeuralTrainingLabViewProps> = ({
 
                             {/* 1. Navn og modell-/generasjons-ID */}
                             <td className="p-2.5">
-                              <div className="font-bold text-white font-sans">{entry.name}</div>
+                              <div className="font-bold text-white font-sans">{displayBotName(entry.name)}</div>
                               <div className="text-[11px] text-sky-300 mt-0.5">
                                 ID: <span className="font-bold">{entry.modelVersionId}</span>
                               </div>
@@ -4775,7 +4776,7 @@ export const NeuralTrainingLabView: React.FC<NeuralTrainingLabViewProps> = ({
                                 entry.eloCiUpper !== null &&
                                 entry.botKey !== 'M0' && (
                                   <div className="text-[10px] text-emerald-300/90 mt-0.5">
-                                    95 % KI: [{entry.eloCiLower}, {entry.eloCiUpper}] (±{entry.eloPlusMinus95} Elo) • Kumulativt {entry.eloDeltaFromM0 >= 0 ? `+${entry.eloDeltaFromM0}` : entry.eloDeltaFromM0} over M0
+                                    95 % KI: [{entry.eloCiLower}, {entry.eloCiUpper}] (±{entry.eloPlusMinus95} Elo) • Kumulativt {entry.eloDeltaFromM0 >= 0 ? `+${entry.eloDeltaFromM0}` : entry.eloDeltaFromM0} over 5M0
                                   </div>
                                 )}
                               <div className="text-[10px] text-slate-400 mt-0.5 leading-snug">
@@ -4852,7 +4853,7 @@ export const NeuralTrainingLabView: React.FC<NeuralTrainingLabViewProps> = ({
                               <td colSpan={9} className="p-3 border-l-2 border-amber-400">
                                 <div className="text-[11px] font-sans text-slate-200 space-y-1">
                                   <div className="font-bold text-amber-300">
-                                    Detaljert beregningsgrunnlag for {entry.mNumber} — {entry.name} ({entry.estimatedSimElo} Elo / {entry.eloLabel}):
+                                    Detaljert beregningsgrunnlag for {displayBotTag(entry.mNumber)} — {displayBotName(entry.name)} ({entry.estimatedSimElo} Elo / {entry.eloLabel}):
                                   </div>
                                   <p>{entry.eloExplanation}</p>
                                 </div>
@@ -4870,8 +4871,8 @@ export const NeuralTrainingLabView: React.FC<NeuralTrainingLabViewProps> = ({
                 <div className="bg-slate-950/90 border border-sky-500/30 rounded-xl p-3.5 space-y-2">
                   <div className="flex items-center justify-between">
                     <span className="text-xs font-bold text-sky-300">
-                      Kvalifiserende måleblokk for {inspectedGeneration.refId} (mot{' '}
-                      {inspectedGeneration.defeatedRefId})
+                      Kvalifiserende måleblokk for {displayBotTag(inspectedGeneration.refId ?? '')} (mot{' '}
+                      {displayBotTag(inspectedGeneration.defeatedRefId ?? '')})
                     </span>
                     <button
                       onClick={() => setInspectedGenId(null)}
@@ -4910,7 +4911,7 @@ export const NeuralTrainingLabView: React.FC<NeuralTrainingLabViewProps> = ({
                   >
                     {lab.references.map((r) => (
                       <option key={r.refId} value={r.refId}>
-                        Modell A: {r.refId}
+                        Modell A: {displayBotTag(r.refId ?? '')}
                       </option>
                     ))}
                   </select>
@@ -4922,7 +4923,7 @@ export const NeuralTrainingLabView: React.FC<NeuralTrainingLabViewProps> = ({
                   >
                     {lab.references.map((r) => (
                       <option key={r.refId} value={r.refId}>
-                        Modell B: {r.refId}
+                        Modell B: {displayBotTag(r.refId ?? '')}
                       </option>
                     ))}
                   </select>

@@ -1,6 +1,8 @@
 // Filter og sortering av botlisten i Duell («Meg mot bot» og «Bot mot bot»).
 // Ren logikk uten React. Spillet, dybde-logikken og botdataene endres ikke her.
 
+import { prefix5M } from './botDisplayName';
+
 export type BotBoard = '5x5' | '6x6' | '8x8';
 export type BotBrainFormat = '5x5' | '6x6' | '8x8';
 export type BrainFilterTag = '5M' | '6M' | '8M' | 'Mine';
@@ -25,12 +27,12 @@ export function naturalCompare(a: string, b: string): number {
 }
 
 /**
- * Sorteringsnøkkel for en bot: botens korte navn uten «-D0»/«-D1» og uten det som
- * kommer etter « · » (f.eks. "M21-D1 · Navn" gir "M21"). Stjernen på barnebotter fjernes.
+ * Sorteringsnøkkel for en bot: visningsnavnet (5×5-botter med «5» foran) uten «-D0»/«-D1»
+ * og uten det som kommer etter « · » (f.eks. "M21-D1 · Navn" gir "5M21"). Stjernen på barnebotter fjernes.
  */
 export function sortKeyForParticipant(label: string): string {
   const head = label.split(' · ')[0].trim();
-  return head.replace(/^★\s*/, '').replace(/-D\d+$/, '');
+  return prefix5M(head.replace(/^★\s*/, '').replace(/-D\d+$/, ''));
 }
 
 /** Alfabetisk sortering med naturlige tall. Ved lik nøkkel brukes hele navnet som tie-break. */
@@ -51,9 +53,14 @@ export function brainTagOf(p: Pick<BotListRow, 'isKids' | 'brainFormat'>): Brain
   return '5M';
 }
 
-/** D1 finnes bare for 5×5-hjerner (ikke barnebotter), og ikke på 6×6-brett. */
+/**
+ * D1 finnes for 5×5-hjerner (ikke barnebotter) på 5×5 og 8×8, og for 6M- og 8M-hjerner bare på 8×8.
+ * Barnebotter er alltid D0. Samme regel som canBotPlayOnBoard i labTournamentBots.ts.
+ */
 export function canPlayD1(p: Pick<BotListRow, 'isKids' | 'brainFormat'>, board?: BotBoard): boolean {
-  return !p.isKids && p.brainFormat === '5x5' && board !== '6x6';
+  if (p.isKids) return false;
+  if (p.brainFormat === '5x5') return board !== '6x6';
+  return board === '8x8';
 }
 
 /** Identitet for en bot uten D-suffiks i nøkkelen (lab:<id> og lab:<id>__D1 er samme bot). */
