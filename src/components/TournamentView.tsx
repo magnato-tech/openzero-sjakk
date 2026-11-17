@@ -321,9 +321,9 @@ export const TournamentView: React.FC<TournamentViewProps> = ({
   }, [labBots, userBotParticipants]);
 
   // Support 2 to 32 participant bots (GenM bots + selected Mine botter bots)
-  // D1 spiller foreløpig bare 5×5: på 6×6 og 8×8 er D1-botter ikke med i partiene.
+  // D1 spiller foreløpig ikke på 6×6: der er D1-botter ikke med i partiene.
   const isPlayableInFormat = useCallback(
-    (b: ExtendedTournamentParticipant) => boardFormat === '5x5' || getBotSearchDepth(b) === 0,
+    (b: ExtendedTournamentParticipant) => boardFormat !== '6x6' || getBotSearchDepth(b) === 0,
     [boardFormat]
   );
 
@@ -1582,8 +1582,8 @@ export const TournamentView: React.FC<TournamentViewProps> = ({
             );
           })}
         </div>
-        {boardFormat !== '5x5' && allAvailableBots.some((b) => getBotSearchDepth(b) > 0) && (
-          <p className="text-[11px] text-slate-500">D1 spiller foreløpig bare 5×5.</p>
+        {boardFormat === '6x6' && allAvailableBots.some((b) => getBotSearchDepth(b) > 0) && (
+          <p className="text-[11px] text-slate-500">D1 spiller foreløpig ikke på 6×6.</p>
         )}
           </section>
 
@@ -1740,6 +1740,11 @@ export const TournamentView: React.FC<TournamentViewProps> = ({
           {numBots} botter · {format === 'single' ? 'én gang' : 'hvit og svart'} · {seriesCountToRun}{' '}
           {seriesCountToRun === 1 ? 'turnering' : 'turneringer'} = {(gamesPerTournamentCfg * seriesCountToRun).toLocaleString('nb-NO')} partier · {boardFormat.replace('x', '×')} · maks {maxPlies} halvtrekk. Ratingen lagres automatisk når alt er ferdig.
         </p>
+        {boardFormat === '8x8' && participantBots.some((b) => getBotSearchDepth(b) > 0) && (
+          <p className="text-xs text-amber-300">
+            D1 på 8×8 regner mye mer: partier med D1-botter tar lengre tid.
+          </p>
+        )}
 
         {/* 7. Start / Stopp */}
         <div className="flex flex-col sm:flex-row sm:items-center gap-3">

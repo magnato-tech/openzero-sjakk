@@ -6,10 +6,10 @@ import {
 import { MlpValueNetwork } from './mlpNetwork';
 import { SeededRandom } from './prng';
 import { selectMoveForLabBot5x5WithDepth } from './depthSearch5x5';
+import { selectMoveWith5x5Transfer8x8WithDepth } from './depthSearch8x8';
 import {
   createInitial6x6State,
   selectMoveWith5x5Transfer6x6,
-  selectMoveWith5x5Transfer8x8,
 } from './multiBoardTransferEngine';
 
 export type GameBoardFormat = '5x5' | '6x6' | '8x8';
@@ -186,7 +186,9 @@ export function playOneGame(o: PlayGameOptions): PlayGameResult {
     while (!isTerm && plies < o.maxPlies) {
       const moverTurn: 1 | -1 = chess.turn() === 'w' ? 1 : -1;
       const activeNet = moverTurn === 1 ? o.whiteNet : o.blackNet;
-      const sel = selectMoveWith5x5Transfer8x8(
+      const activeDepth = moverTurn === 1 ? o.whiteDepth : o.blackDepth;
+      const sel = selectMoveWith5x5Transfer8x8WithDepth(
+        activeDepth,
         chess,
         activeNet,
         o.rng,

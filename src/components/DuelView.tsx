@@ -4,18 +4,21 @@ import { MlpValueNetwork } from '../neuralLab/mlpNetwork';
 import type { SerializedMlpWeights } from '../neuralLab/mlpNetwork';
 import { SeededRandom } from '../neuralLab/prng';
 import { INPUT_DIM } from '../neuralLab/fiveByFiveEngine';
-import { LabTournamentBot, getBotSearchDepth } from '../neuralLab/labTournamentBots';
+import { LabTournamentBot, getBotSearchDepth, formatBotDisplayTag } from '../neuralLab/labTournamentBots';
 import { playOneGame, defaultMaxPliesFor } from '../neuralLab/matchRunner';
 import type { GameBoardFormat, GameEndKind } from '../neuralLab/matchRunner';
 import { BotProfile } from '../types/bot';
 import { createZeroWeightsLike } from '../services/avaBots';
+import { HumanVsBotView } from './HumanVsBotView';
 
 interface DuelViewProps {
   labBots: LabTournamentBot[];
   userBots: BotProfile[];
 }
 
-interface Participant {
+type DuelMode = 'bot-mot-bot' | 'meg-mot-bot';
+
+export interface Participant {
   key: string;
   label: string;
   tag: string; // kort navn i resultatet, f.eks. M7 eller Zero v0.1
@@ -160,7 +163,7 @@ export const DuelView: React.FC<DuelViewProps> = ({ labBots, userBots }) => {
   const participants = useMemo<Participant[]>(() => {
     const list: Participant[] = labSorted.map((b) => ({
       key: `lab:${b.id}`,
-      label: `${b.mTag} ${b.name}`,
+      label: `${formatBotDisplayTag(b)} · ${b.name}`,
       tag: b.mTag,
       isKids: false,
       weights: b.weights,
@@ -207,6 +210,16 @@ export const DuelView: React.FC<DuelViewProps> = ({ labBots, userBots }) => {
   const [aDepthPick, setADepthPick] = useState<number | null>(null);
   const [bDepthPick, setBDepthPick] = useState<number | null>(null);
 
+  // Hvem spiller: bot mot bot (duellen) eller meg mot bot
+  const [mode, setMode] = useState<DuelMode>('bot-mot-bot');
+
+  function switchMode(next: DuelMode) {
+    if (next === mode) return;
+    // Stopp en bot-mot-bot-duell som kjører, så den ikke fortsetter i den andre modusen
+    stopRef.current = true;
+    setMode(next);
+  }
+
   // Kjøring
   const [running, setRunning] = useState<boolean>(false);
   const [games, setGames] = useState<GameRec[]>([]);
@@ -228,11 +241,17 @@ export const DuelView: React.FC<DuelViewProps> = ({ labBots, userBots }) => {
     return () => window.clearInterval(h);
   }, [running]);
 
-  const aP = participants.find((p) => p.key === (aKeyPick ?? defaultAKey)) ?? participants[0];
-  const bP = participants.find((p) => p.key === (bKeyPick ?? defaultBKey)) ?? participants[0];
+  // D1 finnes ikke på 6×6. Der vises bare D0-botter og barnebotter.
+  const availableParticipants: Participant[] =
+    board !== '6x6' ? participants : participants.filter((p) => p.isKids || p.searchDepth === 0);
+  const pickAvailable = (key: string | null): Participant | undefined =>
+    availableParticipants.find((p) => p.key === key) ??
+    (key ? availableParticipants.find((p) => p.key === key.replace(/__D\d+$/, '')) : undefined);
+  const aP = pickAvailable(aKeyPick ?? defaultAKey) ?? availableParticipants[0];
+  const bP = pickAvailable(bKeyPick ?? defaultBKey) ?? availableParticipants[0];
 
-  // D1 kun på 5×5 og kun for lab-botter. Ellers D0.
-  const depthAllowed = (p: Participant | undefined) => !!p && !p.isKids && board === '5x5';
+  // D1 på 5×5 og 8×8 for lab-botter. Ellers D0.
+  const depthAllowed = (p: Participant | undefined) => !!p && !p.isKids && board !== '6x6';
   const effDepth = (p: Participant | undefined, pick: number | null): number => {
     if (!p || !depthAllowed(p)) return 0;
     return pick ?? (p.searchDepth === 1 ? 1 : 0);
@@ -372,8 +391,8 @@ export const DuelView: React.FC<DuelViewProps> = ({ labBots, userBots }) => {
       ? null
       : p.isKids
       ? 'Barnebotter er alltid D0.'
-      : board !== '5x5'
-      ? 'D1 finnes foreløpig bare på 5×5.'
+      : board === '6x6'
+      ? 'D1 finnes foreløpig ikke på 6×6.'
       : null;
     return (
       <div className="rounded-xl bg-slate-950/60 border border-slate-800 p-3 space-y-2">
@@ -387,7 +406,7 @@ export const DuelView: React.FC<DuelViewProps> = ({ labBots, userBots }) => {
           }}
           className="w-full bg-slate-900 border border-slate-700 rounded-lg px-2 py-1.5 text-sm text-slate-100 disabled:opacity-50"
         >
-          {participants.map((opt) => (
+          {availableParticipants.map((opt) => (
             <option key={opt.key} value={opt.key}>
               {opt.label}
             </option>
@@ -416,6 +435,18 @@ export const DuelView: React.FC<DuelViewProps> = ({ labBots, userBots }) => {
     );
   };
 
+  const modeSwitch = (
+    <div className="flex flex-wrap items-center gap-2">
+      <span className="text-xs text-slate-400 font-semibold mr-1">Hvem spiller</span>
+      <Pill active={mode === 'bot-mot-bot'} onClick={() => switchMode('bot-mot-bot')}>
+        Bot mot bot
+      </Pill>
+      <Pill active={mode === 'meg-mot-bot'} onClick={() => switchMode('meg-mot-bot')}>
+        Meg mot bot
+      </Pill>
+    </div>
+  );
+
   return (
     <div className="max-w-4xl mx-auto px-4 sm:px-6 py-6 space-y-5 text-slate-200">
       <header className="space-y-1">
@@ -424,10 +455,18 @@ export const DuelView: React.FC<DuelViewProps> = ({ labBots, userBots }) => {
           Duell
         </h1>
         <p className="text-sm text-slate-400">
-          Sett to botter mot hverandre med fryste hjerner. Duellen endrer ingen rating og lagrer ingenting.
+          {mode === 'meg-mot-bot'
+            ? 'Spill selv mot en bot med fryst hjerne. Partiet endrer ingen rating og lagrer ingenting.'
+            : 'Sett to botter mot hverandre med fryste hjerner. Duellen endrer ingen rating og lagrer ingenting.'}
         </p>
       </header>
 
+      {modeSwitch}
+
+      {mode === 'meg-mot-bot' ? (
+        <HumanVsBotView participants={participants} netByKey={netByKey} />
+      ) : (
+        <>
       {labBots.length === 0 && (
         <div className="rounded-2xl bg-slate-900 border border-slate-800 p-4 text-sm text-slate-400">
           Ingen lab-botter er lastet ennå.
@@ -635,6 +674,8 @@ export const DuelView: React.FC<DuelViewProps> = ({ labBots, userBots }) => {
           <p className="text-sm text-slate-400">Ingen duell kjørt ennå. Velg botter og trykk «Start duell».</p>
         )}
       </section>
+        </>
+      )}
     </div>
   );
 };
