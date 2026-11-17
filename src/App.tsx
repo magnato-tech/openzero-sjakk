@@ -49,8 +49,7 @@ import { FullscreenBoardView } from './components/FullscreenBoardView';
 import { CharacterBuilderModal } from './components/CharacterBuilderModal';
 import { CharacterStyleShowcaseModal } from './components/character/CharacterStyleShowcaseModal';
 import { ChessClockBar, SingleClockPill } from './components/ChessClockBar';
-import { NeuralTrainingLabView } from './components/NeuralTrainingLabView';
-import { SixBySixTrainingLabView } from './components/SixBySixTrainingLabView';
+import { TrainingLabView } from './components/TrainingLabView';
 import { TournamentView } from './components/TournamentView';
 import { LabBotsManagerView } from './components/LabBotsManagerView';
 import { AvaKonfigView } from './components/AvaKonfigView';
@@ -114,6 +113,15 @@ export default function App() {
   const [currentView, setCurrentView] = useState<ActiveView>(() => {
     try {
       const saved = localStorage.getItem('openzero_active_view') as ActiveView | null;
+      // Gammel 6×6-fane: gå til Treningslab på 6×6-brettet
+      if (saved === 'sixbysix-lab') {
+        try {
+          localStorage.setItem('openzero_training_lab_board', '6x6');
+        } catch {
+          // ignore
+        }
+        return 'neural-lab';
+      }
       if (
         saved &&
         (saved === 'game' ||
@@ -854,20 +862,7 @@ export default function App() {
               }`}
             >
               <Cpu className="w-3.5 h-3.5" />
-              <span>5×5 Treningslab</span>
-            </button>
-
-            <button
-              type="button"
-              onClick={() => setCurrentView('sixbysix-lab')}
-              className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold transition-all cursor-pointer ${
-                currentView === 'sixbysix-lab'
-                  ? 'bg-sky-400 text-slate-950 shadow-sm font-bold'
-                  : 'text-sky-300 hover:text-white bg-sky-500/10 border border-sky-500/20'
-              }`}
-            >
-              <Cpu className="w-3.5 h-3.5" />
-              <span>6×6 Treningslab</span>
+              <span>Treningslab</span>
             </button>
 
             <button
@@ -1063,19 +1058,9 @@ export default function App() {
           />
         )}
 
-        {/* VIEW 4C: 6×6 Treningslab (6M-botter utvidet fra 5×5) */}
-        {currentView === 'sixbysix-lab' && (
-          <SixBySixTrainingLabView
-            labTournamentBots={labTournamentBots}
-            onUpdateTournamentBots={(next) => setLabTournamentBots(next)}
-            onGoToLabBots={() => setCurrentView('lab-bots')}
-            onOpenTournament={() => setCurrentView('tournament')}
-          />
-        )}
-
-        {/* VIEW 4B: 5x5 Nevrale Treningslaboratorium (M0 -> M1 -> ... -> M22) */}
+        {/* VIEW 4B: Treningslab med 5×5, 6×6 og 8×8 (8×8 er bare et design) */}
         {currentView === 'neural-lab' && (
-          <NeuralTrainingLabView
+          <TrainingLabView
             labTournamentBots={labTournamentBots}
             selectedTournamentBotIds={selectedLabBotIds}
             pendingTrainingSetup={pendingLabTrainingSetup}
@@ -1088,6 +1073,7 @@ export default function App() {
               }
             }}
             onOpenTournament={() => setCurrentView('tournament')}
+            onGoToLabBots={() => setCurrentView('lab-bots')}
           />
         )}
 

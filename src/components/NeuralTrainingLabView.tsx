@@ -103,6 +103,7 @@ export interface NeuralTrainingLabViewProps {
   onConsumePendingTrainingSetup?: () => void;
   onUpdateTournamentBots?: (nextBots: LabTournamentBot[], nextSelectedIds?: string[]) => void;
   onOpenTournament?: () => void;
+  onRunningChange?: (running: boolean) => void;
 }
 
 const PIECE_UNICODE: Record<number, string> = {
@@ -239,12 +240,22 @@ export const NeuralTrainingLabView: React.FC<NeuralTrainingLabViewProps> = ({
   onConsumePendingTrainingSetup,
   onUpdateTournamentBots,
   onOpenTournament,
+  onRunningChange,
 }) => {
   const labRef = useRef<FiveByFiveTrainingLab>(
     new FiveByFiveTrainingLab(42, DEFAULT_HYPERPARAMETERS, DEFAULT_STOP_CONDITIONS)
   );
 
   const [status, setStatus] = useState<'stopped' | 'running' | 'completing_block'>('stopped');
+  // Melder til wrapper-siden (TrainingLabView) når treningen starter og stopper.
+  useEffect(() => {
+    onRunningChange?.(status === 'running');
+  }, [status]); // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => {
+    return () => {
+      onRunningChange?.(false);
+    };
+  }, []); // eslint-disable-line react-hooks/exhaustive-deps
   const [uiTick, setUiTick] = useState<number>(0);
   const [deviceInfo, setDeviceInfo] = useState<string>('Lokal CPU Float32 SIMD (100 % Offline)');
   const [gamesPerBatchFrame, setGamesPerBatchFrame] = useState<number>(8);
