@@ -32,6 +32,7 @@ import { displayBotName, displayBotTag } from '../neuralLab/botDisplayName';
 
 interface DuelViewProps {
   labBots: LabTournamentBot[];
+  labBotsLoaded: boolean;
   userBots: BotProfile[];
 }
 
@@ -210,7 +211,7 @@ const Pill: React.FC<{
   </button>
 );
 
-export const DuelView: React.FC<DuelViewProps> = ({ labBots, userBots }) => {
+export const DuelView: React.FC<DuelViewProps> = ({ labBots, labBotsLoaded, userBots }) => {
   const labSorted = useMemo(
     () => [...labBots].sort((x, y) => x.generationIndex - y.generationIndex),
     [labBots]
@@ -714,7 +715,7 @@ export const DuelView: React.FC<DuelViewProps> = ({ labBots, userBots }) => {
         <>
       {labBots.length === 0 && (
         <div className="rounded-2xl bg-slate-900 border border-slate-800 p-4 text-sm text-slate-400">
-          Ingen lab-botter er lastet ennå.
+          {labBotsLoaded ? 'Ingen lab-botter er lastet ennå.' : 'Laster botter …'}
         </div>
       )}
 

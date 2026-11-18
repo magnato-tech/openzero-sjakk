@@ -150,6 +150,8 @@ export default function App() {
 
   // Neural Lab Tournament Bots (M0 -> M22+) for 5x5 round-robin strength verification
   const [labTournamentBots, setLabTournamentBots] = useState<LabTournamentBot[]>([]);
+  // False til oppstartslasteren er ferdig (også ved feil), slik at visningene kan skille «laster» fra «tom»
+  const [labBotsLoaded, setLabBotsLoaded] = useState(false);
   const [selectedLabBotIds, setSelectedLabBotIds] = useState<string[]>(() =>
     loadSavedSelectedTournamentBotIds()
   );
@@ -267,6 +269,7 @@ export default function App() {
     loadOrInitializeEightLabTournamentBots().then((loaded) => {
       if (cancelled) return;
       setLabTournamentBots(loaded);
+      setLabBotsLoaded(true);
       setSelectedLabBotIds((prev) => {
         const validPrev = prev.filter(
           (id) => loaded.some((b) => b.id === id) || bots.some((ub) => ub.id === id)
@@ -281,6 +284,9 @@ export default function App() {
         }
         return loaded.slice(0, 16).map((b) => b.id);
       });
+    }).catch((err) => {
+      console.warn('[App] Oppstartslasting av lab-botter feilet:', err);
+      if (!cancelled) setLabBotsLoaded(true);
     });
     return () => {
       cancelled = true;
@@ -1120,6 +1126,16 @@ export default function App() {
         )}
 
         {/* VIEW 4D: Verifikasjonsturnering (5x5, 6x6 og 8x8) med Lab-botter og Mine botter */}
+        {currentView === 'tournament' && !labBotsLoaded && (
+          <div className="rounded-2xl bg-slate-900 border border-slate-800 p-4 text-sm text-slate-400">
+            Laster botter …
+          </div>
+        )}
+        {currentView === 'tournament' && labBotsLoaded && labTournamentBots.length < 2 && (
+          <div className="rounded-2xl bg-slate-900 border border-slate-800 p-4 text-sm text-slate-400">
+            For få botter. Turneringen trenger minst to lab-botter.
+          </div>
+        )}
         {currentView === 'tournament' && labTournamentBots.length >= 2 && (
           <TournamentView
             labBots={labTournamentBots}
@@ -1139,7 +1155,9 @@ export default function App() {
         )}
 
         {/* VIEW 4F: Duell (to botter mot hverandre med fryste hjerner, endrer ingen rating) */}
-        {currentView === 'duel' && <DuelView labBots={labTournamentBots} userBots={bots} />}
+        {currentView === 'duel' && (
+          <DuelView labBots={labTournamentBots} labBotsLoaded={labBotsLoaded} userBots={bots} />
+        )}
 
         {/* VIEW 4G: Dybde (hva én ekstra søkedybde er verdt, kun like trente D0/D>0-par) */}
         {currentView === 'depth' && (

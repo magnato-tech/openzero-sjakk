@@ -9,6 +9,9 @@ export interface SerializedReplayBuffer {
   statesSNext: number[];
   rewards: number[];
   terminals: number[];
+  /** Valgfritt: lærerverdier og flagg. Utelates når ingen overgang har lærerverdi (dagens format). */
+  teacherTargets?: number[];
+  hasTeacher?: number[];
 }
 
 /**
@@ -30,6 +33,9 @@ export class CompactReplayBuffer {
   public statesSNext: Uint8Array;
   public rewards: Float32Array;
   public terminals: Uint8Array;
+  /** Lærerverdi (D1 av frosset referanse) for stillingen s, gyldig der hasTeacher[i] === 1. */
+  public teacherTargets: Float32Array;
+  public hasTeacher: Uint8Array;
 
   private tempPackS: Uint8Array = new Uint8Array(64);
   private tempPackSNext: Uint8Array = new Uint8Array(64);
@@ -40,17 +46,21 @@ export class CompactReplayBuffer {
     this.statesSNext = new Uint8Array(capacity * 64);
     this.rewards = new Float32Array(capacity);
     this.terminals = new Uint8Array(capacity);
+    this.teacherTargets = new Float32Array(capacity);
+    this.hasTeacher = new Uint8Array(capacity);
   }
 
   /**
    * Pushes a transition (s -> s_next) into the circular buffer.
    * terminalReward is from the perspective of the player who moved in state s (+1.0 for win, 0.0 for draw).
+   * teacherValue er valgfri: når den er satt, lagres den som lærerverdi for s (se teacherTargetD1).
    */
   public push(
     s: State5x5,
     sNext: State5x5,
     terminalReward: number,
-    isTerminal: boolean
+    isTerminal: boolean,
+    teacherValue?: number
   ): void {
     packState64(s, this.tempPackS);
     packState64(sNext, this.tempPackSNext);
@@ -60,6 +70,12 @@ export class CompactReplayBuffer {
     this.statesSNext.set(this.tempPackSNext, byteOffset);
     this.rewards[this.writeIdx] = terminalReward;
     this.terminals[this.writeIdx] = isTerminal ? 1 : 0;
+    if (teacherValue !== undefined) {
+      this.teacherTargets[this.writeIdx] = teacherValue;
+      this.hasTeacher[this.writeIdx] = 1;
+    } else {
+      this.hasTeacher[this.writeIdx] = 0;
+    }
 
     this.writeIdx = (this.writeIdx + 1) % this.capacity;
     if (this.size < this.capacity) {
@@ -77,7 +93,9 @@ export class CompactReplayBuffer {
     outBatchS: Float32Array[],
     outBatchSNext: Float32Array[],
     outRewards: Float32Array,
-    outTerminals: Uint8Array
+    outTerminals: Uint8Array,
+    outTeacherTargets?: Float32Array,
+    outHasTeacher?: Uint8Array
   ): number {
     const actualBatch = Math.min(batchSize, this.size);
     for (let i = 0; i < actualBatch; i++) {
@@ -98,6 +116,10 @@ export class CompactReplayBuffer {
       unpackState64ToTensor(packedSNext, outBatchSNext[i]);
       outRewards[i] = this.rewards[idx];
       outTerminals[i] = this.terminals[idx];
+      if (outTeacherTargets && outHasTeacher) {
+        outTeacherTargets[i] = this.teacherTargets[idx];
+        outHasTeacher[i] = this.hasTeacher[idx];
+      }
     }
     return actualBatch;
   }
@@ -109,6 +131,8 @@ export class CompactReplayBuffer {
     this.statesSNext.fill(0);
     this.rewards.fill(0);
     this.terminals.fill(0);
+    this.teacherTargets.fill(0);
+    this.hasTeacher.fill(0);
   }
 
   /**
@@ -118,7 +142,7 @@ export class CompactReplayBuffer {
    */
   public serialize(maxEntries?: number): SerializedReplayBuffer {
     const count = maxEntries !== undefined ? Math.min(this.size, maxEntries) : this.size;
-    return {
+    const out: SerializedReplayBuffer = {
       capacity: this.capacity,
       size: count,
       writeIdx: this.writeIdx % Math.max(1, this.capacity),
@@ -127,6 +151,12 @@ export class CompactReplayBuffer {
       rewards: Array.from(this.rewards.subarray(0, count)),
       terminals: Array.from(this.terminals.subarray(0, count)),
     };
+    // Lærerfeltene skrives bare når minst én overgang har lærerverdi, så standardcheckpoints er uendret.
+    if (this.hasTeacher.subarray(0, count).some((f) => f === 1)) {
+      out.teacherTargets = Array.from(this.teacherTargets.subarray(0, count));
+      out.hasTeacher = Array.from(this.hasTeacher.subarray(0, count));
+    }
+    return out;
   }
 
   public restore(data: SerializedReplayBuffer): void {
@@ -136,6 +166,13 @@ export class CompactReplayBuffer {
     this.statesSNext.set(data.statesSNext.slice(0, this.size * 64));
     this.rewards.set(data.rewards.slice(0, this.size));
     this.terminals.set(data.terminals.slice(0, this.size));
+    if (data.hasTeacher && data.teacherTargets) {
+      this.hasTeacher.set(data.hasTeacher.slice(0, this.size));
+      this.teacherTargets.set(data.teacherTargets.slice(0, this.size));
+    } else {
+      // Eldre checkpoint uten lærerverdier: ingen overgang har lærerverdi
+      this.hasTeacher.fill(0, 0, this.size);
+    }
   }
 
   public getMemoryUsageBytes(): number {

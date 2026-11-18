@@ -66,6 +66,12 @@ export interface LabTournamentBot {
   eightByEightSourceTag?: string; // mTag til botten 8×8-rekken ble utvidet fra (f.eks. '6M8', eldre: 5×5-bot)
   eightByEightParentId?: string; // id til botten en 8M-startbot ble utvidet fra
   weights: SerializedMlpWeights;
+  // Metadata fra generasjonen (plan 028), for merkelapper. Mangler på eldre botter.
+  generationMode?: 'time' | 'winrate';
+  generationMinutes?: number;
+  teacherOn?: boolean;
+  wallClockSeconds?: number;
+  gamesPlayed?: number;
 }
 
 export type RatingBoardFormat = '5x5' | '6x6' | '7x7' | '8x8';
@@ -591,26 +597,80 @@ function openLabDB(): Promise<IDBDatabase> {
   });
 }
 
+/** Skriver botlisten og kaster feil videre. Brukes av saveTournamentBotsToIDB og bakgrunnsskrivingen. */
+async function writeTournamentBotsToIDB(bots: LabTournamentBot[]): Promise<void> {
+  const idb = await openLabDB();
+  await new Promise<void>((resolve, reject) => {
+    const tx = idb.transaction(STORE_NAME, 'readwrite');
+    const store = tx.objectStore(STORE_NAME);
+    store.put(bots, TOURNAMENT_BOTS_KEY);
+    tx.oncomplete = () => {
+      idb.close();
+      resolve();
+    };
+    tx.onerror = () => {
+      idb.close();
+      reject(tx.error);
+    };
+  });
+}
+
 export async function saveTournamentBotsToIDB(bots: LabTournamentBot[]): Promise<void> {
   bots = bots.map(normalizeBotFormatRatings);
   try {
-    const idb = await openLabDB();
-    await new Promise<void>((resolve, reject) => {
-      const tx = idb.transaction(STORE_NAME, 'readwrite');
-      const store = tx.objectStore(STORE_NAME);
-      store.put(bots, TOURNAMENT_BOTS_KEY);
-      tx.oncomplete = () => {
-        idb.close();
-        resolve();
-      };
-      tx.onerror = () => {
-        idb.close();
-        reject(tx.error);
-      };
-    });
+    await writeTournamentBotsToIDB(bots);
   } catch {
     // ignore IDB error
   }
+}
+
+/**
+ * Starter skriving av botlisten i bakgrunnen uten å vente på den. Feil logges med console.warn.
+ * Brukes ved oppstart, slik at lasteren kan levere listen før skrivingen er ferdig.
+ */
+function saveTournamentBotsInBackground(bots: LabTournamentBot[]): void {
+  writeTournamentBotsToIDB(bots.map(normalizeBotFormatRatings)).catch((err) => {
+    console.warn('[labTournamentBots] Bakgrunnsskriving av botlisten feilet:', err);
+  });
+}
+
+/**
+ * True når det som ville blitt lagret (antall, id, vektsjekksum og ratingfelt, i samme rekkefølge)
+ * er likt i begge lister. Brukes for å hoppe over skriving når ingenting er endret.
+ */
+export function botListsEqualForPersistence(a: LabTournamentBot[], b: LabTournamentBot[]): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    const x = a[i];
+    const y = b[i];
+    if (
+      x.id !== y.id ||
+      x.weightsChecksum !== y.weightsChecksum ||
+      x.initialLabElo !== y.initialLabElo ||
+      x.previousLabElo !== y.previousLabElo ||
+      x.tournamentGamesPlayed !== y.tournamentGamesPlayed ||
+      x.searchDepth !== y.searchDepth ||
+      x.mTag !== y.mTag ||
+      x.generationIndex !== y.generationIndex ||
+      JSON.stringify(x.ratingByFormat ?? null) !== JSON.stringify(y.ratingByFormat ?? null) ||
+      JSON.stringify(x.gamesByFormat ?? null) !== JSON.stringify(y.gamesByFormat ?? null) ||
+      JSON.stringify(x.ratingUpdatedAtByFormat ?? null) !== JSON.stringify(y.ratingUpdatedAtByFormat ?? null)
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/** Skriver i bakgrunnen bare hvis listen er endret i forhold til det som allerede er lagret. */
+function persistTournamentBotsIfChanged(bots: LabTournamentBot[], saved: LabTournamentBot[] | null): void {
+  if (
+    saved &&
+    botListsEqualForPersistence(bots.map(normalizeBotFormatRatings), saved.map(normalizeBotFormatRatings))
+  ) {
+    return;
+  }
+  saveTournamentBotsInBackground(bots);
 }
 
 export async function loadTournamentBotsFromIDB(): Promise<LabTournamentBot[] | null> {
@@ -803,6 +863,11 @@ export function frozenRefToTournamentBot(
     colorHex: getColorForGeneration(ref.generationNumber),
     createdAtIso: ref.timestamp || new Date().toISOString(),
     weights: ref.weights,
+    generationMode: ref.generationMode,
+    generationMinutes: ref.generationMinutes,
+    teacherOn: ref.teacherOn,
+    wallClockSeconds: ref.wallClockSeconds,
+    gamesPlayed: ref.gamesPlayed,
   };
 }
 
@@ -1084,8 +1149,8 @@ export async function trainEightLabGenerationsProgression(options?: {
   const updatedCheckpoint = lab.serializeCheckpoint(30000);
   await saveAtomicCheckpointToIDB(updatedCheckpoint);
 
+  // Botlisten skrives ikke her: den lagres av loadOrInitializeEightLabTournamentBots (bare ved endring).
   const allBots = extractBotsFromLabCheckpoint(updatedCheckpoint);
-  await saveTournamentBotsToIDB(allBots);
 
   return {
     bots: allBots,
@@ -1145,7 +1210,8 @@ export async function loadOrInitializeEightLabTournamentBots(): Promise<LabTourn
       });
     }
     const normalized = fromCkpt.map(normalizeBotFormatRatings);
-    await saveTournamentBotsToIDB(normalized);
+    // Listen leveres med en gang; skriving skjer i bakgrunnen og bare hvis noe er endret
+    persistTournamentBotsIfChanged(normalized, savedBots);
     return normalized;
   }
 
@@ -1160,6 +1226,7 @@ export async function loadOrInitializeEightLabTournamentBots(): Promise<LabTourn
     seed: 42,
     existingCheckpoint: checkpoint,
   });
+  persistTournamentBotsIfChanged(bots, savedBots);
   return bots;
 }
 

@@ -93,6 +93,15 @@ import {
 import { LiveMetricDashboard } from './LiveMetricDashboard';
 import { TrainingDurationCard } from './TrainingDurationCard';
 import {
+  GenerationModeCard,
+  GenerationTagBadges,
+  LearningModeCard,
+  formatWallClockNb,
+  type GenerationChoice,
+  type TeacherChoice,
+} from './TrainingModeCards';
+import type { LearningOptions, GenerationOptions } from '../neuralLab/teacherOptions';
+import {
   TrainingDurationConfig,
   computeEndAtMs,
   countNewBotsText,
@@ -322,6 +331,49 @@ export const NeuralTrainingLabView: React.FC<NeuralTrainingLabViewProps> = ({
     saveTrainingDuration(cfg);
   };
   const countIgnoredByTime = isTimedMode(durationCfg) && !durationCfg.alsoStopOnCount;
+  // Læremodus og ny generasjon (plan 028). Valgene sendes til treneren før Start, ved ny lab og ved gjenoppretting.
+  const [teacherChoice, setTeacherChoice] = useState<TeacherChoice>('off');
+  const [teacherEveryNDraft, setTeacherEveryNDraft] = useState<number>(10);
+  const [teacherFractionPct, setTeacherFractionPct] = useState<number>(25);
+  const [teacherWeightPct, setTeacherWeightPct] = useState<number>(50);
+  const [generationModeChoice, setGenerationModeChoice] = useState<GenerationChoice>('winrate');
+  const [genMinutesDraft, setGenMinutesDraft] = useState<number>(2);
+  const [teacherGenMinutesDraft, setTeacherGenMinutesDraft] = useState<number>(5);
+  const trainerOptions = useMemo(() => {
+    const everyN = Number.isFinite(teacherEveryNDraft) ? Math.max(2, Math.floor(teacherEveryNDraft)) : 10;
+    const learning: LearningOptions = {
+      teacherEnabled: teacherChoice !== 'off',
+      teacherFraction: Math.min(1, Math.max(0, teacherFractionPct / 100)),
+      teacherWeight: Math.min(1, Math.max(0, teacherWeightPct / 100)),
+      teacherEveryN: teacherChoice === 'every_n' ? everyN : 1,
+    };
+    const generation: GenerationOptions = {
+      mode: generationModeChoice,
+      minutes: genMinutesDraft,
+      // Lærergenerasjoner har egen tid bare når læreren kun er med hver N. generasjon
+      teacherGenerationMinutes: teacherChoice === 'every_n' ? teacherGenMinutesDraft : genMinutesDraft,
+    };
+    return { learning, generation };
+  }, [
+    teacherChoice,
+    teacherEveryNDraft,
+    teacherFractionPct,
+    teacherWeightPct,
+    generationModeChoice,
+    genMinutesDraft,
+    teacherGenMinutesDraft,
+  ]);
+  const trainerOptionsRef = useRef(trainerOptions);
+  trainerOptionsRef.current = trainerOptions;
+  // Tidspunkt for siste periodiske bakgrunnslagring (plan 029: hvert 100. parti eller hvert minutt)
+  const lastPeriodicSaveMsRef = useRef<number>(Date.now());
+  const applyTrainerOptions = (lab: FiveByFiveTrainingLab) => {
+    lab.setLearningOptions(trainerOptionsRef.current.learning);
+    lab.setGenerationOptions(trainerOptionsRef.current.generation);
+  };
+  useEffect(() => {
+    applyTrainerOptions(labRef.current);
+  }, [trainerOptions]); // eslint-disable-line react-hooks/exhaustive-deps
   const [trainViewMode, setTrainViewMode] = useState<'resultat' | 'partiene'>('resultat');
   const [newBotsThisRun, setNewBotsThisRun] = useState<NewBotRunRow[]>([]);
   const [runInfo, setRunInfo] = useState<RunInfo | null>(null);
@@ -478,6 +530,7 @@ export const NeuralTrainingLabView: React.FC<NeuralTrainingLabViewProps> = ({
         if (latest.checkpoint) {
           const ckpt = latest.checkpoint;
           labRef.current.restoreCheckpoint(ckpt);
+          applyTrainerOptions(labRef.current);
           setParamDraft({ ...labRef.current.params });
           setStopDraft({ ...labRef.current.stopConditions });
           setSeedDraft(ckpt.seed);
@@ -716,8 +769,13 @@ export const NeuralTrainingLabView: React.FC<NeuralTrainingLabViewProps> = ({
               .then(setCheckpointMeta)
               .catch(() => {});
           }
-        } else if (lab.totalTrainingGames % 20 === 0) {
-          // Periodisk bakgrunnslagring hvert 20. parti slik at lukking av fanen aldri taper fremgang
+        } else if (
+          lab.totalTrainingGames % 100 === 0 ||
+          Date.now() - lastPeriodicSaveMsRef.current >= 60_000
+        ) {
+          // Periodisk bakgrunnslagring hvert 100. parti eller hvert minutt, det som kommer først (plan 029).
+          // Lukking av fanen taper høyst ett minutt fremgang.
+          lastPeriodicSaveMsRef.current = Date.now();
           const ckpt = lab.serializeCheckpoint(20000);
           saveAtomicCheckpointToIDB(ckpt)
             .then(() => getCheckpointMetadataFromIDB())
@@ -843,6 +901,7 @@ export const NeuralTrainingLabView: React.FC<NeuralTrainingLabViewProps> = ({
     }
 
     const lab = labRef.current;
+    applyTrainerOptions(lab);
     const nextParams = { ...paramDraft };
     const nextStop: RunStopConditions = {
       ...stopDraft,
@@ -935,6 +994,7 @@ export const NeuralTrainingLabView: React.FC<NeuralTrainingLabViewProps> = ({
     setStatus('stopped');
     const freshLab = new FiveByFiveTrainingLab(seedDraft, paramDraft, stopDraft);
     labRef.current = freshLab;
+    applyTrainerOptions(freshLab);
     setConfirmReset(false);
     setInspectedGenId(null);
     setInspectedBlockId(null);
@@ -1000,6 +1060,7 @@ export const NeuralTrainingLabView: React.FC<NeuralTrainingLabViewProps> = ({
       return;
     }
     labRef.current.restoreCheckpoint(ckpt);
+    applyTrainerOptions(labRef.current);
     setParamDraft({ ...labRef.current.params });
     setStopDraft({ ...labRef.current.stopConditions });
     setSeedDraft(ckpt.seed);
@@ -1019,6 +1080,7 @@ export const NeuralTrainingLabView: React.FC<NeuralTrainingLabViewProps> = ({
       return;
     }
     labRef.current.restoreCheckpoint(ckpt);
+    applyTrainerOptions(labRef.current);
     setParamDraft({ ...labRef.current.params });
     setStopDraft({ ...labRef.current.stopConditions });
     setSeedDraft(ckpt.seed);
@@ -1051,6 +1113,7 @@ export const NeuralTrainingLabView: React.FC<NeuralTrainingLabViewProps> = ({
         }
         setStatus('stopped');
         labRef.current.restoreCheckpoint(parsed);
+        applyTrainerOptions(labRef.current);
         setParamDraft({ ...labRef.current.params });
         setStopDraft({ ...labRef.current.stopConditions });
         setSeedDraft(parsed.seed);
@@ -1886,10 +1949,38 @@ export const NeuralTrainingLabView: React.FC<NeuralTrainingLabViewProps> = ({
                 )}
               </div>
 
-              {/* 7. Sikkerhetsstopp */}
+              {/* 7. Ny generasjon (plan 028) */}
+              <GenerationModeCard
+                step={7}
+                disabled={isRunning}
+                choice={generationModeChoice}
+                onChoice={setGenerationModeChoice}
+                winRatePct={Math.round(paramDraft.promotionWinRateThreshold * 100)}
+                minutes={genMinutesDraft}
+                onMinutes={setGenMinutesDraft}
+                showTeacherMinutes={generationModeChoice === 'time' && teacherChoice === 'every_n'}
+                teacherMinutes={teacherGenMinutesDraft}
+                onTeacherMinutes={setTeacherGenMinutesDraft}
+              />
+
+              {/* 8. Læremodus (plan 028) */}
+              <LearningModeCard
+                step={8}
+                disabled={isRunning}
+                choice={teacherChoice}
+                onChoice={setTeacherChoice}
+                everyN={teacherEveryNDraft}
+                onEveryN={setTeacherEveryNDraft}
+                fractionPct={teacherFractionPct}
+                onFractionPct={setTeacherFractionPct}
+                weightPct={teacherWeightPct}
+                onWeightPct={setTeacherWeightPct}
+              />
+
+              {/* 9. Sikkerhetsstopp */}
               <div className="bg-slate-950/85 border border-white/10 rounded-xl p-3 space-y-2">
                 <div className="flex items-center gap-2">
-                  <span className="w-5 h-5 rounded-full bg-emerald-500 text-slate-950 font-bold text-[10px] flex items-center justify-center shrink-0">7</span>
+                  <span className="w-5 h-5 rounded-full bg-emerald-500 text-slate-950 font-bold text-[10px] flex items-center justify-center shrink-0">9</span>
                   <span className="font-bold text-white">Sikkerhetsstopp</span>
                 </div>
                 <label className="space-y-1 block">
@@ -1911,10 +2002,10 @@ export const NeuralTrainingLabView: React.FC<NeuralTrainingLabViewProps> = ({
                 <p className="text-[11px] text-slate-400">Hindrer at treningen går i det uendelige.</p>
               </div>
 
-              {/* 7. Hastighet */}
+              {/* 10. Hastighet */}
               <div className="bg-slate-950/85 border border-white/10 rounded-xl p-3 space-y-2">
                 <div className="flex items-center gap-2">
-                  <span className="w-5 h-5 rounded-full bg-emerald-500 text-slate-950 font-bold text-[10px] flex items-center justify-center shrink-0">8</span>
+                  <span className="w-5 h-5 rounded-full bg-emerald-500 text-slate-950 font-bold text-[10px] flex items-center justify-center shrink-0">10</span>
                   <span className="font-bold text-white">Hastighet</span>
                 </div>
                 <label className="space-y-1 block">
@@ -1934,10 +2025,10 @@ export const NeuralTrainingLabView: React.FC<NeuralTrainingLabViewProps> = ({
                 <p className="text-[11px] text-slate-400">Høyere tall gir raskere trening.</p>
               </div>
 
-              {/* 8. Visning */}
+              {/* 11. Visning */}
               <div className="bg-slate-950/85 border border-white/10 rounded-xl p-3 space-y-2">
                 <div className="flex items-center gap-2">
-                  <span className="w-5 h-5 rounded-full bg-emerald-500 text-slate-950 font-bold text-[10px] flex items-center justify-center shrink-0">9</span>
+                  <span className="w-5 h-5 rounded-full bg-emerald-500 text-slate-950 font-bold text-[10px] flex items-center justify-center shrink-0">11</span>
                   <span className="font-bold text-white">Visning</span>
                 </div>
                 <div className="flex flex-wrap items-center gap-2">
@@ -2911,6 +3002,7 @@ export const NeuralTrainingLabView: React.FC<NeuralTrainingLabViewProps> = ({
                                 </td>
                                 <td className="p-2.5">
                                   <div className="font-bold text-white font-sans">{displayBotName(bot.name)}</div>
+                                  <GenerationTagBadges gen={bot} />
                                   <div className="text-[11px] text-slate-400">{bot.modelVersionId}</div>
                                 </td>
                                 <td className="p-2.5 text-sky-300 font-bold">
@@ -4692,6 +4784,7 @@ export const NeuralTrainingLabView: React.FC<NeuralTrainingLabViewProps> = ({
                             {/* 1. Navn og modell-/generasjons-ID */}
                             <td className="p-2.5">
                               <div className="font-bold text-white font-sans">{displayBotName(entry.name)}</div>
+                              {genObj && <GenerationTagBadges gen={genObj} />}
                               <div className="text-[11px] text-sky-300 mt-0.5">
                                 ID: <span className="font-bold">{entry.modelVersionId}</span>
                               </div>
@@ -4740,6 +4833,12 @@ export const NeuralTrainingLabView: React.FC<NeuralTrainingLabViewProps> = ({
                                 {entry.cumulativeOptimizerSteps.toLocaleString('nb-NO')} Adam-steg •{' '}
                                 {formatDurationMs(entry.cumulativeTrainingMs)}
                               </div>
+                              {genObj && genObj.wallClockSeconds !== undefined && (
+                                <div className="text-[10px] text-slate-400">
+                                  Denne generasjonen: {formatWallClockNb(genObj.wallClockSeconds)} •{' '}
+                                  {(genObj.gamesPlayed ?? 0).toLocaleString('nb-NO')} partier
+                                </div>
+                              )}
                             </td>
 
                             {/* 5. Estimert Elo (Intern 5×5) med ΔElo, 95 % KI og forklaring av beregningsgrunnlaget */}
@@ -4874,6 +4973,7 @@ export const NeuralTrainingLabView: React.FC<NeuralTrainingLabViewProps> = ({
                       Kvalifiserende måleblokk for {displayBotTag(inspectedGeneration.refId ?? '')} (mot{' '}
                       {displayBotTag(inspectedGeneration.defeatedRefId ?? '')})
                     </span>
+                    <GenerationTagBadges gen={inspectedGeneration} />
                     <button
                       onClick={() => setInspectedGenId(null)}
                       className="text-xs text-slate-400 hover:text-white cursor-pointer"

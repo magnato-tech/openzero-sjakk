@@ -52,10 +52,70 @@ function isValidCheckpoint(ckpt: unknown): ckpt is SerializedLabCheckpoint {
   return !!obj.candidate && Array.isArray(obj.references);
 }
 
+// Plan 029: vektene til hver frossen generasjon lagres én gang under sin egen nøkkel, ikke i hvert checkpoint.
+const KEY_MODEL_PREFIX = 'checkpoint_model_';
+// Sidekanal: checksum for vektene som ligger under checkpoint_model_<refId>. Gjør det billig å se om en
+// ref med samme refId har fått nye vekter, uten å lese hele modellen.
+const KEY_MODEL_SUM_PREFIX = 'checkpoint_modelsum_';
+
+/** Ref uten vekter. Metadata beholdes; vektene hentes fra checkpoint_model_<refId> ved lasting. */
+type SlimFrozenRef = Omit<FrozenGenerationModel, 'weights'> & { weightsInSeparateKey: true };
+type SlimCheckpoint = Omit<SerializedLabCheckpoint, 'references'> & { references: SlimFrozenRef[] };
+
 /**
- * Lagrer komplett checkpoint i IndexedDB under `checkpoint_current` (med backup i `checkpoint_previous`)
- * samt per modell-/generasjonsnøkkel (`checkpoint_model_M0`, `checkpoint_model_M1`, osv.) slik at hvert
- * checkpoint er direkte koblet til riktig bot og modellversjon.
+ * Lager en grunn kopi av checkpointet som lagres i IndexedDB: alle felt beholdes, men vektene er
+ * fjernet fra hver frossen generasjon. Eksport til fil (serializeCheckpoint) endres ikke.
+ */
+function toSlimCheckpoint(checkpoint: SerializedLabCheckpoint): SlimCheckpoint {
+  return {
+    ...checkpoint,
+    references: checkpoint.references.map((ref) => {
+      const meta: Partial<FrozenGenerationModel> = { ...ref };
+      delete meta.weights;
+      return { ...meta, weightsInSeparateKey: true } as SlimFrozenRef;
+    }),
+  };
+}
+
+/**
+ * Legger på skriving av en frossen generasjon til checkpoint_model_<refId> bare når det trengs:
+ * nøkkelen mangler (ny generasjon), eller checksum i sidekanalen ikke stemmer med ref.weightsChecksum
+ * (samme refId, nye vekter). Ellers hoppes ref over, og lagringen blir liten og konstant.
+ */
+function queueModelWriteIfNeeded(store: IDBObjectStore, ref: FrozenGenerationModel): void {
+  const modelKey = `${KEY_MODEL_PREFIX}${ref.refId}`;
+  const sumKey = `${KEY_MODEL_SUM_PREFIX}${ref.refId}`;
+  const writeModel = () => {
+    store.put(ref, modelKey);
+    store.put(ref.weightsChecksum, sumKey);
+  };
+  const keyReq = store.getKey(modelKey);
+  keyReq.onsuccess = () => {
+    if (keyReq.result === undefined) {
+      writeModel();
+      return;
+    }
+    const sumReq = store.get(sumKey);
+    sumReq.onsuccess = () => {
+      if (sumReq.result !== ref.weightsChecksum) writeModel();
+    };
+  };
+}
+
+/** Kobler hver frossen generasjon med vekter til sin modellnøkkel (se queueModelWriteIfNeeded). */
+function queueModelWritesForCheckpoint(store: IDBObjectStore, checkpoint: SerializedLabCheckpoint): void {
+  if (!Array.isArray(checkpoint.references)) return;
+  for (const ref of checkpoint.references) {
+    if (ref && ref.refId && ref.weights) {
+      queueModelWriteIfNeeded(store, ref);
+    }
+  }
+}
+
+/**
+ * Lagrer checkpoint i IndexedDB under `checkpoint_current` (med backup i `checkpoint_previous`).
+ * Vektene for frosne generasjoner ligger i egne nøkler `checkpoint_model_<refId>` og skrives bare én gang
+ * per generasjon (plan 029), slik at lagringen ikke vokser med antall botter.
  */
 export async function saveAtomicCheckpointToIDB(
   checkpoint: SerializedLabCheckpoint
@@ -74,16 +134,8 @@ export async function saveAtomicCheckpointToIDB(
         hadCurrent = true;
         store.put(existingCurrent, KEY_PREVIOUS);
       }
-      store.put(checkpoint, KEY_CURRENT);
-
-      // Koble også hver frossen generasjon til sin egen vedvarende modellnøkkel i IndexedDB
-      if (Array.isArray(checkpoint.references)) {
-        for (const ref of checkpoint.references) {
-          if (ref && ref.refId) {
-            store.put(ref, `checkpoint_model_${ref.refId}`);
-          }
-        }
-      }
+      store.put(toSlimCheckpoint(checkpoint), KEY_CURRENT);
+      queueModelWritesForCheckpoint(store, checkpoint);
     };
 
     tx.oncomplete = () => {
@@ -355,15 +407,10 @@ export async function saveStopPointCheckpointToIDB(
       if (isValidCheckpoint(existingCurrent)) {
         store.put(existingCurrent, KEY_PREVIOUS);
       }
-      store.put(checkpoint, KEY_CURRENT);
-      store.put(checkpoint, `checkpoint_stop_${stopPointId}`);
-      if (Array.isArray(checkpoint.references)) {
-        for (const ref of checkpoint.references) {
-          if (ref && ref.refId) {
-            store.put(ref, `checkpoint_model_${ref.refId}`);
-          }
-        }
-      }
+      const slim = toSlimCheckpoint(checkpoint);
+      store.put(slim, KEY_CURRENT);
+      store.put(slim, `checkpoint_stop_${stopPointId}`);
+      queueModelWritesForCheckpoint(store, checkpoint);
     };
 
     tx.oncomplete = () => {
@@ -380,15 +427,16 @@ export async function saveStopPointCheckpointToIDB(
 /**
  * Laster inn modell og treningstilstand fra et spesifikt lagret stopp-punkt i IndexedDB.
  */
-export async function loadStopPointCheckpointFromIDB(
-  stopPointId: string
-): Promise<SerializedLabCheckpoint | null> {
+/**
+ * Leser ett checkpoint rått fra IndexedDB (uten å hente vekter). Kan være slankt (plan 029) eller gammelt format.
+ */
+async function readRawCheckpointByKey(key: string): Promise<SerializedLabCheckpoint | null> {
   try {
     const idb = await openCheckpointDB();
     return await new Promise((resolve, reject) => {
       const tx = idb.transaction(STORE_NAME, 'readonly');
       const store = tx.objectStore(STORE_NAME);
-      const req = store.get(`checkpoint_stop_${stopPointId}`);
+      const req = store.get(key);
       req.onsuccess = () => {
         idb.close();
         const res = req.result;
@@ -408,30 +456,53 @@ export async function loadStopPointCheckpointFromIDB(
   }
 }
 
+/**
+ * Fyller inn vektene for slanke refs fra checkpoint_model_<refId>, én ref om gangen (plan 029).
+ * Returnerer null hvis en modellnøkkel mangler, slik at lasteren kan falle tilbake til forrige checkpoint.
+ * Gamle checkpoints med vekter inni returneres uendret.
+ */
+async function hydrateCheckpointWeights(
+  ckpt: SerializedLabCheckpoint
+): Promise<SerializedLabCheckpoint | null> {
+  const refs: FrozenGenerationModel[] = [];
+  for (const ref of ckpt.references) {
+    if (ref.weights) {
+      refs.push(ref);
+      continue;
+    }
+    const model = await loadModelGenerationFromIDB(`${KEY_MODEL_PREFIX}${ref.refId}`);
+    if (!model || !model.weights) return null;
+    // Hvis nøkkelen er skrevet over med nye vekter etter dette checkpointet (f.eks. previous mot current),
+    // er checkpointet ugyldig. Da laster vi ikke feil vekter stille.
+    if (model.weightsChecksum !== ref.weightsChecksum) return null;
+    // Metadata fra checkpointet er fasit (den kan ha endret seg uten nye vekter); vektene kommer fra modellnøkkelen
+    refs.push({ ...ref, weights: model.weights });
+  }
+  return { ...ckpt, references: refs };
+}
+
+/**
+ * Laster inn modell og treningstilstand fra et spesifikt lagret stopp-punkt i IndexedDB.
+ */
+export async function loadStopPointCheckpointFromIDB(
+  stopPointId: string
+): Promise<SerializedLabCheckpoint | null> {
+  const raw = await readRawCheckpointByKey(`checkpoint_stop_${stopPointId}`);
+  if (!raw) return null;
+  try {
+    return await hydrateCheckpointWeights(raw);
+  } catch {
+    return null;
+  }
+}
+
 export async function loadCheckpointFromIDB(
   slot: 'current' | 'previous' = 'current'
 ): Promise<SerializedLabCheckpoint | null> {
+  const raw = await readRawCheckpointByKey(slot === 'current' ? KEY_CURRENT : KEY_PREVIOUS);
+  if (!raw) return null;
   try {
-    const idb = await openCheckpointDB();
-    return await new Promise((resolve, reject) => {
-      const tx = idb.transaction(STORE_NAME, 'readonly');
-      const store = tx.objectStore(STORE_NAME);
-      const key = slot === 'current' ? KEY_CURRENT : KEY_PREVIOUS;
-      const req = store.get(key);
-      req.onsuccess = () => {
-        idb.close();
-        const res = req.result;
-        if (isValidCheckpoint(res)) {
-          resolve(res);
-        } else {
-          resolve(null);
-        }
-      };
-      req.onerror = () => {
-        idb.close();
-        reject(req.error);
-      };
-    });
+    return await hydrateCheckpointWeights(raw);
   } catch {
     return null;
   }
@@ -464,8 +535,9 @@ export async function getCheckpointMetadataFromIDB(): Promise<{
   previousSavedAt: string | null;
   previousGames: number;
 }> {
-  const current = await loadCheckpointFromIDB('current');
-  const previous = await loadCheckpointFromIDB('previous');
+  // Lest rått (uten vekter): metadata trenger ikke alle generasjonene, og den kalles etter hver lagring
+  const current = await readRawCheckpointByKey(KEY_CURRENT);
+  const previous = await readRawCheckpointByKey(KEY_PREVIOUS);
   return {
     hasCurrent: !!current,
     currentSavedAt: current ? current.savedAt : null,

@@ -17,6 +17,18 @@ import {
 } from './mlpNetwork';
 import { CompactReplayBuffer, SerializedReplayBuffer } from './replayBuffer';
 import { SeededRandom, SerializedPRNGState } from './prng';
+import { selectMoveForLabBot5x5Depth1 } from './depthSearch5x5';
+import {
+  LearningOptions,
+  GenerationOptions,
+  DEFAULT_LEARNING_OPTIONS,
+  DEFAULT_GENERATION_OPTIONS,
+  normalizeLearningOptions,
+  normalizeGenerationOptions,
+} from './teacherOptions';
+
+export type { LearningOptions, GenerationOptions } from './teacherOptions';
+export { DEFAULT_LEARNING_OPTIONS, DEFAULT_GENERATION_OPTIONS } from './teacherOptions';
 
 export type CandidateId = 'kandidat';
 
@@ -149,6 +161,16 @@ export interface FrozenGenerationModel {
   baseElo?: number;
   /** Angir at denne modellen ble satt som frossen referanse fra en eksisterende bot med fastsatt rating */
   isLoadedAnchorBot?: boolean;
+  /** Valgfri metadata (plan 028). Gamle checkpoints uten feltene leses som før. */
+  generationMode?: 'time' | 'winrate';
+  generationMinutes?: number;
+  teacher?: 'D1' | 'none';
+  /** Faktisk klokketid generasjonen brukte (sekunder, injisert klokke). */
+  wallClockSeconds?: number;
+  /** Antall treningspartier i generasjonen. */
+  gamesPlayed?: number;
+  /** true hvis læreren var på i generasjonen (generasjonsnummer delelig med teacherEveryN). */
+  teacherOn?: boolean;
 }
 
 export function extractEmbeddedEloFromModelVersion(versionStr?: string | null): number | null {
@@ -728,6 +750,8 @@ export class NeuralCandidateAgent {
   private batchRewards: Float32Array;
   private batchTerminals: Uint8Array;
   private batchTargets: Float32Array;
+  private batchTeacherTargets: Float32Array;
+  private batchHasTeacher: Uint8Array;
   private tempEvalInput: Float32Array = new Float32Array(INPUT_DIM);
 
   constructor(rng: SeededRandom, params: TrainingHyperparameters) {
@@ -741,6 +765,8 @@ export class NeuralCandidateAgent {
     this.batchRewards = new Float32Array(params.batchSize);
     this.batchTerminals = new Uint8Array(params.batchSize);
     this.batchTargets = new Float32Array(params.batchSize);
+    this.batchTeacherTargets = new Float32Array(params.batchSize);
+    this.batchHasTeacher = new Uint8Array(params.batchSize);
     this.weightNormL2 = this.onlineNet.getWeightNormL2();
   }
 
@@ -932,10 +958,15 @@ export class NeuralCandidateAgent {
    * Terminale overganger bruker eksakt partiutfall fra riktig spillerperspektiv:
    * +1.0 for seier, -1.0 for tap, og 0.0 for remis.
    * Ikke-terminale overganger bruker TD-målet: target = -gamma * V_target(s_next).
+   *
+   * Lærer (plan 028): for overganger med lagret lærerverdi blandes målet:
+   * target = (1 − teacherWeight) · dagens_mål + teacherWeight · lærerverdi.
+   * Med teacherWeight = 0 (standard) er målet nøyaktig dagens mål.
    */
   public trainStep(
     rng: SeededRandom,
-    params: TrainingHyperparameters
+    params: TrainingHyperparameters,
+    teacherWeight: number = 0
   ): {
     meanLoss: number;
     meanAbsTdError: number;
@@ -952,6 +983,8 @@ export class NeuralCandidateAgent {
       this.batchRewards = new Float32Array(batchSize);
       this.batchTerminals = new Uint8Array(params.batchSize);
       this.batchTargets = new Float32Array(params.batchSize);
+      this.batchTeacherTargets = new Float32Array(params.batchSize);
+      this.batchHasTeacher = new Uint8Array(params.batchSize);
     }
 
     const actualBatch = this.replayBuffer.sampleBatch(
@@ -960,16 +993,23 @@ export class NeuralCandidateAgent {
       this.batchS,
       this.batchSNext,
       this.batchRewards,
-      this.batchTerminals
+      this.batchTerminals,
+      this.batchTeacherTargets,
+      this.batchHasTeacher
     );
 
     for (let i = 0; i < actualBatch; i++) {
+      let target: number;
       if (this.batchTerminals[i] === 1) {
-        this.batchTargets[i] = this.batchRewards[i];
+        target = this.batchRewards[i];
       } else {
         const vNextTarget = this.targetNet.forward(this.batchSNext[i]);
-        this.batchTargets[i] = -params.gamma * vNextTarget;
+        target = -params.gamma * vNextTarget;
       }
+      if (teacherWeight > 0 && this.batchHasTeacher[i] === 1) {
+        target = (1 - teacherWeight) * target + teacherWeight * this.batchTeacherTargets[i];
+      }
+      this.batchTargets[i] = target;
     }
 
     const { meanLoss, meanAbsTdError, gradNormBeforeClip, saturationFraction } =
@@ -1054,6 +1094,27 @@ export function selectMoveForFrozenModel(
     nextState: pick.next,
     tieBreakTriggered: bestRefIndices.length > 1,
   };
+}
+
+/**
+ * Lærerverdi for stillingen `state` (plan 028): D1-verdien til trekkvelgeren i depthSearch5x5
+ * med den frosne referansen `refNet` (forrige generasjon), uten noen trening.
+ *
+ * Fortegnskonvensjon: samme som netto V(s). Verdien er fra synspunktet til den som skal trekke i `state`
+ * (state.turn), i [-1, +1]. Det samsvarer med TD-målet -gamma · V(s_neste), siden s_neste har motparten i trekk.
+ * D1 er maks over egne trekk av min over motpartens svar: etter svaret er vi i trekk igjen, og
+ * V(etter svar) er da allerede fra vårt perspektiv (ingen fortegnsvending). Matt i ett gir +1, remis 0.
+ *
+ * `rng` og `tempInput` er egne buffere, så treningens egen PRNG og tilstand røres ikke. D1 uten tie-break-støy
+ * gir samme verdi uansett hvilket av de likeverdige trekkene som velges.
+ */
+export function teacherTargetD1(
+  state: State5x5,
+  refNet: MlpValueNetwork,
+  rng: SeededRandom,
+  tempInput: Float32Array
+): number {
+  return selectMoveForLabBot5x5Depth1(state, refNet, rng, tempInput, 0.0).score;
 }
 
 export function computeBootstrapCI(
@@ -1224,6 +1285,19 @@ export class FiveByFiveTrainingLab {
   private tempRefInput: Float32Array = new Float32Array(INPUT_DIM);
   private tempMetricInput: Float32Array = new Float32Array(INPUT_DIM);
 
+  // Treningslab 2.0 (plan 028). Standard er av: dagens læring og ny generasjon ved 60 % seiere.
+  public learningOptions: LearningOptions = { ...DEFAULT_LEARNING_OPTIONS };
+  public generationOptions: GenerationOptions = { ...DEFAULT_GENERATION_OPTIONS };
+  /** Injiserbar klokke i millisekunder (tester bruker en simulert klokke). */
+  public nowMs: () => number = () => Date.now();
+  /** Starttid for pågående generasjon. null = starter ved neste parti. */
+  public generationClockStartMs: number | null = null;
+  /** Antall spilte partier da pågående generasjon startet. */
+  private generationGamesAtStart: number = 0;
+  // Egen PRNG for lærerens trekk av stillinger og for D1-tie-break, så standardstrømmen er uendret.
+  private teacherRng: SeededRandom;
+  private tempTeacherInput: Float32Array = new Float32Array(INPUT_DIM);
+
   public gamesPerSecond: number = 0;
   public recentAvgGamePlies: number = 0;
   public recentDrawBreakdown: Record<string, number> = {
@@ -1245,6 +1319,7 @@ export class FiveByFiveTrainingLab {
   ) {
     this.seed = seed;
     this.rng = new SeededRandom(seed);
+    this.teacherRng = new SeededRandom((seed ^ 0x7e57c0de) >>> 0);
     this.params = { ...params };
     this.stopConditions = { ...stopConditions };
     this.runId = `kjoring_s${seed}_${Date.now().toString(36).slice(-4)}`;
@@ -1307,6 +1382,51 @@ export class FiveByFiveTrainingLab {
 
   public getActiveReference(): FrozenGenerationModel {
     return this.references[this.activeReferenceIndex];
+  }
+
+  /**
+   * Setter læremodus (plan 028). Delvise valg slås sammen med standardverdier.
+   * Kan kalles når som helst; gjelder fra neste overgang og treningssteg.
+   */
+  public setLearningOptions(partial: Partial<LearningOptions>): void {
+    this.learningOptions = normalizeLearningOptions({ ...this.learningOptions, ...partial });
+  }
+
+  /**
+   * Setter generasjonsmodus (plan 028). Endres modus eller minutter, starter generasjonsklokken på nytt
+   * ved neste parti. Uendret verdi nullstiller ikke klokken.
+   */
+  public setGenerationOptions(partial: Partial<GenerationOptions>): void {
+    const next = normalizeGenerationOptions({ ...this.generationOptions, ...partial });
+    const changed =
+      next.mode !== this.generationOptions.mode ||
+      next.minutes !== this.generationOptions.minutes ||
+      next.teacherGenerationMinutes !== this.generationOptions.teacherGenerationMinutes;
+    this.generationOptions = next;
+    if (changed) this.generationClockStartMs = null;
+  }
+
+  /** Generasjonsnummeret som trenes nå: aktiv referanse + 1 (M0 gir 1). */
+  private currentTrainingGenerationNumber(): number {
+    return this.getActiveReference().generationNumber + 1;
+  }
+
+  /** Lærer på for denne generasjonen? Krever teacherEnabled og at nummeret er delelig med teacherEveryN. */
+  private isTeacherGenerationNumber(generationNumber: number): boolean {
+    const o = this.learningOptions;
+    return o.teacherEnabled && o.teacherEveryN > 0 && generationNumber % o.teacherEveryN === 0;
+  }
+
+  /** Varighet i minutter for generasjonen (lærergenerasjoner kan ha egen tid). */
+  private generationMinutesFor(teacherOn: boolean): number {
+    return teacherOn ? this.generationOptions.teacherGenerationMinutes : this.generationOptions.minutes;
+  }
+
+  /** true når tidsmodus er valgt og generasjonen har vart minst sin varighet. */
+  private isTimeGenerationDue(): boolean {
+    if (this.generationOptions.mode !== 'time' || this.generationClockStartMs === null) return false;
+    const teacherOn = this.isTeacherGenerationNumber(this.currentTrainingGenerationNumber());
+    return this.nowMs() - this.generationClockStartMs >= this.generationMinutesFor(teacherOn) * 60000;
   }
 
   public getNextGenerationNumber(): number {
@@ -1443,6 +1563,14 @@ export class FiveByFiveTrainingLab {
 
     candidate.updateEpsilon(this.params);
 
+    if (this.generationClockStartMs === null) {
+      this.generationClockStartMs = this.nowMs();
+    }
+
+    const learning = this.learningOptions;
+    const teacherOn = this.isTeacherGenerationNumber(this.currentTrainingGenerationNumber());
+    const teacherWeight = teacherOn ? learning.teacherWeight : 0;
+
     let state = createInitial5x5State();
     let lastMove: Move5x5 | null = null;
     const moveHistoryNotation: string[] = [];
@@ -1505,8 +1633,19 @@ export class FiveByFiveTrainingLab {
         terminalReward = nextState.terminalWinner === state.turn ? 1.0 : 0.0;
       }
 
+      // Lærer (plan 028): for en andel av ikke-terminale overganger regnes D1-verdien av den frosne referansen
+      // for s. Terminale overganger får ingen lærer. Egen PRNG brukes, så standardstrømmen er uendret.
+      let teacherValue: number | undefined = undefined;
+      if (
+        teacherOn &&
+        !nextState.isTerminal &&
+        this.teacherRng.nextFloat() < learning.teacherFraction
+      ) {
+        teacherValue = teacherTargetD1(state, activeRefNet, this.teacherRng, this.tempTeacherInput);
+      }
+
       // Bare kandidaten lagrer erfaringer og oppdaterer sitt verdinettverk
-      candidate.replayBuffer.push(state, nextState, terminalReward, nextState.isTerminal);
+      candidate.replayBuffer.push(state, nextState, terminalReward, nextState.isTerminal, teacherValue);
 
       if (
         nextState.isTerminal &&
@@ -1523,7 +1662,7 @@ export class FiveByFiveTrainingLab {
         candidate.replayBuffer.size >= this.params.minReplayBeforeTrain &&
         candidate.trainingMoves % this.params.movesPerOptimizerStep === 0
       ) {
-        const stepInfo = candidate.trainStep(this.rng, this.params);
+        const stepInfo = candidate.trainStep(this.rng, this.params, teacherWeight);
         if (stepInfo && candidate.optimizerSteps % 20 === 0) {
           this.lossHistory.push({
             totalTrainingGames: this.totalTrainingGames + 1,
@@ -1630,8 +1769,12 @@ export class FiveByFiveTrainingLab {
     let completedBlockRow: BlockMeasurementRow | null = null;
     let promotedNewReference: FrozenGenerationModel | null = null;
 
-    if (blk.decidedGames >= this.params.decidedGamesPerBlock) {
-      const finalizeRes = this.finalizeCandidateBlock(activeRef);
+    // Tidsmodus (plan 028): når klokken har passert generasjonens varighet fryses kandidaten uten 60 %-krav.
+    // Da lukkes den pågående måleblokken som ufullført (isComplete: false), og klokken starter på nytt.
+    const timeDue = this.isTimeGenerationDue();
+
+    if (timeDue || blk.decidedGames >= this.params.decidedGamesPerBlock) {
+      const finalizeRes = this.finalizeCandidateBlock(activeRef, { forcePromotion: timeDue });
       blockCompleted = true;
       completedBlockRow = finalizeRes.row;
       promotedNewReference = finalizeRes.promotedGeneration;
@@ -1655,7 +1798,8 @@ export class FiveByFiveTrainingLab {
    * - Starter en ny måleblokk.
    */
   public finalizeCandidateBlock(
-    activeRef: FrozenGenerationModel
+    activeRef: FrozenGenerationModel,
+    options: { forcePromotion?: boolean } = {}
   ): {
     row: BlockMeasurementRow;
     promotedGeneration: FrozenGenerationModel | null;
@@ -1679,9 +1823,13 @@ export class FiveByFiveTrainingLab {
     const candidateModelVersion = candidate.getModelVersionLabel();
     const timestamp = new Date().toISOString();
 
+    // Seiersmodus: 60 %-kravet gater. Tidsmodus: bare klokken gater (forcePromotion), og
+    // måleblokkens seiersandel er kun informasjon.
     const meetsPromotion =
-      blk.decidedGames >= this.params.decidedGamesPerBlock &&
-      winRate >= this.params.promotionWinRateThreshold;
+      options.forcePromotion === true ||
+      (this.generationOptions.mode === 'winrate' &&
+        blk.decidedGames >= this.params.decidedGamesPerBlock &&
+        winRate >= this.params.promotionWinRateThreshold);
 
     const nextGenNumber = this.getNextGenerationNumber();
     const newRefId = meetsPromotion ? `M${nextGenNumber}` : null;
@@ -1691,7 +1839,7 @@ export class FiveByFiveTrainingLab {
       runId: this.runId,
       blockNumber: this.blockCounter,
       blockInGenerationNumber: candidate.completedBlocksInCurrentRef,
-      isComplete: true,
+      isComplete: blk.decidedGames >= this.params.decidedGamesPerBlock,
       totalTrainingGames: this.totalTrainingGames,
       elapsedTrainingMs: this.elapsedTrainingMs,
       blockDurationMs: Math.max(1, this.elapsedTrainingMs - blk.blockStartElapsedMs),
@@ -1737,23 +1885,13 @@ export class FiveByFiveTrainingLab {
     let promotedGeneration: FrozenGenerationModel | null = null;
 
     if (meetsPromotion && newRefId) {
-      // 4.a: Lagre og frys kandidatens gjeldende modell som M_{k+1}
-      const frozenWeights = candidate.onlineNet.serializeWeights();
-      const checksum = candidate.onlineNet.getWeightsChecksum();
-
-      promotedGeneration = {
+      promotedGeneration = this.freezeCandidateAsNewReference(activeRef, {
         refId: newRefId,
         generationNumber: nextGenNumber,
-        isStartModel: false,
         candidateModelVersion,
-        defeatedRefId: activeRef.refId,
-        promotedAtTrainingGames: this.totalTrainingGames,
-        promotedAtDecidedGames: candidate.decidedGamesPlayed,
-        promotedAtTrainingMoves: candidate.trainingMoves,
-        promotedAtOptimizerSteps: candidate.optimizerSteps,
-        promotedAtBlockNumber: this.blockCounter,
-        elapsedTrainingMs: this.elapsedTrainingMs,
         timestamp,
+        blockId: row.id,
+        blockNumber: this.blockCounter,
         decidedGames: blk.wins + blk.losses,
         wins: blk.wins,
         losses: blk.losses,
@@ -1762,26 +1900,8 @@ export class FiveByFiveTrainingLab {
         winRate,
         ciLower: ci.ciLower,
         ciUpper: ci.ciUpper,
-        weights: frozenWeights,
-        weightsChecksum: checksum,
-        qualifyingBlockId: row.id,
         qualifyingGames: blk.recordedGames.slice(),
-        lastSavedAt: timestamp,
-      };
-
-      // 4.b: Behold alle frosne generasjoner og bytt motpart fra M_k til M_{k+1}
-      this.references.push(promotedGeneration);
-      this.activeReferenceIndex = this.references.length - 1;
-      this.lastSavedAt = timestamp;
-      this.cachedActiveRefNet = null;
-      this.cachedActiveRefId = '';
-
-      // 4.c & 4.d: Fortsett å trene kandidaten fra opparbeidet treningstilstand og start en ny måleblokk mot M_{k+1}
-      candidate.advanceToNewFrozenOpponent(
-        promotedGeneration,
-        this.elapsedTrainingMs,
-        this.totalTrainingGames
-      );
+      });
     } else {
       // Terskelen ble ikke nådd i denne blokken: start ny måleblokk mot samme referanse M_k
       candidate.resetBlockForReference(
@@ -1792,6 +1912,102 @@ export class FiveByFiveTrainingLab {
     }
 
     return { row, promotedGeneration };
+  }
+
+  /**
+   * Felles kodevei for å fryse kandidaten som ny frossen referanse M_{k+1}.
+   * Brukes både ved 60 %-passering (seiersmodus) og ved klokkeslett (tidsmodus). Motparten byttes,
+   * og kandidaten fortsetter å trene fra samme treningstilstand med en ny måleblokk.
+   */
+  private freezeCandidateAsNewReference(
+    activeRef: FrozenGenerationModel,
+    stats: {
+      refId: string;
+      generationNumber: number;
+      candidateModelVersion: string;
+      timestamp: string;
+      blockId: string;
+      blockNumber: number;
+      decidedGames: number;
+      wins: number;
+      losses: number;
+      draws: number;
+      totalBlockGames: number;
+      winRate: number;
+      ciLower: number;
+      ciUpper: number;
+      qualifyingGames: StoredEvalGameRecord[];
+    }
+  ): FrozenGenerationModel {
+    const candidate = this.candidate;
+
+    // Tidslogg og lærerstatus for generasjonen som nå avsluttes (før den nye referansen settes inn)
+    const closingGenNumber = this.currentTrainingGenerationNumber();
+    const teacherOn = this.isTeacherGenerationNumber(closingGenNumber);
+    const genMinutes = this.generationMinutesFor(teacherOn);
+    const nowMs = this.nowMs();
+    const wallClockSeconds =
+      this.generationClockStartMs === null ? 0 : Math.max(0, (nowMs - this.generationClockStartMs) / 1000);
+    const gamesPlayed = candidate.gamesPlayed - this.generationGamesAtStart;
+
+    // 4.a: Lagre og frys kandidatens gjeldende modell som M_{k+1}
+    const frozenWeights = candidate.onlineNet.serializeWeights();
+    const checksum = candidate.onlineNet.getWeightsChecksum();
+
+    const promotedGeneration: FrozenGenerationModel = {
+      refId: stats.refId,
+      generationNumber: stats.generationNumber,
+      isStartModel: false,
+      candidateModelVersion: stats.candidateModelVersion,
+      defeatedRefId: activeRef.refId,
+      promotedAtTrainingGames: this.totalTrainingGames,
+      promotedAtDecidedGames: candidate.decidedGamesPlayed,
+      promotedAtTrainingMoves: candidate.trainingMoves,
+      promotedAtOptimizerSteps: candidate.optimizerSteps,
+      promotedAtBlockNumber: stats.blockNumber,
+      elapsedTrainingMs: this.elapsedTrainingMs,
+      timestamp: stats.timestamp,
+      decidedGames: stats.decidedGames,
+      wins: stats.wins,
+      losses: stats.losses,
+      draws: stats.draws,
+      totalBlockGames: stats.totalBlockGames,
+      winRate: stats.winRate,
+      ciLower: stats.ciLower,
+      ciUpper: stats.ciUpper,
+      weights: frozenWeights,
+      weightsChecksum: checksum,
+      qualifyingBlockId: stats.blockId,
+      qualifyingGames: stats.qualifyingGames,
+      lastSavedAt: stats.timestamp,
+      // Metadata (plan 028): generasjonsmodus, minutter, lærer og tidslogg
+      generationMode: this.generationOptions.mode,
+      generationMinutes: genMinutes,
+      teacher: teacherOn ? 'D1' : 'none',
+      teacherOn,
+      wallClockSeconds,
+      gamesPlayed,
+    };
+
+    // 4.b: Behold alle frosne generasjoner og bytt motpart fra M_k til M_{k+1}
+    this.references.push(promotedGeneration);
+    this.activeReferenceIndex = this.references.length - 1;
+    this.lastSavedAt = stats.timestamp;
+    this.cachedActiveRefNet = null;
+    this.cachedActiveRefId = '';
+
+    // Ny generasjon starter: klokken og partiteller nullstilles
+    this.generationClockStartMs = nowMs;
+    this.generationGamesAtStart = candidate.gamesPlayed;
+
+    // 4.c & 4.d: Fortsett å trene kandidaten fra opparbeidet treningstilstand og start en ny måleblokk mot M_{k+1}
+    candidate.advanceToNewFrozenOpponent(
+      promotedGeneration,
+      this.elapsedTrainingMs,
+      this.totalTrainingGames
+    );
+
+    return promotedGeneration;
   }
 
   /**
