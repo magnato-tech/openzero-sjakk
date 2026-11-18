@@ -23,6 +23,7 @@ import {
 } from '../neuralLab/fiveByFiveEngine';
 import { MlpValueNetwork } from '../neuralLab/mlpNetwork';
 import { SeededRandom } from '../neuralLab/prng';
+import { VarietyTracker, formatVarietyLines, type VarietySummary } from '../neuralLab/gameVariety';
 import { selectMoveForLabBot5x5WithDepth } from '../neuralLab/depthSearch5x5';
 import {
   LabTournamentBot,
@@ -255,6 +256,41 @@ for (const meta of TOURNAMENT_BOARD_FORMATS) {
   BOARD_SELECTOR_SLOTS.push({ id: meta.id, meta });
 }
 
+const SERIES_TOTALS_KEY = "openzero_tournament_series_totals_v1";
+type SeriesTotalsState = {
+  tournamentsDone: number;
+  totalTournaments: number;
+  rows: {
+    botId: string;
+    label: string;
+    isAnchor: boolean;
+    games: number;
+    wins: number;
+    draws: number;
+    losses: number;
+    points: number;
+    elo: number;
+  }[];
+};
+function loadSeriesTotals(): SeriesTotalsState | null {
+  try {
+    const raw = window.localStorage.getItem(SERIES_TOTALS_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    return parsed && Array.isArray(parsed.rows) ? (parsed as SeriesTotalsState) : null;
+  } catch {
+    return null;
+  }
+}
+function saveSeriesTotals(value: SeriesTotalsState | null): void {
+  try {
+    if (value) window.localStorage.setItem(SERIES_TOTALS_KEY, JSON.stringify(value));
+    else window.localStorage.removeItem(SERIES_TOTALS_KEY);
+  } catch {
+    /* lagring er en bekvemmelighet, ikke et krav */
+  }
+}
+
 export const TournamentView: React.FC<TournamentViewProps> = ({
   labBots,
   userBots = [],
@@ -377,7 +413,7 @@ export const TournamentView: React.FC<TournamentViewProps> = ({
 
   // Standings table sort mode (supports sorting by Turn-Elo, Points, Profile rating, or Generation)
   const [standingsSortMode, setStandingsSortMode] = useState<
-    'points_desc' | 'turn_elo_desc' | 'turn_elo_asc' | 'initial_elo_desc' | 'gen_desc' | 'gen_asc'
+    'points_desc' | 'total_desc' | 'turn_elo_desc' | 'turn_elo_asc' | 'initial_elo_desc' | 'gen_desc' | 'gen_asc'
   >('turn_elo_desc');
 
   // Konfigurasjon: antall turneringer (1 som standard) og visning («result» = bare resultat, «watch» = se partiene)
@@ -396,7 +432,24 @@ export const TournamentView: React.FC<TournamentViewProps> = ({
     savedBots: number;
     format: string;
     finishedAtIso: string;
+    variety?: VarietySummary;
   } | null>(null);
+  // Akkumulert stilling gjennom hele serien (oppdateres etter hver turnering, beholdes til neste serie, og huskes ved omlasting)
+  const [seriesTotals, setSeriesTotals] = useState<{
+    tournamentsDone: number;
+    totalTournaments: number;
+    rows: {
+      botId: string;
+      label: string;
+      isAnchor: boolean;
+      games: number;
+      wins: number;
+      draws: number;
+      losses: number;
+      points: number;
+      elo: number;
+    }[];
+  } | null>(() => loadSeriesTotals());
   // Startrating og antall kamper per bot for turneringen som spilles nå i serien (null når ingen serie kjører).
   // Brukes av stillingstabellen slik at turnering 2+ starter på ratingen fra forrige turnering, som i Elo-beregningen i serien.
   const [seriesStartRatings, setSeriesStartRatings] = useState<Map<
@@ -707,6 +760,13 @@ export const TournamentView: React.FC<TournamentViewProps> = ({
     };
   }, [matches, participantBots, boardFormat, seriesStartRatings, labBots]);
 
+  // Akkumulert poeng per bot gjennom serien (tom når ingen serie er kjørt)
+  const seriesTotalsByBot = useMemo(() => {
+    const map = new Map<string, { points: number; games: number }>();
+    for (const r of seriesTotals?.rows ?? []) map.set(r.botId, { points: r.points, games: r.games });
+    return map;
+  }, [seriesTotals]);
+
   // Sorted standings according to user's selected column sort (default: Turn-Elo descending)
   const displayedStandings = useMemo(() => {
     const copy = [...standings];
@@ -732,6 +792,13 @@ export const TournamentView: React.FC<TournamentViewProps> = ({
       if (standingsSortMode === 'gen_asc') {
         return a.bot.generationIndex - b.bot.generationIndex;
       }
+      if (standingsSortMode === 'total_desc') {
+        const ta = seriesTotalsByBot.get(a.bot.id)?.points ?? 0;
+        const tb = seriesTotalsByBot.get(b.bot.id)?.points ?? 0;
+        if (tb !== ta) return tb - ta;
+        if (b.points !== a.points) return b.points - a.points;
+        return b.bot.generationIndex - a.bot.generationIndex;
+      }
       // 'points_desc'
       if (b.points !== a.points) return b.points - a.points;
       if (b.sonnebornBerger !== a.sonnebornBerger) return b.sonnebornBerger - a.sonnebornBerger;
@@ -739,7 +806,7 @@ export const TournamentView: React.FC<TournamentViewProps> = ({
       return b.bot.generationIndex - a.bot.generationIndex;
     });
     return copy;
-  }, [standings, standingsSortMode]);
+  }, [standings, standingsSortMode, seriesTotalsByBot]);
 
   // Identify the bot with the highest tournament rating (Turn-Elo) in the current tournament
   const highestRatedStandingRow = useMemo(() => {
@@ -888,9 +955,57 @@ export const TournamentView: React.FC<TournamentViewProps> = ({
 
       let lastTournamentMatches: TournamentMatch5x5[] = [];
       let totalSeriesGames = 0;
+      const varietyTracker = new VarietyTracker();
       setSeriesResult(null);
+      setSeriesTotals(null);
+      saveSeriesTotals(null);
+      let tournamentsCompleted = 0;
+      setStandingsSortMode('total_desc');
+      const totalsById = new Map<
+        string,
+        { games: number; wins: number; draws: number; losses: number; points: number; elo: number }
+      >();
+      for (const id of pIds) {
+        totalsById.set(id, { games: 0, wins: 0, draws: 0, losses: 0, points: 0, elo: 0 });
+      }
       const gamesPerTournament = generateBergerSchedule5x5(pIds, format).length;
       const gamesTotal = gamesPerTournament * countToRun;
+
+      const userBotIdsForSave = new Set(participantBots.filter((b) => b.isUserBot).map((b) => b.id));
+      // Bygger botlisten med målt rating fra de ferdige turneringene og lagrer den. applyToApp: oppdater også appens liste.
+      const persistRatings = async (applyToApp: boolean): Promise<string[]> => {
+        const tags: string[] = [];
+        const nowIsoSave = new Date().toISOString();
+        const bots = labBots
+          .map((originalBot) => {
+            if (!pIds.includes(originalBot.id)) return originalBot;
+            if (userBotIdsForSave.has(originalBot.id)) return originalBot;
+            const simulatedBot = workingBotsMap.get(originalBot.id);
+            if (!simulatedBot) return originalBot;
+            const candidateRating = Math.round(formatStartRating(simulatedBot, boardFormat, labBots));
+            tags.push(
+              `${formatBotDisplayTag(originalBot)} (${formatStartRating(originalBot, boardFormat, labBots)} → ${candidateRating})`
+            );
+            return {
+              ...withBotFormatRating(
+                originalBot,
+                boardFormat,
+                candidateRating,
+                getBotFormatGames(simulatedBot, boardFormat)
+              ),
+              previousLabElo:
+                boardFormat === '5x5' ? originalBot.initialLabElo : originalBot.previousLabElo,
+              ratingCalibratedFromTournament: true,
+              lastCalibratedAtIso: nowIsoSave,
+            };
+          })
+          .sort((a, b) => a.generationIndex - b.generationIndex);
+        if (tags.length > 0) {
+          await saveTournamentBotsToIDB(bots);
+          if (applyToApp && onUpdateLabBots) onUpdateLabBots(bots);
+        }
+        return tags;
+      };
 
       for (let s = 1; s <= countToRun; s++) {
         setSeriesProgress({ current: s, total: countToRun, gamesDone: totalSeriesGames, gamesTotal });
@@ -944,6 +1059,7 @@ export const TournamentView: React.FC<TournamentViewProps> = ({
         setMatches(completedSchedule);
         lastTournamentMatches = completedSchedule;
         totalSeriesGames += completedSchedule.length;
+        for (const m of completedSchedule) varietyTracker.add(m);
 
         // Beregn Elo-oppdateringer for denne turneringen i serien
         const eloMap = new Map<string, { elo: number; games: number }>();
@@ -994,6 +1110,57 @@ export const TournamentView: React.FC<TournamentViewProps> = ({
               withBotFormatRating(botObj, boardFormat, Math.max(10, Math.round(st.elo)), st.games)
             );
           }
+          const tot = totalsById.get(id);
+          if (tot) tot.elo = st.elo;
+        }
+
+        // Akkumuler poeng for hele serien og vis stillingen med en gang
+        for (const m of completedSchedule) {
+          if (!m.result) continue;
+          const w = totalsById.get(m.whiteBotId);
+          const b = totalsById.get(m.blackBotId);
+          if (!w || !b) continue;
+          w.games += 1;
+          b.games += 1;
+          if (m.result === '1-0') {
+            w.wins += 1;
+            w.points += 1;
+            b.losses += 1;
+          } else if (m.result === '0-1') {
+            b.wins += 1;
+            b.points += 1;
+            w.losses += 1;
+          } else {
+            w.draws += 1;
+            b.draws += 1;
+            w.points += 0.5;
+            b.points += 0.5;
+          }
+        }
+        tournamentsCompleted = s;
+        const totalsSnapshot: SeriesTotalsState = {
+          tournamentsDone: s,
+          totalTournaments: countToRun,
+          rows: pIds.map((id) => {
+            const tot = totalsById.get(id)!;
+            const bot = participantBots.find((p) => p.id === id);
+            return {
+              botId: id,
+              label: bot
+                ? bot.isUserBot
+                  ? displayBotName(bot.name)
+                  : displayBotTag(bot.mTag)
+                : id,
+              isAnchor: !!bot?.isUserBot,
+              ...tot,
+            };
+          }),
+        };
+        setSeriesTotals(totalsSnapshot);
+        saveSeriesTotals(totalsSnapshot);
+        // Lagre ratingene underveis (hver 10. turnering), slik at ingenting går tapt ved avbrudd
+        if (s % 10 === 0 && s < countToRun) {
+          await persistRatings(false);
         }
       }
 
@@ -1001,50 +1168,20 @@ export const TournamentView: React.FC<TournamentViewProps> = ({
       setSeriesProgress(null);
       setSeriesStartRatings(null);
 
-      // Stoppet underveis: ingenting lagres, og tabellen beholdes som den var
-      if (seriesCancelRef.current) return;
+      // Stoppet underveis: ratingen fra de ferdige turneringene lagres, og totalsummen blir stående
+      if (seriesCancelRef.current) {
+        if (tournamentsCompleted > 0) {
+          const tags = await persistRatings(true);
+          setCalibrationSavedMsg(
+            `Serien ble stoppet etter ${tournamentsCompleted} av ${countToRun} turneringer. Rating lagret for ${tags.length} treningsbot(er). Totalsummen står igjen i tabellen.`
+          );
+        }
+        return;
+      }
 
       // Når serien er ferdig lagres målt rating for alle treningsbotter som har spilt.
       // Brukerbotter lagres aldri med ny rating her (samme regel som enkeltturnering).
-      const approvedSeriesTags: string[] = [];
-      const nowIso = new Date().toISOString();
-      const userBotIds = new Set(participantBots.filter((b) => b.isUserBot).map((b) => b.id));
-
-      const finalBots = labBots
-        .map((originalBot) => {
-          if (!pIds.includes(originalBot.id)) {
-            return originalBot;
-          }
-          if (userBotIds.has(originalBot.id)) return originalBot;
-          const simulatedBot = workingBotsMap.get(originalBot.id);
-          if (!simulatedBot) return originalBot;
-
-          const candidateRating = Math.round(formatStartRating(simulatedBot, boardFormat, labBots));
-          approvedSeriesTags.push(
-            `${formatBotDisplayTag(originalBot)} (${formatStartRating(originalBot, boardFormat, labBots)} → ${candidateRating})`
-          );
-
-          return {
-            ...withBotFormatRating(
-              originalBot,
-              boardFormat,
-              candidateRating,
-              getBotFormatGames(simulatedBot, boardFormat)
-            ),
-            previousLabElo:
-              boardFormat === '5x5' ? originalBot.initialLabElo : originalBot.previousLabElo,
-            ratingCalibratedFromTournament: true,
-            lastCalibratedAtIso: nowIso,
-          };
-        })
-        .sort((a, b) => a.generationIndex - b.generationIndex);
-
-      if (approvedSeriesTags.length > 0) {
-        await saveTournamentBotsToIDB(finalBots);
-        if (onUpdateLabBots) {
-          onUpdateLabBots(finalBots);
-        }
-      }
+      const approvedSeriesTags = await persistRatings(true);
       if (lastTournamentMatches.length > 0) {
         setMatches(lastTournamentMatches);
       }
@@ -1056,6 +1193,7 @@ export const TournamentView: React.FC<TournamentViewProps> = ({
         savedBots: approvedSeriesTags.length,
         format: boardFormat,
         finishedAtIso: new Date().toISOString(),
+        variety: varietyTracker.summary(),
       });
       setCalibrationSavedMsg(
         `Fullførte serie på ${countToRun} turneringer (${totalSeriesGames} partier totalt · botter fryst)! Lagret ny ${boardFormat}-rating for ${approvedSeriesTags.length} treningsbot(er)${
@@ -1707,7 +1845,7 @@ export const TournamentView: React.FC<TournamentViewProps> = ({
               </p>
             </div>
             <div className="flex flex-wrap items-center gap-2">
-              {[1, 3, 5, 10].map((cnt) => {
+              {[1, 3, 5, 10, 100, 1000].map((cnt) => {
                 const isSelected = seriesCountToRun === cnt;
                 return (
                   <button
@@ -1903,6 +2041,30 @@ export const TournamentView: React.FC<TournamentViewProps> = ({
             minute: '2-digit',
           })}
           . Tabellen under viser bare den siste turneringen i serien.
+          {seriesResult.variety && (
+            <div className="mt-2 space-y-0.5 text-xs text-emerald-100/90">
+              {formatVarietyLines(seriesResult.variety).map((line) => (
+                <div key={line}>{line}</div>
+              ))}
+              <button
+                type="button"
+                className="mt-1 px-2.5 py-1 rounded-lg border border-emerald-500/40 text-emerald-200 hover:bg-emerald-500/10 cursor-pointer"
+                onClick={() => {
+                  const blob = new Blob([JSON.stringify(seriesResult.variety, null, 2)], {
+                    type: 'application/json',
+                  });
+                  const url = URL.createObjectURL(blob);
+                  const a = document.createElement('a');
+                  a.href = url;
+                  a.download = `turnering-variasjon-${seriesResult.finishedAtIso.slice(0, 19).replace(/[:T]/g, '-')}.json`;
+                  a.click();
+                  URL.revokeObjectURL(url);
+                }}
+              >
+                Last ned variasjon (.json)
+              </button>
+            </div>
+          )}
         </div>
       )}
 
@@ -2318,7 +2480,14 @@ export const TournamentView: React.FC<TournamentViewProps> = ({
                         className="py-2.5 px-3.5 text-right font-mono text-amber-400 cursor-pointer hover:text-amber-300 select-none"
                         title="Klikk for å sortere på poengsum"
                       >
-                        Poengsum {standingsSortMode === 'points_desc' ? '↓' : ''}
+                        Poeng i turneringen {standingsSortMode === 'points_desc' ? '↓' : ''}
+                      </th>
+                      <th
+                        onClick={() => setStandingsSortMode('total_desc')}
+                        className="py-2.5 px-3.5 text-right font-mono text-sky-300 cursor-pointer hover:text-sky-200 select-none"
+                        title="Akkumulert poengsum for alle turneringene i serien (kjøres flere turneringer etter hverandre)"
+                      >
+                        Totalt (serien) {standingsSortMode === 'total_desc' ? '↓' : ''}
                       </th>
                       {onTrainBotInLab && (
                         <th className="py-2.5 px-2.5 text-right font-mono text-emerald-300">
@@ -2484,6 +2653,18 @@ export const TournamentView: React.FC<TournamentViewProps> = ({
                             <span className="inline-block px-2 py-0.5 rounded-lg bg-amber-400/15 border border-amber-400/30 font-bold text-sm text-amber-300">
                               {row.points.toFixed(1)} p
                             </span>
+                          </td>
+                          <td className="py-2.5 px-3.5 text-right font-mono tabular-nums">
+                            {seriesTotalsByBot.has(row.bot.id) ? (
+                              <span
+                                className="inline-block px-2 py-0.5 rounded-lg bg-sky-500/15 border border-sky-400/30 font-bold text-sm text-sky-300"
+                                title={`${seriesTotalsByBot.get(row.bot.id)!.games} partier i serien`}
+                              >
+                                {seriesTotalsByBot.get(row.bot.id)!.points.toLocaleString('nb-NO', { minimumFractionDigits: 1, maximumFractionDigits: 1 })} p
+                              </span>
+                            ) : (
+                              <span className="text-slate-600">–</span>
+                            )}
                           </td>
                           {onTrainBotInLab && (
                             <td className="py-2.5 px-2.5 text-right font-mono">

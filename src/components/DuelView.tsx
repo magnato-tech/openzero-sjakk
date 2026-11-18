@@ -915,33 +915,88 @@ export const DuelView: React.FC<DuelViewProps> = ({ labBots, labBotsLoaded, user
               <table className="w-full text-sm font-mono">
                 <thead>
                   <tr className="text-left text-xs text-slate-400 border-b border-slate-800">
-                    <th className="py-2 pr-3 font-semibold">A</th>
-                    <th className="py-2 px-2 text-right font-semibold">Seire</th>
-                    <th className="py-2 px-2 text-right font-semibold">Remis</th>
-                    <th className="py-2 px-2 text-right font-semibold">Tap</th>
+                    <th className="py-2 pr-3 font-semibold">Bot</th>
+                    <th className="py-2 px-2 text-right font-semibold">Partier</th>
+                    <th className="py-2 px-2 text-right font-semibold">Seire (antall og %)</th>
+                    <th className="py-2 px-2 text-right font-semibold">Remis (antall og %)</th>
+                    <th className="py-2 px-2 text-right font-semibold">Tap (antall og %)</th>
                     <th className="py-2 px-2 text-right font-semibold">Poeng</th>
-                    <th className="py-2 pl-2 text-right font-semibold">Score %</th>
+                    <th className="py-2 px-2 text-right font-semibold">Score (%)</th>
+                    <th className="py-2 pl-2 text-right font-semibold" title="Ratingforskjell i Elopoeng mot motstanderen, regnet fra scoren">
+                      Rating mot motstander (Elo)
+                    </th>
                   </tr>
                 </thead>
                 <tbody>
                   {(
                     [
                       ['Totalt', stats.total],
-                      ['A som hvit', stats.white],
-                      ['A som svart', stats.black],
+                      ['Når A spiller hvit (B svart)', stats.white],
+                      ['Når A spiller svart (B hvit)', stats.black],
                     ] as const
-                  ).map(([label, t]) => (
-                    <tr key={label} className="border-b border-slate-800/60">
-                      <td className="py-2 pr-3 text-slate-200">{label}</td>
-                      <td className="py-2 px-2 text-right text-emerald-300">{t.w}</td>
-                      <td className="py-2 px-2 text-right text-sky-300">{t.d}</td>
-                      <td className="py-2 px-2 text-right text-rose-300">{t.l}</td>
-                      <td className="py-2 px-2 text-right">{t.pts.toLocaleString('nb-NO', { maximumFractionDigits: 1 })}</td>
-                      <td className="py-2 pl-2 text-right">
-                        {t.score === null ? '–' : `${(t.score * 100).toLocaleString('nb-NO', { maximumFractionDigits: 1 })} %`}
-                      </td>
-                    </tr>
-                  ))}
+                  ).map(([group, t]) => {
+                    const pctOf = (x: number) =>
+                      t.n > 0
+                        ? `${((x / t.n) * 100).toLocaleString('nb-NO', { maximumFractionDigits: 1 })} %`
+                        : '–';
+                    const botRows = [
+                      {
+                        key: 'A',
+                        name: `A · ${runConfig.aLabel}-D${runConfig.aDepth}`,
+                        w: t.w,
+                        d: t.d,
+                        l: t.l,
+                        pts: t.pts,
+                        score: t.score,
+                      },
+                      {
+                        key: 'B',
+                        name: `B · ${runConfig.bLabel}-D${runConfig.bDepth}`,
+                        w: t.l,
+                        d: t.d,
+                        l: t.w,
+                        pts: t.n - t.pts,
+                        score: t.score === null ? null : 1 - t.score,
+                      },
+                    ];
+                    return (
+                      <React.Fragment key={group}>
+                        <tr className="bg-slate-950/60">
+                          <td colSpan={8} className="py-1.5 pr-3 text-[11px] uppercase tracking-wider text-slate-400 font-semibold">
+                            {group}
+                          </td>
+                        </tr>
+                        {botRows.map((r) => (
+                          <tr key={`${group}-${r.key}`} className="border-b border-slate-800/60">
+                            <td className="py-2 pr-3 text-slate-200">{r.name}</td>
+                            <td className="py-2 px-2 text-right text-slate-300">{t.n}</td>
+                            <td className="py-2 px-2 text-right text-emerald-300">
+                              {r.w} <span className="text-slate-400">({pctOf(r.w)})</span>
+                            </td>
+                            <td className="py-2 px-2 text-right text-sky-300">
+                              {r.d} <span className="text-slate-400">({pctOf(r.d)})</span>
+                            </td>
+                            <td className="py-2 px-2 text-right text-rose-300">
+                              {r.l} <span className="text-slate-400">({pctOf(r.l)})</span>
+                            </td>
+                            <td className="py-2 px-2 text-right">
+                              {r.pts.toLocaleString('nb-NO', { maximumFractionDigits: 1 })}
+                            </td>
+                            <td className="py-2 px-2 text-right font-bold text-amber-300">
+                              {r.score === null
+                                ? '–'
+                                : `${(r.score * 100).toLocaleString('nb-NO', { maximumFractionDigits: 1 })} %`}
+                            </td>
+                            <td className="py-2 pl-2 text-right font-bold text-sky-300">
+                              {r.score === null || t.n === 0
+                                ? '–'
+                                : `${signed(diffFromScore(clampP(r.score, t.n)))} Elo`}
+                            </td>
+                          </tr>
+                        ))}
+                      </React.Fragment>
+                    );
+                  })}
                 </tbody>
               </table>
             </div>
