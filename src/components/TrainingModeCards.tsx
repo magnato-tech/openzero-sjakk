@@ -2,7 +2,7 @@ import React, { useEffect, useState } from 'react';
 
 // Kortene «Læremodus» og «Ny generasjon» i «Konfigurer treningen» (plan 028), og merkelapper for generasjoner.
 
-export type TeacherChoice = 'off' | 'all' | 'every_n';
+export type TeacherChoice = 'off' | 'all' | 'every_n' | 'ab';
 export type GenerationChoice = 'winrate' | 'time';
 
 const pillClass = (active: boolean) =>
@@ -108,6 +108,24 @@ const NumberField: React.FC<NumberFieldProps> = ({
 // Læremodus
 // ---------------------------------------------------------------------------
 
+// Standardtekst for farten i 5×5-laben (målt der)
+const DEFAULT_SLOWDOWN_NOTE = 'Med 25 % av stillingene med lærer blir partiene omtrent 1,6 ganger tregere.';
+
+// Fjerde valg «A/B-test», bare i 5×5-laben (showAbOption). Forklaringen bygges i LearningModeCard, der N vises.
+const AB_OPTION: { value: TeacherChoice; label: string; text: string } = {
+  value: 'ab',
+  label: 'A/B-test',
+  text: '',
+};
+
+export type AbBChoice = 'all' | 'every_n';
+
+function abExplanation(switchMin: number): string {
+  return `To løp fra samme startbot. Løp A er som i dag, løp B bruker D1 som lærer. De kjøres annenhver ${String(
+    switchMin
+  ).replace('.', ',')}. minutt på samme maskin (hvert løp får halvparten av tiden).`;
+}
+
 const TEACHER_OPTIONS: Array<{ value: TeacherChoice; label: string; text: string }> = [
   {
     value: 'off',
@@ -117,7 +135,7 @@ const TEACHER_OPTIONS: Array<{ value: TeacherChoice; label: string; text: string
   {
     value: 'all',
     label: 'D1 som lærer, alle generasjoner',
-    text: 'I tillegg lærer kandidaten av hva D1-versjonen av forrige generasjon mener om stillingen. Med 25 % av stillingene med lærer blir partiene omtrent 1,6 ganger tregere.',
+    text: 'I tillegg lærer kandidaten av hva D1-versjonen av forrige generasjon mener om stillingen.',
   },
   {
     value: 'every_n',
@@ -137,6 +155,14 @@ interface LearningModeCardProps {
   onFractionPct: (p: number) => void;
   weightPct: number;
   onWeightPct: (p: number) => void;
+  // Fartsteksten under «alle generasjoner» og «hver N. generasjon». Standard er 5×5-teksten.
+  slowdownNote?: string;
+  // Fjerde valg «A/B-test» (bare 5×5-laben). Av som standard, så 6×6 er uendret.
+  showAbOption?: boolean;
+  abBChoice?: AbBChoice;
+  onAbBChoice?: (c: AbBChoice) => void;
+  abSwitchMin?: number;
+  onAbSwitchMin?: (m: number) => void;
 }
 
 export const LearningModeCard: React.FC<LearningModeCardProps> = ({
@@ -150,12 +176,18 @@ export const LearningModeCard: React.FC<LearningModeCardProps> = ({
   onFractionPct,
   weightPct,
   onWeightPct,
+  slowdownNote,
+  showAbOption = false,
+  abBChoice = 'all',
+  onAbBChoice,
+  abSwitchMin = 5,
+  onAbSwitchMin,
 }) => (
   <div className={cardClass}>
     <CardHeader step={step} title="Læremodus" />
 
     <div className="space-y-2.5">
-      {TEACHER_OPTIONS.map((opt) => (
+      {(showAbOption ? [...TEACHER_OPTIONS, AB_OPTION] : TEACHER_OPTIONS).map((opt) => (
         <div key={opt.value} className="space-y-1">
           <button
             type="button"
@@ -165,7 +197,11 @@ export const LearningModeCard: React.FC<LearningModeCardProps> = ({
           >
             {opt.label}
           </button>
-          <p className="text-[11px] text-slate-400 leading-relaxed">{opt.text}</p>
+          <p className="text-[11px] text-slate-400 leading-relaxed">
+            {opt.value === 'ab' ? abExplanation(abSwitchMin) : opt.text}
+            {opt.value === 'all' && ` ${slowdownNote ?? DEFAULT_SLOWDOWN_NOTE}`}
+            {opt.value === 'every_n' && slowdownNote ? ` ${slowdownNote}` : ''}
+          </p>
           {opt.value === 'every_n' && choice === 'every_n' && (
             <NumberField
               label="N (lærer i generasjon nr. N, 2N …):"
@@ -176,6 +212,50 @@ export const LearningModeCard: React.FC<LearningModeCardProps> = ({
               disabled={disabled}
               onCommit={onEveryN}
             />
+          )}
+          {opt.value === 'ab' && choice === 'ab' && (
+            <div className="space-y-2 pl-1 border-l-2 border-white/10">
+              <p className="text-[11px] text-slate-300">Metode for løp B:</p>
+              <div className="flex flex-wrap gap-2">
+                <button
+                  type="button"
+                  disabled={disabled}
+                  onClick={() => onAbBChoice?.('all')}
+                  className={pillClass(abBChoice === 'all')}
+                >
+                  D1 som lærer, alle generasjoner
+                </button>
+                <button
+                  type="button"
+                  disabled={disabled}
+                  onClick={() => onAbBChoice?.('every_n')}
+                  className={pillClass(abBChoice === 'every_n')}
+                >
+                  D1 som lærer hver N. generasjon
+                </button>
+              </div>
+              {abBChoice === 'every_n' && (
+                <NumberField
+                  label="N (lærer i generasjon nr. N, 2N …):"
+                  value={everyN}
+                  min={2}
+                  max={999}
+                  integer
+                  disabled={disabled}
+                  onCommit={onEveryN}
+                />
+              )}
+              <NumberField
+                label="Bytt løp hvert N. minutt:"
+                value={abSwitchMin}
+                min={1}
+                max={1440}
+                integer
+                disabled={disabled}
+                suffix="min"
+                onCommit={(m) => onAbSwitchMin?.(m)}
+              />
+            </div>
           )}
         </div>
       ))}

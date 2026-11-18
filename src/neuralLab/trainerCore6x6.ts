@@ -16,6 +16,15 @@ import {
 } from './labTournamentBots';
 import { TrainingHyperparameters, DEFAULT_HYPERPARAMETERS } from './trainerCore';
 import { SparseReplayBuffer6x6 } from './replayBuffer6x6';
+import {
+  LearningOptions,
+  GenerationOptions,
+  DEFAULT_LEARNING_OPTIONS,
+  DEFAULT_GENERATION_OPTIONS,
+  normalizeLearningOptions,
+  normalizeGenerationOptions,
+} from './teacherOptions';
+import { teacherTargetD1_6x6 } from './teacherTarget6x6';
 
 /** Maks antall halvtrekk i ett parti før det avsluttes som remis (max_length). */
 const MAX_PLIES_6X6 = 150;
@@ -39,6 +48,15 @@ export interface SixRef {
   promotedAtBlockNumber: number;
   trainingMs: number;
   timestamp: string;
+  // Metadata for generasjonen (plan 033, som i 5×5). Mangler på startmodellen og eldre referanser.
+  generationMode?: 'time' | 'winrate';
+  generationMinutes?: number;
+  teacher?: 'D1' | 'none';
+  teacherOn?: boolean;
+  /** Faktisk klokketid generasjonen brukte (sekunder, injisert klokke). */
+  wallClockSeconds?: number;
+  /** Antall treningspartier i generasjonen. */
+  gamesPlayed?: number;
 }
 
 /** Løpende tall for måleblokken som pågår. */
@@ -53,7 +71,7 @@ export interface SixBlockAccumulator {
   draws3x: number;
 }
 
-/** Én fullført måleblokk i blokkloggen. */
+/** Én fullført (eller tidsavbrutt) måleblokk i blokkloggen. */
 export interface SixBlockRow {
   blockNumber: number;
   referenceId: string;
@@ -64,6 +82,8 @@ export interface SixBlockRow {
   winRate: number;
   avgPlies: number;
   draws3x: number;
+  /** false når blokken ble lukket av klokken før den var full (tidsmodus). */
+  isComplete: boolean;
   promoted: boolean;
   newRefId: string | null;
   timestamp: string;
@@ -94,8 +114,8 @@ function newBlockAccumulator(refId: string): SixBlockAccumulator {
 
 /**
  * Trener 6×6-hjernen (478 inntak) med TD(0): kandidaten spiller mot en frossen referanse,
- * måler seg i blokker, og blir ny referanse ved terskelen. Samme læring som 5×5-motoren,
- * men med sparsom replay-buffer og egne, enkle hjelpefunksjoner.
+ * måler seg i blokker, og blir ny referanse ved terskelen (seiersmodus) eller ved klokken (tidsmodus).
+ * Valgfri D1-lærer (plan 033) og samme læring som 5×5-motoren, med sparsom replay-buffer.
  */
 export class SixBySixTrainingLab {
   public params: TrainingHyperparameters;
@@ -117,6 +137,19 @@ export class SixBySixTrainingLab {
   public lastLoss: number = 0;
   public candidateInheritedGames: number = 0; // treningspartier arvet fra startboten (for epsilon og total)
 
+  // Treningslab 6×6 (plan 033). Standard er av: dagens læring og ny generasjon ved 60 % seiere.
+  public learningOptions: LearningOptions = { ...DEFAULT_LEARNING_OPTIONS };
+  public generationOptions: GenerationOptions = { ...DEFAULT_GENERATION_OPTIONS };
+  /** Injiserbar klokke i millisekunder (tester bruker en simulert klokke). */
+  public nowMs: () => number = () => Date.now();
+  /** Starttid for pågående generasjon. null = starter ved neste parti. */
+  public generationClockStartMs: number | null = null;
+  /** Antall kandidatpartier da pågående generasjon startet. */
+  private generationGamesAtStart: number = 0;
+  // Egen PRNG for lærerens trekk av overganger, så treningens egen strøm er uendret.
+  private teacherRng: SeededRandom;
+  private tempTeacherInput: Float32Array = new Float32Array(INPUT_DIM_6X6);
+
   private onlineNet!: SizedMlpValueNetwork;
   private targetNet!: SizedMlpValueNetwork;
   private optimizer!: SizedAdamOptimizer;
@@ -135,6 +168,8 @@ export class SixBySixTrainingLab {
   private batchRewards: Float32Array = new Float32Array(0);
   private batchTerminals: Uint8Array = new Uint8Array(0);
   private batchTargets: Float32Array = new Float32Array(0);
+  private batchTeacherTargets: Float32Array = new Float32Array(0);
+  private batchHasTeacher: Uint8Array = new Uint8Array(0);
 
   constructor(seed: number, params?: Partial<TrainingHyperparameters>) {
     this.params = {
@@ -144,6 +179,7 @@ export class SixBySixTrainingLab {
       ...(params ?? {}),
     };
     this.rng = new SeededRandom(seed);
+    this.teacherRng = new SeededRandom((seed ^ 0x7e57c0de) >>> 0);
     this.currentBlock = newBlockAccumulator('');
   }
 
@@ -154,6 +190,51 @@ export class SixBySixTrainingLab {
   /** Neste generasjonsnummer for en ny 6M-bot (brukes til navn). */
   public getNextGenerationNumber(): number {
     return this.nextIndex;
+  }
+
+  /**
+   * Setter læremodus (plan 033). Delvise valg slås sammen med standardverdier.
+   * Kan kalles når som helst; gjelder fra neste overgang og treningssteg.
+   */
+  public setLearningOptions(partial: Partial<LearningOptions>): void {
+    this.learningOptions = normalizeLearningOptions({ ...this.learningOptions, ...partial });
+  }
+
+  /**
+   * Setter generasjonsmodus (plan 033). Endres modus eller minutter, starter generasjonsklokken på nytt
+   * ved neste parti. Uendret verdi nullstiller ikke klokken.
+   */
+  public setGenerationOptions(partial: Partial<GenerationOptions>): void {
+    const next = normalizeGenerationOptions({ ...this.generationOptions, ...partial });
+    const changed =
+      next.mode !== this.generationOptions.mode ||
+      next.minutes !== this.generationOptions.minutes ||
+      next.teacherGenerationMinutes !== this.generationOptions.teacherGenerationMinutes;
+    this.generationOptions = next;
+    if (changed) this.generationClockStartMs = null;
+  }
+
+  /** Generasjonsnummeret som trenes nå: aktiv referanse + 1 (6M0 gir 1). */
+  private currentTrainingGenerationNumber(): number {
+    return this.getActiveRef().generationNumber + 1;
+  }
+
+  /** Lærer på for denne generasjonen? Krever teacherEnabled og at nummeret er delelig med teacherEveryN. */
+  private isTeacherGenerationNumber(generationNumber: number): boolean {
+    const o = this.learningOptions;
+    return o.teacherEnabled && o.teacherEveryN > 0 && generationNumber % o.teacherEveryN === 0;
+  }
+
+  /** Varighet i minutter for generasjonen (lærergenerasjoner kan ha egen tid). */
+  private generationMinutesFor(teacherOn: boolean): number {
+    return teacherOn ? this.generationOptions.teacherGenerationMinutes : this.generationOptions.minutes;
+  }
+
+  /** true når tidsmodus er valgt og generasjonen har vart minst sin varighet. */
+  private isTimeGenerationDue(): boolean {
+    if (this.generationOptions.mode !== 'time' || this.generationClockStartMs === null) return false;
+    const teacherOn = this.isTeacherGenerationNumber(this.currentTrainingGenerationNumber());
+    return this.nowMs() - this.generationClockStartMs >= this.generationMinutesFor(teacherOn) * 60000;
   }
 
   /**
@@ -210,6 +291,8 @@ export class SixBySixTrainingLab {
     this.colorScheduleCursor = 0;
     this.recentAvgGamePlies = 0;
     this.latestLiveSnapshot = null;
+    this.generationClockStartMs = null;
+    this.generationGamesAtStart = this.candidateGamesPlayed;
 
     const bs = this.params.batchSize;
     this.batchS = [];
@@ -221,6 +304,8 @@ export class SixBySixTrainingLab {
     this.batchRewards = new Float32Array(bs);
     this.batchTerminals = new Uint8Array(bs);
     this.batchTargets = new Float32Array(bs);
+    this.batchTeacherTargets = new Float32Array(bs);
+    this.batchHasTeacher = new Uint8Array(bs);
 
     this.isSetUp = true;
   }
@@ -228,7 +313,8 @@ export class SixBySixTrainingLab {
   /**
    * Spiller ett parti. Kandidatens farge veksler mellom partiene.
    * Etter hvert trekk (begge sider) lagres overgangen, og et TD-steg tas med jevne mellomrom.
-   * Når blokken er full, vurderes terskelen og eventuelt en ny referanse.
+   * Når blokken er full, vurderes terskelen og eventuelt en ny referanse. I tidsmodus fryses
+   * kandidaten når klokken har passert generasjonens varighet, uten 60 %-krav.
    */
   public runSingleTrainingGame(captureSnapshot: boolean = false): {
     plies: number;
@@ -248,6 +334,13 @@ export class SixBySixTrainingLab {
 
     const activeRef = this.getActiveRef();
     this.currentEpsilon = this.computeEpsilon();
+
+    if (this.generationClockStartMs === null) {
+      this.generationClockStartMs = this.nowMs();
+    }
+    const learning = this.learningOptions;
+    const teacherOn = this.isTeacherGenerationNumber(this.currentTrainingGenerationNumber());
+    const teacherWeight = teacherOn ? learning.teacherWeight : 0;
 
     let state = createInitial6x6State();
     let prevStateBeforeLastMove: State6x6 | null = null;
@@ -271,7 +364,18 @@ export class SixBySixTrainingLab {
           ? 1.0
           : 0.0
         : 0.0;
-      this.replay.push(state, nextState, terminalReward, nextState.isTerminal);
+
+      // Lærer (plan 033): for en andel av ikke-terminale overganger regnes D1-verdien av den frosne
+      // motstanderen for s, og lagres som ekstra målverdi. Terminale overganger får ingen lærer.
+      let teacherValue: number | undefined = undefined;
+      if (
+        teacherOn &&
+        !nextState.isTerminal &&
+        this.teacherRng.nextFloat() < learning.teacherFraction
+      ) {
+        teacherValue = teacherTargetD1_6x6(state, this.getOpponentNet(), this.tempTeacherInput);
+      }
+      this.replay.push(state, nextState, terminalReward, nextState.isTerminal, teacherValue);
 
       if (
         nextState.isTerminal &&
@@ -289,7 +393,7 @@ export class SixBySixTrainingLab {
         this.replay.size >= this.params.minReplayBeforeTrain &&
         this.candidateTrainingMoves % this.params.movesPerOptimizerStep === 0
       ) {
-        this.runTdStep();
+        this.runTdStep(teacherWeight);
       }
 
       state = nextState;
@@ -337,8 +441,10 @@ export class SixBySixTrainingLab {
     let completedBlock: SixBlockRow | null = null;
     let promoted: SixRef | null = null;
 
-    if (blk.wins + blk.losses >= this.params.decidedGamesPerBlock) {
-      const fin = this.finalizeBlock(activeRef);
+    // Tidsmodus: klokken gater, uten 60 %-krav. Ellers lukkes blokken når den er full.
+    const timeDue = this.isTimeGenerationDue();
+    if (timeDue || blk.wins + blk.losses >= this.params.decidedGamesPerBlock) {
+      const fin = this.finalizeBlock(activeRef, { forcePromotion: timeDue });
       blockCompleted = true;
       completedBlock = fin.row;
       promoted = fin.promoted;
@@ -444,8 +550,12 @@ export class SixBySixTrainingLab {
     return { move: legal[chosenIdx], nextState: nextStates[chosenIdx] };
   }
 
-  /** Ett TD(0)-steg: minibatch, Huber-tap via Adam, og Polyak-oppdatering av målnettet. */
-  private runTdStep(): void {
+  /**
+   * Ett TD(0)-steg: minibatch, Huber-tap via Adam, og Polyak-oppdatering av målnettet.
+   * Lærer (plan 033): for overganger med lagret lærerverdi blandes målet
+   * (1 − teacherWeight) · dagens mål + teacherWeight · lærerverdi. Med vekt 0 (standard) er målet dagens.
+   */
+  private runTdStep(teacherWeight: number = 0): void {
     const p = this.params;
     const actual = this.replay.sampleBatch(
       p.batchSize,
@@ -453,15 +563,22 @@ export class SixBySixTrainingLab {
       this.batchS,
       this.batchSNext,
       this.batchRewards,
-      this.batchTerminals
+      this.batchTerminals,
+      this.batchTeacherTargets,
+      this.batchHasTeacher
     );
 
     for (let i = 0; i < actual; i++) {
+      let target: number;
       if (this.batchTerminals[i] === 1) {
-        this.batchTargets[i] = this.batchRewards[i];
+        target = this.batchRewards[i];
       } else {
-        this.batchTargets[i] = -p.gamma * this.targetNet.forward(this.batchSNext[i], 0, false);
+        target = -p.gamma * this.targetNet.forward(this.batchSNext[i], 0, false);
       }
+      if (teacherWeight > 0 && this.batchHasTeacher[i] === 1) {
+        target = (1 - teacherWeight) * target + teacherWeight * this.batchTeacherTargets[i];
+      }
+      this.batchTargets[i] = target;
     }
 
     const info = this.optimizer.stepBatch(
@@ -480,20 +597,29 @@ export class SixBySixTrainingLab {
   }
 
   /**
-   * Avslutter den pågående blokken. Ved terskelen lagres kandidaten som ny referanse, og
-   * en ny blokk starter mot den. Ellers starter en ny blokk mot samme referanse.
+   * Avslutter den pågående blokken. Ved seiersmodus og terskelen (eller ved klokken i tidsmodus, med
+   * forcePromotion) lagres kandidaten som ny referanse, og en ny blokk starter mot den. Ellers starter
+   * en ny blokk mot samme referanse. Samme kodevei for seier og tid, slik at referansene blir like.
    */
-  private finalizeBlock(activeRef: SixRef): { row: SixBlockRow; promoted: SixRef | null } {
+  private finalizeBlock(
+    activeRef: SixRef,
+    options: { forcePromotion: boolean }
+  ): { row: SixBlockRow; promoted: SixRef | null } {
     const blk = this.currentBlock;
     const decided = blk.wins + blk.losses;
     const totalGames = blk.wins + blk.losses + blk.draws;
     const winRate = blk.wins / Math.max(1, decided);
-    const isPromoted = winRate >= this.params.promotionWinRateThreshold;
+    const isComplete = decided >= this.params.decidedGamesPerBlock;
+    const meetsPromotion =
+      options.forcePromotion ||
+      (this.generationOptions.mode === 'winrate' &&
+        isComplete &&
+        winRate >= this.params.promotionWinRateThreshold);
     const timestamp = new Date().toISOString();
 
     this.blockCounter++;
 
-    const newRefId = isPromoted ? `6M${this.nextIndex}` : null;
+    const newRefId = meetsPromotion ? `6M${this.nextIndex}` : null;
     const row: SixBlockRow = {
       blockNumber: this.blockCounter,
       referenceId: blk.refId,
@@ -504,48 +630,95 @@ export class SixBySixTrainingLab {
       winRate,
       avgPlies: blk.totalPlies / Math.max(1, totalGames),
       draws3x: blk.draws3x,
-      promoted: isPromoted,
+      isComplete,
+      promoted: meetsPromotion,
       newRefId,
       timestamp,
     };
     this.blockLog.push(row);
 
     let promoted: SixRef | null = null;
-    if (isPromoted && newRefId !== null) {
-      promoted = {
+    if (meetsPromotion && newRefId !== null) {
+      promoted = this.freezeCandidateAsNewReference(activeRef, {
         refId: newRefId,
-        generationNumber: this.nextIndex,
-        mTag: newRefId,
-        defeatedRefId: activeRef.refId,
-        weights: this.onlineNet.serializeWeights(),
-        weightsChecksum: this.onlineNet.getWeightsChecksum(),
-        wins: blk.wins,
-        losses: blk.losses,
-        draws: blk.draws,
-        decidedGames: decided,
         winRate,
-        promotedAtTrainingGames: this.candidateGamesPlayed,
-        promotedAtDecidedGames: this.candidateDecidedGames,
-        promotedAtOptimizerSteps: this.candidateOptimizerSteps,
-        promotedAtBlockNumber: this.blockCounter,
-        trainingMs: this.elapsedTrainingMs,
+        decided,
         timestamp,
-      };
-      this.nextIndex++;
-      this.references.push(promoted);
-      this.activeRefIndex = this.references.length - 1;
-      this.refreshOpponentNet();
+        blockNumber: this.blockCounter,
+      });
     }
 
     this.currentBlock = newBlockAccumulator(this.getActiveRef().refId);
 
     return { row, promoted };
   }
+
+  /**
+   * Felles kodevei for å fryse kandidaten som ny frossen referanse M_{k+1}. Brukes både ved
+   * seiersterskelen og ved klokken (tidsmodus). Motparten byttes, og klokken og partitelleren
+   * starter på nytt for den nye generasjonen.
+   */
+  private freezeCandidateAsNewReference(
+    activeRef: SixRef,
+    stats: {
+      refId: string;
+      winRate: number;
+      decided: number;
+      timestamp: string;
+      blockNumber: number;
+    }
+  ): SixRef {
+    // Metadata for generasjonen som nå avsluttes (før den nye referansen settes inn)
+    const closingGenNumber = this.currentTrainingGenerationNumber();
+    const teacherOn = this.isTeacherGenerationNumber(closingGenNumber);
+    const nowMs = this.nowMs();
+    const wallClockSeconds =
+      this.generationClockStartMs === null
+        ? 0
+        : Math.max(0, (nowMs - this.generationClockStartMs) / 1000);
+    const gamesPlayed = this.candidateGamesPlayed - this.generationGamesAtStart;
+
+    const promoted: SixRef = {
+      refId: stats.refId,
+      generationNumber: this.nextIndex,
+      mTag: stats.refId,
+      defeatedRefId: activeRef.refId,
+      weights: this.onlineNet.serializeWeights(),
+      weightsChecksum: this.onlineNet.getWeightsChecksum(),
+      wins: this.currentBlock.wins,
+      losses: this.currentBlock.losses,
+      draws: this.currentBlock.draws,
+      decidedGames: stats.decided,
+      winRate: stats.winRate,
+      promotedAtTrainingGames: this.candidateGamesPlayed,
+      promotedAtDecidedGames: this.candidateDecidedGames,
+      promotedAtOptimizerSteps: this.candidateOptimizerSteps,
+      promotedAtBlockNumber: stats.blockNumber,
+      trainingMs: this.elapsedTrainingMs,
+      timestamp: stats.timestamp,
+      generationMode: this.generationOptions.mode,
+      generationMinutes: this.generationMinutesFor(teacherOn),
+      teacher: teacherOn ? 'D1' : 'none',
+      teacherOn,
+      wallClockSeconds,
+      gamesPlayed,
+    };
+    this.nextIndex++;
+    this.references.push(promoted);
+    this.activeRefIndex = this.references.length - 1;
+    this.refreshOpponentNet();
+
+    // Ny generasjon starter: klokken og partiteller nullstilles
+    this.generationClockStartMs = nowMs;
+    this.generationGamesAtStart = this.candidateGamesPlayed;
+
+    return promoted;
+  }
 }
 
 /**
  * Lager en LabTournamentBot for en forfremmet 6M-referanse. Kumulative tall (partier, steg,
- * trening) tas fra referansen og startboten.
+ * trening) tas fra referansen og startboten. Generasjonsmetadata (plan 033) følger med.
  */
 export function sixRefToBot(
   ref: SixRef,
@@ -581,6 +754,12 @@ export function sixRefToBot(
     brainFormat: '6x6',
     sixBySixSourceTag: startBot.sixBySixSourceTag ?? startBot.mTag,
     sixBySixParentId: defeatedBot ? defeatedBot.id : startBot.id,
+    generationMode: ref.generationMode,
+    generationMinutes: ref.generationMinutes,
+    teacher: ref.teacher,
+    teacherOn: ref.teacherOn,
+    wallClockSeconds: ref.wallClockSeconds,
+    gamesPlayed: ref.gamesPlayed,
   };
   return bot;
 }

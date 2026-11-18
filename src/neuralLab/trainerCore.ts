@@ -171,6 +171,21 @@ export interface FrozenGenerationModel {
   gamesPlayed?: number;
   /** true hvis læreren var på i generasjonen (generasjonsnummer delelig med teacherEveryN). */
   teacherOn?: boolean;
+  /** Serie i A/B-løp (plan 034). Mangler i vanlig kjøring. */
+  series?: 'A' | 'B';
+}
+
+/**
+ * Tilstand i treneren som ikke ligger i SerializedLabCheckpoint, men som påvirker videre trening (plan 034).
+ * Brukes av ABRunController for at pause og gjenopptak skal gi samme videre forløp som uavbrutt kjøring.
+ */
+export interface LabRunExtras {
+  colorScheduleCursor: number;
+  teacherRng: SerializedPRNGState;
+  generationClockStartMs: number | null;
+  generationGamesAtStart: number;
+  /** true når nettverket for aktiv referanse lå i cache ved lagring. */
+  hasCachedActiveNet: boolean;
 }
 
 export function extractEmbeddedEloFromModelVersion(versionStr?: string | null): number | null {
@@ -1297,6 +1312,9 @@ export class FiveByFiveTrainingLab {
   // Egen PRNG for lærerens trekk av stillinger og for D1-tie-break, så standardstrømmen er uendret.
   private teacherRng: SeededRandom;
   private tempTeacherInput: Float32Array = new Float32Array(INPUT_DIM);
+  // A/B-løp (plan 034). Tomt suffiks og ingen serie = vanlig kjøring, uendret.
+  private refIdSuffix: string = '';
+  private refSeries: 'A' | 'B' | null = null;
 
   public gamesPerSecond: number = 0;
   public recentAvgGamePlies: number = 0;
@@ -1409,6 +1427,49 @@ export class FiveByFiveTrainingLab {
   /** Generasjonsnummeret som trenes nå: aktiv referanse + 1 (M0 gir 1). */
   private currentTrainingGenerationNumber(): number {
     return this.getActiveReference().generationNumber + 1;
+  }
+
+  /**
+   * A/B-løp (plan 034): nye frosne generasjoner heter M<n><suffiks>, f.eks. M119B. Generasjonsnummeret n
+   * fortsetter som før. Serie settes som metadata på nye generasjoner. Standard: tomt suffiks, ingen serie.
+   */
+  public setRefIdSuffix(suffix: string, series: 'A' | 'B' | null = null): void {
+    this.refIdSuffix = suffix;
+    this.refSeries = series;
+  }
+
+  /**
+   * A/B-løp (plan 034): tilstand utenfor checkpointet som trengs for at pause og gjenopptak skal gi
+   * samme videre forløp som uavbrutt kjøring (fargeplan, PRNG for lærer, generasjonsklokke, nettverkscache).
+   */
+  public serializeRunExtras(): LabRunExtras {
+    const activeRef = this.getActiveReference();
+    return {
+      colorScheduleCursor: this.colorScheduleCursor,
+      teacherRng: this.teacherRng.serialize(),
+      generationClockStartMs: this.generationClockStartMs,
+      generationGamesAtStart: this.generationGamesAtStart,
+      hasCachedActiveNet: this.cachedActiveRefNet !== null && this.cachedActiveRefId === activeRef.refId,
+    };
+  }
+
+  /** Gjenoppretter tilleggstilstanden. Kalles etter restoreCheckpoint. */
+  public restoreRunExtras(extras: LabRunExtras): void {
+    this.colorScheduleCursor = extras.colorScheduleCursor;
+    this.teacherRng.restore(extras.teacherRng);
+    this.generationClockStartMs = extras.generationClockStartMs;
+    this.generationGamesAtStart = extras.generationGamesAtStart;
+    if (extras.hasCachedActiveNet) {
+      // Egen PRNG til konstruktøren: labens PRNG-strøm skal ikke forskyves (i uavbrutt kjøring lå nettverket i cache).
+      const activeRef = this.getActiveReference();
+      const net = new MlpValueNetwork(new SeededRandom(0));
+      net.restoreWeights(activeRef.weights);
+      this.cachedActiveRefNet = net;
+      this.cachedActiveRefId = activeRef.refId;
+    } else {
+      this.cachedActiveRefNet = null;
+      this.cachedActiveRefId = '';
+    }
   }
 
   /** Lærer på for denne generasjonen? Krever teacherEnabled og at nummeret er delelig med teacherEveryN. */
@@ -1832,7 +1893,7 @@ export class FiveByFiveTrainingLab {
         winRate >= this.params.promotionWinRateThreshold);
 
     const nextGenNumber = this.getNextGenerationNumber();
-    const newRefId = meetsPromotion ? `M${nextGenNumber}` : null;
+    const newRefId = meetsPromotion ? `M${nextGenNumber}${this.refIdSuffix}` : null;
 
     const row: BlockMeasurementRow = {
       id: `block_${this.blockCounter}_mot_${activeRef.refId}`,
@@ -1987,6 +2048,7 @@ export class FiveByFiveTrainingLab {
       teacherOn,
       wallClockSeconds,
       gamesPlayed,
+      ...(this.refSeries ? { series: this.refSeries } : {}),
     };
 
     // 4.b: Behold alle frosne generasjoner og bytt motpart fra M_k til M_{k+1}
@@ -2085,7 +2147,7 @@ export class FiveByFiveTrainingLab {
 
     for (const ref of this.references) {
       const refId = ref.refId;
-      const targetNextRefId = `M${ref.generationNumber + 1}`;
+      const targetNextRefId = `M${ref.generationNumber + 1}${this.refIdSuffix}`;
 
       const refBlocks = this.blockLog.filter(
         (b) => b.referenceId === refId && b.isComplete
@@ -3250,7 +3312,7 @@ export class FiveByFiveTrainingLab {
 
     // 3. Beregn tilpasset 5×5 Elo for den aktive lærende kandidaten (M{N}-Kandidat)
     const nextMIndex = this.getNextGenerationNumber();
-    const candidateMNumber = `M${nextMIndex}-Kandidat`;
+    const candidateMNumber = `M${nextMIndex}${this.refIdSuffix}-Kandidat`;
     const baseRefElo =
       refEloMap[activeRef.refId]?.estimatedSimElo ??
       activeRef.baseElo ??
@@ -3661,7 +3723,7 @@ export class FiveByFiveTrainingLab {
     const stageMeanBlkWR = stageBlockCount > 0 ? stageBlockWRSum / stageBlockCount : null;
 
     rows.push({
-      generationId: `M${nextGenIdx} (Kandidat)`,
+      generationId: `M${nextGenIdx}${this.refIdSuffix} (Kandidat)`,
       mIndex: nextGenIdx,
       botKey: 'kandidat',
       modelVersionId: this.candidate.getModelVersionLabel(),

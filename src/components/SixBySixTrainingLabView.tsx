@@ -30,6 +30,20 @@ import {
   timeUpReason,
 } from '../neuralLab/trainingDuration';
 import { displayBotTag } from '../neuralLab/botDisplayName';
+import {
+  DEFAULT_GENERATION_OPTIONS,
+  DEFAULT_LEARNING_OPTIONS,
+  type GenerationOptions,
+  type LearningOptions,
+} from '../neuralLab/teacherOptions';
+import {
+  GenerationModeCard,
+  GenerationTagBadges,
+  LearningModeCard,
+  formatWallClockNb,
+  type GenerationChoice,
+  type TeacherChoice,
+} from './TrainingModeCards';
 
 export interface SixBySixTrainingLabViewProps {
   labTournamentBots: LabTournamentBot[];
@@ -91,6 +105,12 @@ interface NewBotRunRow {
   totalTrainingGames: number;
   blockNumber: number;
   createdAtIso: string;
+  // Generasjonsmetadata (plan 033), fra referansen. Mangler på eldre botter.
+  generationMode?: 'time' | 'winrate';
+  generationMinutes?: number;
+  teacherOn?: boolean;
+  wallClockSeconds?: number;
+  gamesPlayed?: number;
 }
 
 // Visningsdata for treningsøkten (startet, evt. avsluttet)
@@ -140,6 +160,35 @@ function formatIsoTimestamp(iso: string | null): string {
   }
 }
 
+// Fartsteksten for lærer i 6×6. Målt: omtrent 2 ganger tregere ved 25 %, omtrent 4 ganger ved 100 %.
+// Andre andeler er ikke målt, og teksten sier at de ligger mellom de målte verdiene.
+function teacherSlowdownNote(pct: number): string {
+  if (pct === 25) return 'Omtrent 2 ganger tregere i generasjoner med lærer (målt ved 25 %).';
+  if (pct === 100) return 'Omtrent 4 ganger tregere i generasjoner med lærer (målt ved 100 %).';
+  if (pct < 25) {
+    return `Målt ved 25 %: omtrent 2 ganger tregere. Ved ${pct} % er farten ikke målt, men ligger mellom 1 og 2 ganger.`;
+  }
+  return `Målt: omtrent 2 ganger tregere ved 25 %, omtrent 4 ganger ved 100 %. Ved ${pct} % er farten ikke målt, men ligger mellom 2 og 4 ganger.`;
+}
+
+// Kort tekst for valgte tidsgenerasjoner og lærer i bot-valg («tidsgenerasjon 2 min · D1-lærer»)
+function generationTagText(bot: {
+  generationMode?: 'time' | 'winrate';
+  generationMinutes?: number;
+  teacherOn?: boolean;
+}): string {
+  const parts: string[] = [];
+  if (bot.generationMode === 'time') {
+    parts.push(
+      typeof bot.generationMinutes === 'number'
+        ? `tidsgenerasjon ${String(bot.generationMinutes).replace('.', ',')} min`
+        : 'tidsgenerasjon'
+    );
+  }
+  if (bot.teacherOn === true) parts.push('D1-lærer');
+  return parts.length > 0 ? ` · ${parts.join(' · ')}` : '';
+}
+
 export const SixBySixTrainingLabView: React.FC<SixBySixTrainingLabViewProps> = ({
   labTournamentBots,
   onUpdateTournamentBots,
@@ -187,6 +236,45 @@ export const SixBySixTrainingLabView: React.FC<SixBySixTrainingLabViewProps> = (
     text: string;
   } | null>(null);
   const [statusToast, setStatusToast] = useState<string | null>(null);
+  // Læremodus og ny generasjon (plan 033, som 5×5 i plan 028). Valgene sendes til treneren etter setup() i Start.
+  // Låst mens treningen går, og standard er som før: ingen lærer og ny generasjon ved seiersandel.
+  const [teacherChoice, setTeacherChoice] = useState<TeacherChoice>('off');
+  const [teacherEveryNDraft, setTeacherEveryNDraft] = useState<number>(10);
+  const [teacherFractionPct, setTeacherFractionPct] = useState<number>(25);
+  const [teacherWeightPct, setTeacherWeightPct] = useState<number>(50);
+  const [generationModeChoice, setGenerationModeChoice] = useState<GenerationChoice>('winrate');
+  const [genMinutesDraft, setGenMinutesDraft] = useState<number>(DEFAULT_GENERATION_OPTIONS.minutes);
+  const [teacherGenMinutesDraft, setTeacherGenMinutesDraft] = useState<number>(
+    DEFAULT_GENERATION_OPTIONS.teacherGenerationMinutes
+  );
+  // Valgene i formatet treneren leser (SixBySixTrainingLab.setLearningOptions / setGenerationOptions)
+  const trainerOptions = useMemo((): { learning: LearningOptions; generation: GenerationOptions } => {
+    const everyN = Number.isFinite(teacherEveryNDraft)
+      ? Math.max(2, Math.floor(teacherEveryNDraft))
+      : DEFAULT_LEARNING_OPTIONS.teacherEveryN;
+    const learning: LearningOptions = {
+      teacherEnabled: teacherChoice !== 'off',
+      teacherFraction: Math.min(1, Math.max(0, teacherFractionPct / 100)),
+      teacherWeight: Math.min(1, Math.max(0, teacherWeightPct / 100)),
+      // 1 = lærer i alle generasjoner; N = bare i generasjon N, 2N ...
+      teacherEveryN: teacherChoice === 'every_n' ? everyN : 1,
+    };
+    const generation: GenerationOptions = {
+      mode: generationModeChoice,
+      minutes: genMinutesDraft,
+      // Lærergenerasjoner har egen tid bare når læreren kun er med hver N. generasjon
+      teacherGenerationMinutes: teacherChoice === 'every_n' ? teacherGenMinutesDraft : genMinutesDraft,
+    };
+    return { learning, generation };
+  }, [
+    teacherChoice,
+    teacherEveryNDraft,
+    teacherFractionPct,
+    teacherWeightPct,
+    generationModeChoice,
+    genMinutesDraft,
+    teacherGenMinutesDraft,
+  ]);
 
   useEffect(() => {
     onRunningChange?.(status === 'running');
@@ -326,6 +414,9 @@ export const SixBySixTrainingLabView: React.FC<SixBySixTrainingLabViewProps> = (
       const startedAtMs = Date.now();
       const lab = new SixBySixTrainingLab(Date.now() & 0xffff, { ...paramDraft });
       lab.setup(runStart, runOpponent, nextIndex);
+      // Læremodus og generasjonsvalg settes etter setup(), som i 5×5-laben
+      lab.setLearningOptions(trainerOptions.learning);
+      lab.setGenerationOptions(trainerOptions.generation);
       labRef.current = lab;
       runStartBotRef.current = runStart;
       nextTagRef.current = nextIndex;
@@ -444,6 +535,11 @@ export const SixBySixTrainingLabView: React.FC<SixBySixTrainingLabViewProps> = (
               totalTrainingGames: promoted.promotedAtTrainingGames,
               blockNumber: promoted.promotedAtBlockNumber,
               createdAtIso: promoted.timestamp,
+              generationMode: promoted.generationMode,
+              generationMinutes: promoted.generationMinutes,
+              teacherOn: promoted.teacherOn,
+              wallClockSeconds: promoted.wallClockSeconds,
+              gamesPlayed: promoted.gamesPlayed,
             },
             ...prev,
           ]);
@@ -565,9 +661,24 @@ export const SixBySixTrainingLabView: React.FC<SixBySixTrainingLabViewProps> = (
 
   // Oppsummering i konfigurasjonen
   const summaryGoalText = summarizeRunGoal(durationCfg, targetNewBots);
-  const summaryRuleText = `ny bot ved ≥ ${Math.round(
-    paramDraft.promotionWinRateThreshold * 100
-  )} % av ${paramDraft.decidedGamesPerBlock} avgjorte partier · sikkerhetsstopp etter ${safetyStopGames.toLocaleString(
+  // Generasjon: etter tid viser minutter (og lærergenerasjonens tid), ellers ny bot ved seiersandel
+  const summaryGenerationText =
+    generationModeChoice === 'time'
+      ? `ny generasjon hver ${String(genMinutesDraft).replace('.', ',')} min${
+          teacherChoice === 'every_n'
+            ? ` (lærergenerasjoner ${String(teacherGenMinutesDraft).replace('.', ',')} min)`
+            : ''
+        }`
+      : `ny bot ved ≥ ${Math.round(
+          paramDraft.promotionWinRateThreshold * 100
+        )} % av ${paramDraft.decidedGamesPerBlock} avgjorte partier`;
+  const summaryTeacherText =
+    teacherChoice === 'off'
+      ? ''
+      : teacherChoice === 'all'
+      ? ' · D1 som lærer i alle generasjoner'
+      : ` · D1 som lærer i hver ${trainerOptions.learning.teacherEveryN}. generasjon`;
+  const summaryRuleText = `${summaryGenerationText}${summaryTeacherText} · sikkerhetsstopp etter ${safetyStopGames.toLocaleString(
     'nb-NO'
   )} partier uten ny bot`;
   const summaryText = !startBotObj
@@ -683,7 +794,7 @@ export const SixBySixTrainingLabView: React.FC<SixBySixTrainingLabViewProps> = (
                   <optgroup label="Fortsett rekke: 6×6-bot">
                     {sixBotsNewest.map((b) => (
                       <option key={b.id} value={b.id}>
-                        {`${displayBotTag(b.mTag)} · ${b.optimizerSteps.toLocaleString('nb-NO')} steg`}
+                        {`${displayBotTag(b.mTag)} · ${b.optimizerSteps.toLocaleString('nb-NO')} steg${generationTagText(b)}`}
                       </option>
                     ))}
                   </optgroup>
@@ -714,7 +825,7 @@ export const SixBySixTrainingLabView: React.FC<SixBySixTrainingLabViewProps> = (
                   >
                     {sixBotsNewest.map((b) => (
                       <option key={b.id} value={b.id}>
-                        {`${displayBotTag(b.mTag)} · ${b.optimizerSteps.toLocaleString('nb-NO')} steg`}
+                        {`${displayBotTag(b.mTag)} · ${b.optimizerSteps.toLocaleString('nb-NO')} steg${generationTagText(b)}`}
                       </option>
                     ))}
                   </select>
@@ -730,15 +841,10 @@ export const SixBySixTrainingLabView: React.FC<SixBySixTrainingLabViewProps> = (
               </div>
               <div className="flex flex-wrap items-center gap-2">
                 <span className="px-3 py-1.5 rounded-lg bg-emerald-500 text-slate-950 font-bold">D0</span>
-                <button
-                  type="button"
-                  disabled
-                  className="px-3 py-1.5 rounded-lg bg-slate-800 border border-white/5 text-slate-500 cursor-not-allowed"
-                >
-                  D1 · Kommer i egen plan
-                </button>
               </div>
-              <p className="text-[11px] text-slate-400">Kandidat og motstander trener alltid med samme D.</p>
+              <p className="text-[11px] text-slate-400 leading-relaxed">
+                Kandidat og motstander spiller alltid D0. D1 brukes bare som valgfri lærer under «Læremodus».
+              </p>
             </div>
 
             {/* 4. Antall nye botter */}
@@ -879,10 +985,39 @@ export const SixBySixTrainingLabView: React.FC<SixBySixTrainingLabViewProps> = (
               )}
             </div>
 
-            {/* 7. Sikkerhetsstopp */}
+            {/* 7. Ny generasjon (plan 033, som 5×5 i plan 028) */}
+            <GenerationModeCard
+              step={7}
+              disabled={isLocked}
+              choice={generationModeChoice}
+              onChoice={setGenerationModeChoice}
+              winRatePct={Math.round(paramDraft.promotionWinRateThreshold * 100)}
+              minutes={genMinutesDraft}
+              onMinutes={setGenMinutesDraft}
+              showTeacherMinutes={generationModeChoice === 'time' && teacherChoice === 'every_n'}
+              teacherMinutes={teacherGenMinutesDraft}
+              onTeacherMinutes={setTeacherGenMinutesDraft}
+            />
+
+            {/* 8. Læremodus (plan 033, som 5×5 i plan 028) */}
+            <LearningModeCard
+              step={8}
+              disabled={isLocked}
+              choice={teacherChoice}
+              onChoice={setTeacherChoice}
+              everyN={teacherEveryNDraft}
+              onEveryN={setTeacherEveryNDraft}
+              fractionPct={teacherFractionPct}
+              onFractionPct={setTeacherFractionPct}
+              weightPct={teacherWeightPct}
+              onWeightPct={setTeacherWeightPct}
+              slowdownNote={teacherSlowdownNote(teacherFractionPct)}
+            />
+
+            {/* 9. Sikkerhetsstopp */}
             <div className="bg-slate-950/85 border border-white/10 rounded-xl p-3 space-y-2">
               <div className="flex items-center gap-2">
-                <span className="w-5 h-5 rounded-full bg-emerald-500 text-slate-950 font-bold text-[10px] flex items-center justify-center shrink-0">7</span>
+                <span className="w-5 h-5 rounded-full bg-emerald-500 text-slate-950 font-bold text-[10px] flex items-center justify-center shrink-0">9</span>
                 <span className="font-bold text-white">Sikkerhetsstopp</span>
               </div>
               <label className="space-y-1 block">
@@ -904,10 +1039,10 @@ export const SixBySixTrainingLabView: React.FC<SixBySixTrainingLabViewProps> = (
               <p className="text-[11px] text-slate-400">Hindrer at treningen går i det uendelige.</p>
             </div>
 
-            {/* 7. Hastighet */}
+            {/* 10. Hastighet */}
             <div className="bg-slate-950/85 border border-white/10 rounded-xl p-3 space-y-2">
               <div className="flex items-center gap-2">
-                <span className="w-5 h-5 rounded-full bg-emerald-500 text-slate-950 font-bold text-[10px] flex items-center justify-center shrink-0">8</span>
+                <span className="w-5 h-5 rounded-full bg-emerald-500 text-slate-950 font-bold text-[10px] flex items-center justify-center shrink-0">10</span>
                 <span className="font-bold text-white">Hastighet</span>
               </div>
               <label className="space-y-1 block">
@@ -927,10 +1062,10 @@ export const SixBySixTrainingLabView: React.FC<SixBySixTrainingLabViewProps> = (
               <p className="text-[11px] text-slate-400">Høyere tall gir raskere trening. 6×6-partier er tyngre enn 5×5.</p>
             </div>
 
-            {/* 8. Visning */}
+            {/* 11. Visning */}
             <div className="bg-slate-950/85 border border-white/10 rounded-xl p-3 space-y-2">
               <div className="flex items-center gap-2">
-                <span className="w-5 h-5 rounded-full bg-emerald-500 text-slate-950 font-bold text-[10px] flex items-center justify-center shrink-0">9</span>
+                <span className="w-5 h-5 rounded-full bg-emerald-500 text-slate-950 font-bold text-[10px] flex items-center justify-center shrink-0">11</span>
                 <span className="font-bold text-white">Visning</span>
               </div>
               <div className="flex flex-wrap items-center gap-2">
@@ -1316,6 +1451,7 @@ export const SixBySixTrainingLabView: React.FC<SixBySixTrainingLabViewProps> = (
                         <th className="p-2.5">Treningssteg</th>
                         <th className="p-2.5">Totalt partier</th>
                         <th className="p-2.5">Tidspunkt</th>
+                        <th className="p-2.5">Klokketid · partier</th>
                         <th className="p-2.5">Rating</th>
                         <th className="p-2.5">Status</th>
                       </tr>
@@ -1327,6 +1463,7 @@ export const SixBySixTrainingLabView: React.FC<SixBySixTrainingLabViewProps> = (
                             <span className="px-2.5 py-1 rounded-lg bg-emerald-400 text-slate-950 font-bold">
                               {displayBotTag(row.refId ?? '')}
                             </span>
+                            <GenerationTagBadges gen={row} />
                           </td>
                           <td className="p-2.5 text-sky-300 font-bold">Mot {displayBotTag(row.defeatedRefId ?? '—')}</td>
                           <td className="p-2.5">
@@ -1345,6 +1482,11 @@ export const SixBySixTrainingLabView: React.FC<SixBySixTrainingLabViewProps> = (
                             {row.totalTrainingGames.toLocaleString('nb-NO')}
                           </td>
                           <td className="p-2.5 text-slate-300">{formatIsoTimestamp(row.createdAtIso)}</td>
+                          <td className="p-2.5 text-slate-300">
+                            {typeof row.wallClockSeconds === 'number'
+                              ? `${formatWallClockNb(row.wallClockSeconds)} · ${(row.gamesPlayed ?? 0).toLocaleString('nb-NO')} partier`
+                              : '—'}
+                          </td>
                           <td className="p-2.5 text-slate-400 italic">Ikke målt</td>
                           <td className="p-2.5">
                             <span className="px-2 py-0.5 rounded bg-sky-500/15 border border-sky-400/40 text-sky-200 text-[10px]">

@@ -1102,6 +1102,7 @@ export default function App() {
               }
             }}
             onOpenTournament={() => setCurrentView('tournament')}
+            onOpenDuel={() => setCurrentView('duel')}
             onGoToLabBots={() => setCurrentView('lab-bots')}
           />
         )}

@@ -14,6 +14,9 @@ import {
   FiveByFiveTrainingLab,
   StopPointMetadata,
   SavedBotGenerationEntry,
+  LabRunExtras,
+  LearningOptions,
+  GenerationOptions,
 } from './trainerCore';
 
 const DB_NAME = 'openzero_5x5_lab_db';
@@ -503,6 +506,63 @@ export async function loadCheckpointFromIDB(
   if (!raw) return null;
   try {
     return await hydrateCheckpointWeights(raw);
+  } catch {
+    return null;
+  }
+}
+
+/** Nøkler for de to løpene i A/B-sammenligning (plan 034). Dagens checkpoint_current røres ikke. */
+export const RUN_SLOT_KEY_A = 'checkpoint_run_A';
+export const RUN_SLOT_KEY_B = 'checkpoint_run_B';
+
+/** Metadata for ett løp som lagres sammen med checkpointet (valg, aktiv klokketid, serie). */
+export interface RunSlotMeta {
+  series: 'A' | 'B';
+  learning: LearningOptions;
+  generation: GenerationOptions;
+  /** Aktiv klokketid for løpet (ms). Bare tid mens løpet var aktivt. */
+  elapsedMs: number;
+  /** Maks generasjonsnummer ved start (delt startpunkt). Brukes til å telle nye generasjoner. */
+  sharedGenerationNumber: number;
+  /** Partier i delt startpunkt (telles ikke som partier i løpet). */
+  startGamesPlayed: number;
+}
+
+/** Et løp lagret i IndexedDB: slankt checkpoint med tilleggstilstand og metadata. */
+export interface RunSlotStored extends SerializedLabCheckpoint {
+  runExtras?: LabRunExtras;
+  runMeta?: RunSlotMeta;
+}
+
+/**
+ * Lagrer ett A/B-løp under sin egen nøkkel (checkpoint_run_A eller checkpoint_run_B) i slank form (plan 029).
+ * Vektene for frosne generasjoner ligger i checkpoint_model_<refId>, og refId med suffiks (M119B) er unike.
+ */
+export async function saveRunSlotToIDB(slotKey: string, ckpt: RunSlotStored): Promise<void> {
+  const idb = await openCheckpointDB();
+  return new Promise((resolve, reject) => {
+    const tx = idb.transaction(STORE_NAME, 'readwrite');
+    const store = tx.objectStore(STORE_NAME);
+    // toSlimCheckpoint kopierer alle felt (også runExtras og runMeta), bare vektene fjernes.
+    store.put(toSlimCheckpoint(ckpt), slotKey);
+    queueModelWritesForCheckpoint(store, ckpt);
+    tx.oncomplete = () => {
+      idb.close();
+      resolve();
+    };
+    tx.onerror = () => {
+      idb.close();
+      reject(tx.error);
+    };
+  });
+}
+
+/** Laster et A/B-løp fra IndexedDB og fyller inn vektene fra checkpoint_model_<refId>. Null hvis mangler. */
+export async function loadRunSlotFromIDB(slotKey: string): Promise<RunSlotStored | null> {
+  const raw = await readRawCheckpointByKey(slotKey);
+  if (!raw) return null;
+  try {
+    return (await hydrateCheckpointWeights(raw)) as RunSlotStored | null;
   } catch {
     return null;
   }

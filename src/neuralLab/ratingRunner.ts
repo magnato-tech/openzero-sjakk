@@ -20,6 +20,7 @@ import {
   getBotTags,
   loadTournamentBotsFromIDB,
   normalizeBotFormatRatings,
+  updateTournamentBotsMetadata,
 } from './labTournamentBots';
 import { defaultMaxPliesFor, playOneGame } from './matchRunner';
 import { INPUT_DIM } from './fiveByFiveEngine';
@@ -85,13 +86,12 @@ const DEFAULT_GAME_MS = 1000;
 const RUN_KEY_PREFIX = 'rating_run_v1_';
 
 /**
- * Samme IndexedDB-oppsett som labTournamentBots.ts (openLabDB, STORE_NAME og TOURNAMENT_BOTS_KEY
- * der er ikke eksportert). Verdiene må holdes like, ellers leses ikke samme database.
+ * Samme IndexedDB-oppsett som labTournamentBots.ts (databasen og store-navnet). Verdiene må holdes like,
+ * ellers leses ikke samme database. Botlisten leses og skrives via labTournamentBots.ts.
  */
 const LAB_DB_NAME = 'openzero_5x5_lab_db';
 const LAB_DB_VERSION = 1;
 const LAB_STORE_NAME = 'checkpoints';
-const TOURNAMENT_BOTS_KEY = 'tournament_lab_bots_v2_m22';
 
 // ---------------------------------------------------------------------------
 // Typer
@@ -483,36 +483,8 @@ export function createIdbRatingStorage(): RatingStorage {
       }
     },
 
-    async updateLabBots(update) {
-      const db = await openLabDB();
-      try {
-        return await new Promise<LabTournamentBot[]>((resolve, reject) => {
-          const tx = db.transaction(LAB_STORE_NAME, 'readwrite');
-          const store = tx.objectStore(LAB_STORE_NAME);
-          const req = store.get(TOURNAMENT_BOTS_KEY);
-          let next: LabTournamentBot[] | null = null;
-          req.onsuccess = () => {
-            const raw = req.result as unknown;
-            if (!Array.isArray(raw) || raw.length < 23) {
-              tx.abort();
-              reject(new Error('Fant ingen botliste å publisere til'));
-              return;
-            }
-            try {
-              next = update(raw as LabTournamentBot[]);
-              store.put(next, TOURNAMENT_BOTS_KEY);
-            } catch (err) {
-              tx.abort();
-              reject(err);
-            }
-          };
-          tx.oncomplete = () => resolve(next ?? []);
-          tx.onerror = () => reject(tx.error);
-          tx.onabort = () => reject(tx.error ?? new Error('Publisering avbrutt'));
-        });
-      } finally {
-        db.close();
-      }
+    updateLabBots(update) {
+      return updateTournamentBotsMetadata(update);
     },
   };
 }

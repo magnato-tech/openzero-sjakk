@@ -65,10 +65,17 @@ export interface LabTournamentBot {
   sixBySixParentId?: string; // id til 5×5-botten en 6M-startbot ble utvidet fra
   eightByEightSourceTag?: string; // mTag til botten 8×8-rekken ble utvidet fra (f.eks. '6M8', eldre: 5×5-bot)
   eightByEightParentId?: string; // id til botten en 8M-startbot ble utvidet fra
+  /**
+   * Vektene i minnet. I den LAGREDE botlisten (plan 030) mangler feltet når weightsStorage er 'f32':
+   * vektene ligger da som Float32 under egne nøkler og legges tilbake av loadTournamentBotsFromIDB.
+   */
   weights: SerializedMlpWeights;
+  /** 'f32' betyr at vektene er lagret separat (plan 030). Mangler på eldre lagrede lister med vekter inni. */
+  weightsStorage?: 'f32';
   // Metadata fra generasjonen (plan 028), for merkelapper. Mangler på eldre botter.
   generationMode?: 'time' | 'winrate';
   generationMinutes?: number;
+  teacher?: 'D1' | 'none'; // satt for 6×6-generasjoner (plan 033)
   teacherOn?: boolean;
   wallClockSeconds?: number;
   gamesPlayed?: number;
@@ -597,22 +604,120 @@ function openLabDB(): Promise<IDBDatabase> {
   });
 }
 
-/** Skriver botlisten og kaster feil videre. Brukes av saveTournamentBotsToIDB og bakgrunnsskrivingen. */
+/**
+ * Vekter per bot lagres som Float32 under egne nøkler (plan 030), siden hele listen med vekter
+ * overskrider nettleserens grense for én lagret verdi. Sidepost med sjekksum og lengde.
+ */
+const WEIGHTS_KEY_PREFIX = 'lab_bot_weights_';
+const WEIGHTS_META_KEY_PREFIX = 'lab_bot_weights_meta_';
+/** Antall botter per transaksjon når vekter skrives eller leses. */
+const WEIGHTS_TX_GROUP_SIZE = 20;
+
+interface StoredWeightsMeta {
+  checksum: number;
+  length: number;
+}
+
+/** Botlisten slik den ligger i IndexedDB: uten vekter (weightsStorage 'f32'), eller gammelt format med vekter. */
+type StoredTournamentBot = Omit<LabTournamentBot, 'weights'> & { weights?: SerializedMlpWeights };
+
+function weightsKeyFor(botId: string): string {
+  return WEIGHTS_KEY_PREFIX + botId;
+}
+
+function weightsMetaKeyFor(botId: string): string {
+  return WEIGHTS_META_KEY_PREFIX + botId;
+}
+
+/** Samme FNV-1a som getWeightsChecksum i mlpNetwork.ts, over Float32-bytene. */
+function float32Checksum(f32: Float32Array): number {
+  const bytes = new Uint8Array(f32.buffer, f32.byteOffset, f32.byteLength);
+  let h = 0x811c9dc5;
+  for (let i = 0; i < bytes.length; i++) {
+    h ^= bytes[i];
+    h = Math.imul(h, 0x01000193) >>> 0;
+  }
+  return h >>> 0;
+}
+
+function hasWeightsParams(bot: { weights?: SerializedMlpWeights }): boolean {
+  return Array.isArray(bot.weights?.params);
+}
+
+/** Kopi av botten uten vekter, merket som lagret i f32-format. */
+function toStoredTournamentBot(bot: LabTournamentBot): StoredTournamentBot {
+  const { weights: _weights, weightsStorage: _storage, ...rest } = bot;
+  return { ...rest, weightsStorage: 'f32' };
+}
+
+/** Kjører ett sett med operasjoner i én transaksjon og venter til den er fullført. */
+function runLabWriteTx(idb: IDBDatabase, work: (store: IDBObjectStore) => void): Promise<void> {
+  return new Promise<void>((resolve, reject) => {
+    const tx = idb.transaction(STORE_NAME, 'readwrite');
+    work(tx.objectStore(STORE_NAME));
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error);
+    tx.onabort = () => reject(tx.error ?? new Error('Skriving av botlisten ble avbrutt'));
+  });
+}
+
+/** Leser flere nøkler i én transaksjon. Resultatene kommer i samme rekkefølge som nøklene. */
+function runLabReadTx(idb: IDBDatabase, keys: string[]): Promise<unknown[]> {
+  return new Promise<unknown[]>((resolve, reject) => {
+    const tx = idb.transaction(STORE_NAME, 'readonly');
+    const store = tx.objectStore(STORE_NAME);
+    const requests = keys.map((key) => store.get(key));
+    tx.oncomplete = () => resolve(requests.map((req) => req.result));
+    tx.onerror = () => reject(tx.error);
+    tx.onabort = () => reject(tx.error ?? new Error('Lesing av botlisten ble avbrutt'));
+  });
+}
+
+/**
+ * Skriver botlisten og kaster feil videre. Brukes av saveTournamentBotsToIDB og bakgrunnsskrivingen.
+ * 1) Vektene skrives først, i grupper, bare for botter der sidepost mangler eller sjekksum/lengde er endret.
+ * 2) Listen skrives sist, slank (uten vekter). Ingen poster slettes.
+ */
 async function writeTournamentBotsToIDB(bots: LabTournamentBot[]): Promise<void> {
   const idb = await openLabDB();
-  await new Promise<void>((resolve, reject) => {
-    const tx = idb.transaction(STORE_NAME, 'readwrite');
-    const store = tx.objectStore(STORE_NAME);
-    store.put(bots, TOURNAMENT_BOTS_KEY);
-    tx.oncomplete = () => {
-      idb.close();
-      resolve();
-    };
-    tx.onerror = () => {
-      idb.close();
-      reject(tx.error);
-    };
-  });
+  try {
+    const botsWithWeights = bots.filter(hasWeightsParams);
+    const ids = botsWithWeights.map((b) => b.id);
+    const metaValues = await runLabReadTx(idb, ids.map(weightsMetaKeyFor));
+    const currentMeta = new Map<string, StoredWeightsMeta>();
+    ids.forEach((id, i) => {
+      const meta = metaValues[i] as StoredWeightsMeta | undefined;
+      if (meta && typeof meta === 'object') currentMeta.set(id, meta);
+    });
+
+    const toWrite: { bot: LabTournamentBot; meta: StoredWeightsMeta }[] = [];
+    for (const bot of botsWithWeights) {
+      const f32 = Float32Array.from(bot.weights.params);
+      const meta: StoredWeightsMeta = { checksum: float32Checksum(f32), length: f32.length };
+      const old = currentMeta.get(bot.id);
+      if (!old || old.checksum !== meta.checksum || old.length !== meta.length) {
+        toWrite.push({ bot, meta });
+      }
+    }
+
+    for (let i = 0; i < toWrite.length; i += WEIGHTS_TX_GROUP_SIZE) {
+      const group = toWrite.slice(i, i + WEIGHTS_TX_GROUP_SIZE);
+      await runLabWriteTx(idb, (store) => {
+        for (const { bot, meta } of group) {
+          const buffer = Float32Array.from(bot.weights.params).buffer;
+          store.put(buffer, weightsKeyFor(bot.id));
+          store.put(meta, weightsMetaKeyFor(bot.id));
+        }
+      });
+    }
+
+    const slimList = bots.map(toStoredTournamentBot);
+    await runLabWriteTx(idb, (store) => {
+      store.put(slimList, TOURNAMENT_BOTS_KEY);
+    });
+  } finally {
+    idb.close();
+  }
 }
 
 export async function saveTournamentBotsToIDB(bots: LabTournamentBot[]): Promise<void> {
@@ -648,7 +753,7 @@ export function botListsEqualForPersistence(a: LabTournamentBot[], b: LabTournam
       x.weightsChecksum !== y.weightsChecksum ||
       x.initialLabElo !== y.initialLabElo ||
       x.previousLabElo !== y.previousLabElo ||
-      x.tournamentGamesPlayed !== y.tournamentGamesPlayed ||
+      (x.tournamentGamesPlayed ?? 0) !== (y.tournamentGamesPlayed ?? 0) || // undefined og 0 gir samme verdi i lasteren
       x.searchDepth !== y.searchDepth ||
       x.mTag !== y.mTag ||
       x.generationIndex !== y.generationIndex ||
@@ -662,10 +767,18 @@ export function botListsEqualForPersistence(a: LabTournamentBot[], b: LabTournam
   return true;
 }
 
-/** Skriver i bakgrunnen bare hvis listen er endret i forhold til det som allerede er lagret. */
-function persistTournamentBotsIfChanged(bots: LabTournamentBot[], saved: LabTournamentBot[] | null): void {
+/**
+ * Skriver i bakgrunnen bare hvis listen er endret i forhold til det som allerede er lagret.
+ * En lagret liste i gammelt format (vekter inni) skrives alltid én gang, slik at den konverteres.
+ */
+function persistTournamentBotsIfChanged(
+  bots: LabTournamentBot[],
+  saved: LabTournamentBot[] | null,
+  savedInLegacyFormat = false
+): void {
   if (
     saved &&
+    !savedInLegacyFormat &&
     botListsEqualForPersistence(bots.map(normalizeBotFormatRatings), saved.map(normalizeBotFormatRatings))
   ) {
     return;
@@ -673,29 +786,100 @@ function persistTournamentBotsIfChanged(bots: LabTournamentBot[], saved: LabTour
   saveTournamentBotsInBackground(bots);
 }
 
-export async function loadTournamentBotsFromIDB(): Promise<LabTournamentBot[] | null> {
+/**
+ * Leser botlisten og henter vektene for slanke botter. Returnerer null hvis listen mangler, eller hvis en
+ * vektnøkkel mangler eller har feil lengde (da faller lasteren tilbake, uten å krasje). `legacy` er true
+ * når listen ligger i gammelt format med vekter inni.
+ */
+async function readTournamentBotsList(): Promise<{ bots: LabTournamentBot[] | null; legacy: boolean }> {
+  let idb: IDBDatabase | null = null;
   try {
-    const idb = await openLabDB();
-    return await new Promise((resolve, reject) => {
-      const tx = idb.transaction(STORE_NAME, 'readonly');
+    idb = await openLabDB();
+    const [rawList] = await runLabReadTx(idb, [TOURNAMENT_BOTS_KEY]);
+    if (!Array.isArray(rawList) || rawList.length < 23) return { bots: null, legacy: false };
+    const list = rawList as StoredTournamentBot[];
+    if (!(list[0].weights || list[0].weightsStorage === 'f32')) return { bots: null, legacy: false };
+    const legacy = list.some((b) => hasWeightsParams(b) && b.weightsStorage !== 'f32');
+
+    const restored: LabTournamentBot[] = [];
+    for (let i = 0; i < list.length; i += WEIGHTS_TX_GROUP_SIZE) {
+      const group = list.slice(i, i + WEIGHTS_TX_GROUP_SIZE);
+      const needsFetch = group.filter((b) => !hasWeightsParams(b));
+      const keys = needsFetch.flatMap((b) => [weightsKeyFor(b.id), weightsMetaKeyFor(b.id)]);
+      const values = keys.length > 0 ? await runLabReadTx(idb, keys) : [];
+      const fetched = new Map<string, number[]>();
+      needsFetch.forEach((b, j) => {
+        const buffer = values[2 * j];
+        const meta = values[2 * j + 1] as StoredWeightsMeta | undefined;
+        if (!(buffer instanceof ArrayBuffer) || !meta || typeof meta.length !== 'number') {
+          throw new Error(`Mangler vekter for bot ${b.id}`);
+        }
+        const f32 = new Float32Array(buffer);
+        if (f32.length !== meta.length) {
+          throw new Error(`Feil lengde på vekter for bot ${b.id}`);
+        }
+        fetched.set(b.id, Array.from(f32));
+      });
+      for (const bot of group) {
+        const { weightsStorage: _storage, ...rest } = bot;
+        const params = bot.weights?.params ?? fetched.get(bot.id);
+        if (!params) throw new Error(`Mangler vekter for bot ${bot.id}`);
+        restored.push({ ...rest, weights: { params } } as LabTournamentBot);
+      }
+    }
+    return { bots: restored.map(normalizeBotFormatRatings), legacy };
+  } catch (err) {
+    console.warn('[labTournamentBots] Kunne ikke lese botlisten med vekter:', err);
+    return { bots: null, legacy: false };
+  } finally {
+    idb?.close();
+  }
+}
+
+export async function loadTournamentBotsFromIDB(): Promise<LabTournamentBot[] | null> {
+  return (await readTournamentBotsList()).bots;
+}
+
+/**
+ * Leser den RÅE botlisten (slank eller gammel), kjører mutator på den og skriver den tilbake i samme format.
+ * Vekter røres ikke. Brukes av ratingRunner, som bare endrer metadata (ratinger, tellere).
+ * Mutator får ikke vekter og kan ikke legge til botter med vekter i en slank liste.
+ */
+export async function updateTournamentBotsMetadata(
+  mutator: (bots: LabTournamentBot[]) => LabTournamentBot[]
+): Promise<LabTournamentBot[]> {
+  const idb = await openLabDB();
+  try {
+    return await new Promise<LabTournamentBot[]>((resolve, reject) => {
+      const tx = idb.transaction(STORE_NAME, 'readwrite');
       const store = tx.objectStore(STORE_NAME);
       const req = store.get(TOURNAMENT_BOTS_KEY);
+      let next: LabTournamentBot[] = [];
       req.onsuccess = () => {
-        idb.close();
-        const res = req.result;
-        if (Array.isArray(res) && res.length >= 23 && res[0].weights) {
-          resolve((res as LabTournamentBot[]).map(normalizeBotFormatRatings));
-        } else {
-          resolve(null);
+        const raw = req.result as unknown;
+        if (!Array.isArray(raw) || raw.length < 23) {
+          tx.abort();
+          reject(new Error('Fant ingen botliste å publisere til'));
+          return;
+        }
+        try {
+          const slim = !(raw as StoredTournamentBot[]).some(hasWeightsParams);
+          next = mutator(raw as LabTournamentBot[]);
+          if (slim && next.some(hasWeightsParams)) {
+            throw new Error('Metadata-endring kan ikke legge til vekter i den slanke botlisten');
+          }
+          store.put(next, TOURNAMENT_BOTS_KEY);
+        } catch (err) {
+          tx.abort();
+          reject(err);
         }
       };
-      req.onerror = () => {
-        idb.close();
-        reject(req.error);
-      };
+      tx.oncomplete = () => resolve(next);
+      tx.onerror = () => reject(tx.error);
+      tx.onabort = () => reject(tx.error ?? new Error('Publisering avbrutt'));
     });
-  } catch {
-    return null;
+  } finally {
+    idb.close();
   }
 }
 
@@ -1163,10 +1347,12 @@ export async function trainEightLabGenerationsProgression(options?: {
  * tilgjengelig for både 5×5 Treningslab, Lab-botter og 8-bots Turneringen.
  */
 export async function loadOrInitializeEightLabTournamentBots(): Promise<LabTournamentBot[]> {
-  const [ { checkpoint }, savedBots ] = await Promise.all([
+  const [ { checkpoint }, savedList ] = await Promise.all([
     loadLatestValidCheckpointFromIDB(),
-    loadTournamentBotsFromIDB(),
+    readTournamentBotsList(),
   ]);
+  const savedBots = savedList.bots;
+  const savedInLegacyFormat = savedList.legacy;
 
   if (checkpoint && checkpoint.references.length > TARGET_DEFAULT_MAX_GENERATION) {
     const fromCkpt = extractBotsFromLabCheckpoint(checkpoint);
@@ -1211,12 +1397,15 @@ export async function loadOrInitializeEightLabTournamentBots(): Promise<LabTourn
     }
     const normalized = fromCkpt.map(normalizeBotFormatRatings);
     // Listen leveres med en gang; skriving skjer i bakgrunnen og bare hvis noe er endret
-    persistTournamentBotsIfChanged(normalized, savedBots);
+    persistTournamentBotsIfChanged(normalized, savedBots, savedInLegacyFormat);
     return normalized;
   }
 
   if (savedBots && savedBots.length > TARGET_DEFAULT_MAX_GENERATION) {
-    return savedBots.map(normalizeBotFormatRatings);
+    const normalized = savedBots.map(normalizeBotFormatRatings);
+    // Gammel liste (vekter inni) konverteres til slankt format ved første lasting
+    if (savedInLegacyFormat) saveTournamentBotsInBackground(normalized);
+    return normalized;
   }
 
   // Gjenopprett eller kompletter alle generasjoner fra M0 helt opp til M22 (M0..M22)
@@ -1226,7 +1415,7 @@ export async function loadOrInitializeEightLabTournamentBots(): Promise<LabTourn
     seed: 42,
     existingCheckpoint: checkpoint,
   });
-  persistTournamentBotsIfChanged(bots, savedBots);
+  persistTournamentBotsIfChanged(bots, savedBots, savedInLegacyFormat);
   return bots;
 }
 

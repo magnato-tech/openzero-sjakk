@@ -31,6 +31,8 @@ export interface TrainingLabViewProps {
   onConsumePendingTrainingSetup?: () => void;
   onUpdateTournamentBots?: NeuralTrainingLabViewProps['onUpdateTournamentBots'];
   onOpenTournament?: () => void;
+  // Åpner Duell (A/B-test i 5×5-laben)
+  onOpenDuel?: () => void;
   onGoToLabBots?: () => void;
   // Ber om et bestemt brett og en bot som utgangspunkt (6×6/8×8, fra Turnering eller Treningsbotter)
   requestedBoard?: TrainingBoard;
@@ -47,6 +49,7 @@ export const TrainingLabView: React.FC<TrainingLabViewProps> = ({
   onConsumePendingTrainingSetup,
   onUpdateTournamentBots,
   onOpenTournament,
+  onOpenDuel,
   onGoToLabBots,
   requestedBoard,
   requestedStartBotId,
@@ -136,6 +139,7 @@ export const TrainingLabView: React.FC<TrainingLabViewProps> = ({
           onConsumePendingTrainingSetup={onConsumePendingTrainingSetup}
           onUpdateTournamentBots={onUpdateTournamentBots}
           onOpenTournament={onOpenTournament}
+          onOpenDuel={onOpenDuel}
           onRunningChange={(r) => setRunningBoard(r ? '5x5' : null)}
         />
       )}

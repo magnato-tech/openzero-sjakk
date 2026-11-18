@@ -32,6 +32,7 @@ import {
   RunStopConditions,
   BlockMeasurementRow,
   SerializedLabCheckpoint,
+  LabRunExtras,
   FrozenGenerationModel,
   StoredEvalGameRecord,
   StopPointTriggerType,
@@ -90,6 +91,7 @@ import {
   getBotSearchDepth,
   getBotBrainFormat,
 } from '../neuralLab/labTournamentBots';
+import { ABRunController, ABRunSummary, extractRunSlotBots } from '../neuralLab/abRun';
 import { LiveMetricDashboard } from './LiveMetricDashboard';
 import { TrainingDurationCard } from './TrainingDurationCard';
 import {
@@ -99,6 +101,7 @@ import {
   formatWallClockNb,
   type GenerationChoice,
   type TeacherChoice,
+  type AbBChoice,
 } from './TrainingModeCards';
 import type { LearningOptions, GenerationOptions } from '../neuralLab/teacherOptions';
 import {
@@ -127,6 +130,8 @@ export interface NeuralTrainingLabViewProps {
   onConsumePendingTrainingSetup?: () => void;
   onUpdateTournamentBots?: (nextBots: LabTournamentBot[], nextSelectedIds?: string[]) => void;
   onOpenTournament?: () => void;
+  // Åpner Duell (A/B-test: knappen i oppsummeringen). Valgfri.
+  onOpenDuel?: () => void;
   onRunningChange?: (running: boolean) => void;
 }
 
@@ -156,7 +161,9 @@ const GENERATION_SEGMENT_COLORS = [
 ];
 
 function getColorForRefId(refId: string): string {
-  const num = Number(refId.replace('M', '')) || 0;
+  // «M119B» (serie B) får samme farge som M119. Tallet hentes med regex, ikke Number(), som gir NaN for «119B».
+  const match = /^M(\d+)/.exec(refId);
+  const num = match ? Number(match[1]) : 0;
   return GENERATION_SEGMENT_COLORS[num % GENERATION_SEGMENT_COLORS.length];
 }
 
@@ -270,6 +277,7 @@ export const NeuralTrainingLabView: React.FC<NeuralTrainingLabViewProps> = ({
   onConsumePendingTrainingSetup,
   onUpdateTournamentBots,
   onOpenTournament,
+  onOpenDuel,
   onRunningChange,
 }) => {
   const labRef = useRef<FiveByFiveTrainingLab>(
@@ -339,10 +347,15 @@ export const NeuralTrainingLabView: React.FC<NeuralTrainingLabViewProps> = ({
   const [generationModeChoice, setGenerationModeChoice] = useState<GenerationChoice>('winrate');
   const [genMinutesDraft, setGenMinutesDraft] = useState<number>(2);
   const [teacherGenMinutesDraft, setTeacherGenMinutesDraft] = useState<number>(5);
+  // A/B-test (kort 8, fjerde valg): metode for løp B og byttetid i minutter
+  const [abBChoice, setAbBChoice] = useState<AbBChoice>('all');
+  const [abSwitchMinDraft, setAbSwitchMinDraft] = useState<number>(5);
   const trainerOptions = useMemo(() => {
     const everyN = Number.isFinite(teacherEveryNDraft) ? Math.max(2, Math.floor(teacherEveryNDraft)) : 10;
+    // A/B-test: løp A er som i dag, så læreren er av i den delte innstillingen (løp B får egne valg i abRunOptions)
+    const teacherOn = teacherChoice === 'all' || teacherChoice === 'every_n';
     const learning: LearningOptions = {
-      teacherEnabled: teacherChoice !== 'off',
+      teacherEnabled: teacherOn,
       teacherFraction: Math.min(1, Math.max(0, teacherFractionPct / 100)),
       teacherWeight: Math.min(1, Math.max(0, teacherWeightPct / 100)),
       teacherEveryN: teacherChoice === 'every_n' ? everyN : 1,
@@ -350,8 +363,11 @@ export const NeuralTrainingLabView: React.FC<NeuralTrainingLabViewProps> = ({
     const generation: GenerationOptions = {
       mode: generationModeChoice,
       minutes: genMinutesDraft,
-      // Lærergenerasjoner har egen tid bare når læreren kun er med hver N. generasjon
-      teacherGenerationMinutes: teacherChoice === 'every_n' ? teacherGenMinutesDraft : genMinutesDraft,
+      // Lærergenerasjoner har egen tid bare når læreren kun er med hver N. generasjon (også for løp B i A/B-test)
+      teacherGenerationMinutes:
+        teacherChoice === 'every_n' || (teacherChoice === 'ab' && abBChoice === 'every_n')
+          ? teacherGenMinutesDraft
+          : genMinutesDraft,
     };
     return { learning, generation };
   }, [
@@ -362,9 +378,42 @@ export const NeuralTrainingLabView: React.FC<NeuralTrainingLabViewProps> = ({
     generationModeChoice,
     genMinutesDraft,
     teacherGenMinutesDraft,
+    abBChoice,
   ]);
   const trainerOptionsRef = useRef(trainerOptions);
   trainerOptionsRef.current = trainerOptions;
+  // Valg for de to løpene i A/B-test. Generasjonsvalgene er like for begge (rettferdig sammenligning).
+  const abRunOptions = useMemo(() => {
+    const everyN = Number.isFinite(teacherEveryNDraft) ? Math.max(2, Math.floor(teacherEveryNDraft)) : 10;
+    const fraction = Math.min(1, Math.max(0, teacherFractionPct / 100));
+    const weight = Math.min(1, Math.max(0, teacherWeightPct / 100));
+    return {
+      A: {
+        learning: { teacherEnabled: false, teacherFraction: fraction, teacherWeight: weight, teacherEveryN: 1 },
+        generation: trainerOptions.generation,
+      },
+      B: {
+        learning: {
+          teacherEnabled: true,
+          teacherFraction: fraction,
+          teacherWeight: weight,
+          teacherEveryN: abBChoice === 'every_n' ? everyN : 1,
+        },
+        generation: trainerOptions.generation,
+      },
+    };
+  }, [trainerOptions, teacherEveryNDraft, teacherFractionPct, teacherWeightPct, abBChoice]);
+  // A/B-test-tilstand. abActiveRef er sann bare mens et A/B-løp går. checkpoint_current røres ikke i A/B-modus.
+  const abControllerRef = useRef<ABRunController | null>(null);
+  const abActiveRef = useRef<boolean>(false);
+  const abLastSaveMsRef = useRef<number>(0);
+  const abSharedStartRef = useRef<{ start: SerializedLabCheckpoint; extras: LabRunExtras } | null>(null);
+  const [abFinalSummary, setAbFinalSummary] = useState<ABRunSummary | null>(null);
+  // Siste verdier av botliste og callback, slik at treningsløkken (som kjører i en effekt) ser dem uten utdatert closure
+  const labTournamentBotsRef = useRef<LabTournamentBot[]>(labTournamentBots);
+  labTournamentBotsRef.current = labTournamentBots;
+  const onUpdateTournamentBotsRef = useRef(onUpdateTournamentBots);
+  onUpdateTournamentBotsRef.current = onUpdateTournamentBots;
   // Tidspunkt for siste periodiske bakgrunnslagring (plan 029: hvert 100. parti eller hvert minutt)
   const lastPeriodicSaveMsRef = useRef<number>(Date.now());
   const applyTrainerOptions = (lab: FiveByFiveTrainingLab) => {
@@ -585,6 +634,54 @@ export const NeuralTrainingLabView: React.FC<NeuralTrainingLabViewProps> = ({
     };
   }, []);
 
+  // A/B-test: slår sammen botene fra begge løpene inn i botlisten (id-sammenligning, ingen duplikater).
+  // Kalles hver gang en ny generasjon fryses i et løp, og ved stopp. Rører ikke checkpoint_current.
+  const refreshAbTournamentBots = useCallback((ctrl: ABRunController) => {
+    const fresh: LabTournamentBot[] = [
+      ...extractRunSlotBots(ctrl.snapshotForStorage('A')),
+      ...extractRunSlotBots(ctrl.snapshotForStorage('B')),
+    ];
+    const byId = new Map<string, LabTournamentBot>();
+    for (const b of labTournamentBotsRef.current) byId.set(b.id, b);
+    for (const b of fresh) byId.set(b.id, b);
+    const list = Array.from(byId.values());
+    labTournamentBotsRef.current = list;
+    saveTournamentBotsToIDB(list).catch(() => {});
+    onUpdateTournamentBotsRef.current?.(list);
+  }, []);
+
+  // Avslutter A/B-testen: lagrer begge løpene i sine egne nøkler, setter labens tilstand tilbake til startpunktet
+  // og viser oppsummeringen. checkpoint_current, Firestore og stoppunkter røres ikke.
+  const finishAbRun = useCallback(
+    (text: string, tone: 'success' | 'warning' | 'info') => {
+      const ctrl = abControllerRef.current;
+      const lab = labRef.current;
+      abActiveRef.current = false;
+      runSessionRef.current = null;
+      setStatus('stopped');
+      if (ctrl) {
+        const now = Date.now();
+        setAbFinalSummary(ctrl.getSummary(now));
+        refreshAbTournamentBots(ctrl);
+        // saveToIDB tar øyeblikksbildet synkront før første await, så det er trygt å sette labens tilstand tilbake etterpå
+        ctrl.saveToIDB(now).catch(() => {
+          showTemporaryToast('Kunne ikke lagre A/B-løpene i nettleserens lagring.');
+        });
+      }
+      const shared = abSharedStartRef.current;
+      if (shared) {
+        lab.restoreCheckpoint(shared.start);
+        lab.restoreRunExtras(shared.extras);
+      }
+      lab.setRefIdSuffix('');
+      lab.nowMs = () => Date.now();
+      setRunInfo((prev) => (prev ? { ...prev, endedAtMs: Date.now() } : prev));
+      setRunMessage({ tone, text });
+      setUiTick((t) => t + 1);
+    },
+    [refreshAbTournamentBots, showTemporaryToast]
+  );
+
   const persistStopState = useCallback(
     async (triggerType: StopPointTriggerType, reason: string) => {
       const lab = labRef.current;
@@ -649,9 +746,13 @@ export const NeuralTrainingLabView: React.FC<NeuralTrainingLabViewProps> = ({
       lab.stopConditions = { ...stopDraft };
       const cond = lab.stopConditions;
       const tStart = performance.now();
+      // Aktiv A/B-kontroller (null i vanlig trening)
+      const ab = abActiveRef.current ? abControllerRef.current : null;
 
       for (let i = 0; i < gamesPerBatchFrame; i++) {
         const captureSnap = i === gamesPerBatchFrame - 1;
+        // A/B-test: bytter løp hvis byttetiden er brukt opp. Kalles mellom partier.
+        if (ab) ab.tick();
         const res = lab.runSingleTrainingGame(captureSnap);
         gamesInWindow++;
 
@@ -659,7 +760,18 @@ export const NeuralTrainingLabView: React.FC<NeuralTrainingLabViewProps> = ({
           const row = res.completedBlockRow;
           setInspectedChartPoint(row);
 
-          if (res.promotedNewReference) {
+          if (ab) {
+            // A/B-test: ny generasjon i løpet som kjører. Botene går i botlisten, checkpoint_current røres ikke.
+            if (res.promotedNewReference) {
+              const gen = res.promotedNewReference;
+              refreshAbTournamentBots(ab);
+              showTemporaryToast(
+                `Ny generasjon ${displayBotTag(gen.refId)} i løp ${ab.getActiveSeries() ?? ''} (slo ${displayBotTag(
+                  gen.defeatedRefId ?? ''
+                )}, ${(gen.winRate * 100).toFixed(1)} %).`
+              );
+            }
+          } else if (res.promotedNewReference) {
             const gen = res.promotedNewReference;
             const sess = runSessionRef.current;
             if (sess) {
@@ -770,8 +882,9 @@ export const NeuralTrainingLabView: React.FC<NeuralTrainingLabViewProps> = ({
               .catch(() => {});
           }
         } else if (
-          lab.totalTrainingGames % 100 === 0 ||
-          Date.now() - lastPeriodicSaveMsRef.current >= 60_000
+          !ab &&
+          (lab.totalTrainingGames % 100 === 0 ||
+          Date.now() - lastPeriodicSaveMsRef.current >= 60_000)
         ) {
           // Periodisk bakgrunnslagring hvert 100. parti eller hvert minutt, det som kommer først (plan 029).
           // Lukking av fanen taper høyst ett minutt fremgang.
@@ -781,11 +894,17 @@ export const NeuralTrainingLabView: React.FC<NeuralTrainingLabViewProps> = ({
             .then(() => getCheckpointMetadataFromIDB())
             .then(setCheckpointMeta)
             .catch(() => {});
+        } else if (ab && Date.now() - abLastSaveMsRef.current >= 60_000) {
+          // A/B-test: begge løpene lagres i sine egne nøkler hvert minutt (checkpoint_current røres ikke)
+          abLastSaveMsRef.current = Date.now();
+          ab.saveToIDB().catch(() => {});
         }
 
-        // Sikkerhetsstopp: stopp hvis ingen ny bot er laget innen valgt antall partier
+        // Sikkerhetsstopp: stopp hvis ingen ny bot er laget innen valgt antall partier.
+        // Av i A/B-test: der styres tiden av «Hvor lenge skal treningen gå?», og sikkerhetsstoppen teller ny bot i ett løp.
         const sessSafe = runSessionRef.current;
         if (
+          !ab &&
           sessSafe &&
           lab.totalTrainingGames - sessSafe.gamesAtLastNewBot >= sessSafe.safetyStopGames
         ) {
@@ -809,6 +928,15 @@ export const NeuralTrainingLabView: React.FC<NeuralTrainingLabViewProps> = ({
           if (timeUp) {
             cancelled = true;
             runSessionRef.current = null;
+            if (ab) {
+              finishAbRun(
+                `A/B-testen er ferdig: ${sessTime.timeUpText} gikk ut${
+                  timeUp === 'slept' ? ' · Tiden gikk ut mens maskinen sov' : ''
+                }. Begge løp er stoppet og lagret.`,
+                timeUp === 'slept' ? 'warning' : 'success'
+              );
+              return;
+            }
             const timeDoneText = `Treningen er ferdig: ${sessTime.timeUpText} gikk ut · ${countNewBotsText(
               sessTime.made.length
             )} · ${(lab.totalTrainingGames - sessTime.startGames).toLocaleString(
@@ -882,7 +1010,16 @@ export const NeuralTrainingLabView: React.FC<NeuralTrainingLabViewProps> = ({
       cancelled = true;
       clearTimeout(timerId);
     };
-  }, [status, gamesPerBatchFrame, paramDraft, stopDraft, persistStopState, showTemporaryToast]);
+  }, [
+    status,
+    gamesPerBatchFrame,
+    paramDraft,
+    stopDraft,
+    persistStopState,
+    showTemporaryToast,
+    finishAbRun,
+    refreshAbTournamentBots,
+  ]);
 
   const handleStartTraining = async () => {
     if (isRunning) return;
@@ -892,16 +1029,39 @@ export const NeuralTrainingLabView: React.FC<NeuralTrainingLabViewProps> = ({
       showTemporaryToast('Fant ingen D0-bot å trene fra.');
       return;
     }
+    const abMode = teacherChoice === 'ab';
+    if (abMode && !isTimedMode(durationCfg)) {
+      showTemporaryToast('A/B-test krever en tidsgrense under «Hvor lenge skal treningen gå?».');
+      return;
+    }
     // Sett kandidat og motstander først, hvis de er endret i konfigurasjonen
     if (
       startBot.id !== selectedCandidateSourceBotId ||
       opponentBot.id !== selectedFrozenOpponentBotId
     ) {
-      await handleConfigureCandidateAndFrozenFromBots(startBot.id, opponentBot.id);
+      await handleConfigureCandidateAndFrozenFromBots(startBot.id, opponentBot.id, {
+        persist: !abMode,
+      });
     }
 
     const lab = labRef.current;
     applyTrainerOptions(lab);
+    // A/B-test: begge løp starter fra samme startpunkt. Standardmodus berører ikke kontrolleren.
+    setAbFinalSummary(null);
+    abActiveRef.current = false;
+    if (abMode) {
+      const sharedStart = lab.serializeCheckpoint(30000);
+      const sharedExtras = lab.serializeRunExtras();
+      abSharedStartRef.current = { start: sharedStart, extras: sharedExtras };
+      const ctrl = new ABRunController(lab, { switchEveryMs: Math.max(1, abSwitchMinDraft) * 60000 });
+      ctrl.init(sharedStart, abRunOptions.A, abRunOptions.B);
+      abControllerRef.current = ctrl;
+      abActiveRef.current = true;
+      abLastSaveMsRef.current = Date.now();
+    } else {
+      abControllerRef.current = null;
+      abSharedStartRef.current = null;
+    }
     const nextParams = { ...paramDraft };
     const nextStop: RunStopConditions = {
       ...stopDraft,
@@ -969,6 +1129,13 @@ export const NeuralTrainingLabView: React.FC<NeuralTrainingLabViewProps> = ({
   };
 
   const handleStopTraining = () => {
+    if (abActiveRef.current && abControllerRef.current) {
+      finishAbRun(
+        'A/B-testen ble stoppet med «Stopp». Begge løp er lagret. Standardlagringen (checkpoint_current) er ikke endret.',
+        'info'
+      );
+      return;
+    }
     const sess = runSessionRef.current;
     const madeCount = sess ? sess.made.length : newBotsThisRun.length;
     runSessionRef.current = null;
@@ -1323,6 +1490,37 @@ export const NeuralTrainingLabView: React.FC<NeuralTrainingLabViewProps> = ({
   const effectiveOpponentBotId = trainOpponentBotId || effectiveStartBotId;
   const startBotObj = d0BotsNewestFirst.find((b) => b.id === effectiveStartBotId) || null;
   const opponentBotObj = d0BotsNewestFirst.find((b) => b.id === effectiveOpponentBotId) || null;
+  // Oppsummeringslinjen (kort 9). Generasjon etter tid viser minutter, og læremodus står i klartekst (som i 6×6).
+  const summaryGenerationText5 =
+    generationModeChoice === 'time'
+      ? `ny generasjon hver ${String(genMinutesDraft).replace('.', ',')} min${
+          teacherChoice === 'every_n' || (teacherChoice === 'ab' && abBChoice === 'every_n')
+            ? ` (lærergenerasjoner ${String(teacherGenMinutesDraft).replace('.', ',')} min)`
+            : ''
+        }`
+      : `ny bot ved ≥ ${Math.round(paramDraft.promotionWinRateThreshold * 100)} % av ${
+          paramDraft.decidedGamesPerBlock
+        } avgjorte partier`;
+  const summaryTeacherText5 =
+    teacherChoice === 'off'
+      ? ''
+      : teacherChoice === 'all'
+      ? ' · D1 som lærer i alle generasjoner'
+      : teacherChoice === 'every_n'
+      ? ` · D1 som lærer i hver ${trainerOptions.learning.teacherEveryN}. generasjon`
+      : ' · A/B-test: A som i dag mot B med D1-lærer';
+  // I A/B-test er sikkerhetsstoppen av (tiden styrer), så den står ikke i linjen
+  const summaryRuleText5 = `${summaryGenerationText5}${summaryTeacherText5}${
+    teacherChoice === 'ab'
+      ? ''
+      : ` · sikkerhetsstopp etter ${safetyStopGames.toLocaleString('nb-NO')} partier uten ny bot`
+  }`;
+  const summaryLine5 = `Trener videre fra ${displayBotTag(startBotObj?.mTag ?? '—')} mot ${displayBotTag(
+    opponentBotObj?.mTag ?? '—'
+  )} · D0 · ${summarizeRunGoal(durationCfg, targetNewBots)} · ${summaryRuleText5}`;
+  // A/B-panelet: live under treningen, og oppsummering etter stopp (til neste Start)
+  const abSummaryShown: ABRunSummary | null =
+    isRunning && abControllerRef.current ? abControllerRef.current.getSummary() : abFinalSummary;
   const showLiveBoard = trainViewMode === 'partiene' || boardMode === 'human_vs_model';
   const runMadeCount = newBotsThisRun.length;
   const runEndMs = runInfo ? (runInfo.endedAtMs ?? Date.now()) : 0;
@@ -1350,7 +1548,7 @@ export const NeuralTrainingLabView: React.FC<NeuralTrainingLabViewProps> = ({
   }, [highestRatedLabBot]);
 
   const handleConfigureCandidateAndFrozenFromBots = useCallback(
-    async (candBotId: string, oppBotId: string) => {
+    async (candBotId: string, oppBotId: string, opts?: { persist?: boolean }) => {
       const candBot =
         botsSortedByRatingDesc.find((b) => b.id === candBotId) || highestRatedLabBot;
       const oppBot =
@@ -1363,13 +1561,16 @@ export const NeuralTrainingLabView: React.FC<NeuralTrainingLabViewProps> = ({
       setSelectedCandidateSourceBotId(candBot.id);
       setSelectedFrozenOpponentBotId(oppBot.id);
 
-      try {
-        const ckpt = labRef.current.serializeCheckpoint(25000);
-        await saveAtomicCheckpointToIDB(ckpt);
-        const meta = await getCheckpointMetadataFromIDB();
-        setCheckpointMeta(meta);
-      } catch {
-        // ignore
+      // I A/B-test skrives ikke checkpoint_current (opp-setupen lagres bare som vanlig når persist er på)
+      if (opts?.persist !== false) {
+        try {
+          const ckpt = labRef.current.serializeCheckpoint(25000);
+          await saveAtomicCheckpointToIDB(ckpt);
+          const meta = await getCheckpointMetadataFromIDB();
+          setCheckpointMeta(meta);
+        } catch {
+          // ignore
+        }
       }
 
       setUiTick((t) => t + 1);
@@ -1958,7 +2159,10 @@ export const NeuralTrainingLabView: React.FC<NeuralTrainingLabViewProps> = ({
                 winRatePct={Math.round(paramDraft.promotionWinRateThreshold * 100)}
                 minutes={genMinutesDraft}
                 onMinutes={setGenMinutesDraft}
-                showTeacherMinutes={generationModeChoice === 'time' && teacherChoice === 'every_n'}
+                showTeacherMinutes={
+                  generationModeChoice === 'time' &&
+                  (teacherChoice === 'every_n' || (teacherChoice === 'ab' && abBChoice === 'every_n'))
+                }
                 teacherMinutes={teacherGenMinutesDraft}
                 onTeacherMinutes={setTeacherGenMinutesDraft}
               />
@@ -1975,6 +2179,11 @@ export const NeuralTrainingLabView: React.FC<NeuralTrainingLabViewProps> = ({
                 onFractionPct={setTeacherFractionPct}
                 weightPct={teacherWeightPct}
                 onWeightPct={setTeacherWeightPct}
+                showAbOption
+                abBChoice={abBChoice}
+                onAbBChoice={setAbBChoice}
+                abSwitchMin={abSwitchMinDraft}
+                onAbSwitchMin={setAbSwitchMinDraft}
               />
 
               {/* 9. Sikkerhetsstopp */}
@@ -2065,14 +2274,7 @@ export const NeuralTrainingLabView: React.FC<NeuralTrainingLabViewProps> = ({
             <div className="bg-slate-950/90 border border-white/10 rounded-xl p-3 flex flex-col lg:flex-row lg:items-center justify-between gap-3">
               <p className="text-xs font-mono text-slate-200 leading-relaxed">
                 <span className="text-emerald-300 font-bold">Oppsummering: </span>
-                {`Trener videre fra ${displayBotTag(startBotObj?.mTag ?? '—')} mot ${displayBotTag(opponentBotObj?.mTag ?? '—')} · D0 · ${summarizeRunGoal(
-                  durationCfg,
-                  targetNewBots
-                )} · ny bot ved ≥ ${Math.round(
-                  paramDraft.promotionWinRateThreshold * 100
-                )} % av ${paramDraft.decidedGamesPerBlock} avgjorte partier · sikkerhetsstopp etter ${safetyStopGames.toLocaleString(
-                  'nb-NO'
-                )} partier uten ny bot`}
+                {summaryLine5}
               </p>
               {isRunning ? (
                 <button
@@ -2096,6 +2298,62 @@ export const NeuralTrainingLabView: React.FC<NeuralTrainingLabViewProps> = ({
               )}
             </div>
           </div>
+
+          {/* A/B-test: kompakt panel med løp A og B side om side (plan 034, trinn 1) */}
+          {abSummaryShown && (
+            <div className="bg-[#111726]/95 border border-violet-400/40 rounded-xl p-4 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <h3 className="text-base font-bold text-white">A/B-test</h3>
+                <span className="text-xs font-mono text-slate-300">{isRunning ? 'kjører nå' : 'stoppet'}</span>
+              </div>
+              <div className="grid grid-cols-2 gap-3">
+                {(['A', 'B'] as const).map((s) => {
+                  const slot = abSummaryShown.slots[s];
+                  const aktiv = isRunning && slot.aktiv;
+                  return (
+                    <div
+                      key={s}
+                      className={`rounded-lg border p-3 space-y-1.5 text-xs font-mono ${
+                        aktiv ? 'border-emerald-400/60 bg-emerald-500/10' : 'border-white/10 bg-slate-950/60'
+                      }`}
+                    >
+                      <div className="font-bold text-white">
+                        Løp {s} {aktiv && <span className="text-emerald-300">●</span>}
+                      </div>
+                      <div className="text-slate-300">Metode: {slot.metode}</div>
+                      <div className="text-slate-300">Brukt tid: {formatRunDuration(slot.elapsedMs)}</div>
+                      <div className="text-slate-300">Partier: {slot.gamesPlayed.toLocaleString('nb-NO')}</div>
+                      <div className="text-slate-300">Nye generasjoner: {slot.generationsMade}</div>
+                      <div className="text-slate-300">
+                        Siste: {slot.lastRefId ? `${displayBotTag(slot.lastRefId)} (serie ${s})` : '—'}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+              {!isRunning && (
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <p className="text-xs font-mono text-slate-200 leading-relaxed">
+                    {`Siste A: ${
+                      abSummaryShown.slots.A.lastRefId ? displayBotTag(abSummaryShown.slots.A.lastRefId) : '—'
+                    } · Siste B: ${
+                      abSummaryShown.slots.B.lastRefId ? displayBotTag(abSummaryShown.slots.B.lastRefId) : '—'
+                    }`}
+                  </p>
+                  {onOpenDuel && (
+                    <button
+                      type="button"
+                      onClick={onOpenDuel}
+                      className="px-4 py-2.5 rounded-xl bg-violet-500/20 hover:bg-violet-500/30 border border-violet-400/40 text-violet-200 font-bold text-xs flex items-center gap-2 cursor-pointer"
+                    >
+                      <Swords className="w-4 h-4" />
+                      <span>Åpne Duell</span>
+                    </button>
+                  )}
+                </div>
+              )}
+            </div>
+          )}
 
           {/* Melding etter start, stopp, ferdig eller sikkerhetsstopp */}
           {runMessage && (
