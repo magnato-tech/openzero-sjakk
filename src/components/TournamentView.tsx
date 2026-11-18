@@ -69,6 +69,7 @@ import { soundEffects } from '../audio/soundFx';
 import { db } from '../firebase';
 import { doc, setDoc } from 'firebase/firestore';
 import { RatingRunPanel, RatingRunInfo } from './RatingRunPanel';
+import { MonradPanel } from './MonradPanel';
 import { displayBotName, displayBotTag } from '../neuralLab/botDisplayName';
 
 
@@ -267,7 +268,7 @@ export const TournamentView: React.FC<TournamentViewProps> = ({
   // Board format state: 5x5 (Gardner), 6x6 (Transfer test), or 8x8 (Standard Chess)
   const [boardFormat, setBoardFormat] = useState<TournamentBoardFormat>('5x5');
   // Modus på siden: vanlig turnering, eller karusell (ratingløp). Huskes ikke mellom økter.
-  const [tournamentMode, setTournamentMode] = useState<'normal' | 'karusell'>('normal');
+  const [tournamentMode, setTournamentMode] = useState<'normal' | 'karusell' | 'monrad'>('normal');
 
   // Partiet stoppes etter maks halvtrekk (5×5: 100, 6×6/8×8: 200) og regnes som remis.
   const maxPlies = defaultMaxPliesFor(boardFormat);
@@ -1440,9 +1441,31 @@ export const TournamentView: React.FC<TournamentViewProps> = ({
       >
         Karusell (ratingløp)
       </button>
+      <button
+        type="button"
+        onClick={() => setTournamentMode('monrad')}
+        disabled={isRunning}
+        title={isRunning ? 'Stopp turneringen først' : undefined}
+        className={`px-3.5 py-2 rounded-lg border text-xs font-bold transition-colors disabled:opacity-40 disabled:cursor-not-allowed ${
+          tournamentMode === 'monrad'
+            ? 'bg-amber-400/15 border-amber-400/40 text-amber-300'
+            : 'bg-slate-900 border-slate-700 text-slate-400 hover:text-slate-200'
+        }`}
+      >
+        Monrad (sveitsisk)
+      </button>
       <RatingRunInfo />
     </div>
   );
+
+  if (tournamentMode === 'monrad') {
+    return (
+      <div className="w-full max-w-7xl mx-auto flex flex-col gap-5 py-2 animate-in fade-in duration-200">
+        {modeToggle}
+        <MonradPanel labBots={labBots} />
+      </div>
+    );
+  }
 
   if (tournamentMode === 'karusell' || !activeWhiteBot || !activeBlackBot) {
     return (
