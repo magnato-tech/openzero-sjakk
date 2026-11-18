@@ -1,5 +1,8 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Play, Swords } from 'lucide-react';
+import { DuelConvergence } from './DuelConvergence';
+import { openingForGame, getOpenings5x5, OPENING_PLIES } from '../neuralLab/openings5x5';
+import { VarietyTracker, formatVarietyLines, type VarietySummary } from '../neuralLab/gameVariety';
 import { MlpValueNetwork } from '../neuralLab/mlpNetwork';
 import type { SerializedMlpWeights } from '../neuralLab/mlpNetwork';
 import { SeededRandom } from '../neuralLab/prng';
@@ -66,6 +69,8 @@ interface RunConfig {
   total: number;
   aInfo: DuelBotLabel;
   bInfo: DuelBotLabel;
+  /** 'varied' = åpninger fra listen over alle ulike stillinger etter 4 halvtrekk (bare 5×5) */
+  openings: 'same' | 'varied';
 }
 
 /** Partiet som vises trekk for trekk akkurat nå (kun «Se partiene») */
@@ -303,6 +308,8 @@ export const DuelView: React.FC<DuelViewProps> = ({ labBots, labBotsLoaded, user
   // Kjøring
   const [running, setRunning] = useState<boolean>(false);
   const [games, setGames] = useState<GameRec[]>([]);
+  const [openingMode, setOpeningMode] = useState<'same' | 'varied'>('same');
+  const [variety, setVariety] = useState<VarietySummary | null>(null);
   const [runConfig, setRunConfig] = useState<RunConfig | null>(null);
   const [startedAt, setStartedAt] = useState<number>(0);
   const [endedAt, setEndedAt] = useState<number | null>(null);
@@ -372,6 +379,8 @@ export const DuelView: React.FC<DuelViewProps> = ({ labBots, labBotsLoaded, user
 
   const maxPliesForBoard = defaultMaxPliesFor(board);
   const canStart = !running && !!aP && !!bP && participants.length > 0;
+  // Varierte åpninger finnes bare for 5×5. Hvert par av partier (A hvit, A svart) bruker samme åpning.
+  const variedOpenings = openingMode === 'varied' && board === '5x5';
 
   // Antall partier som vises trekk for trekk (tallfeltet, eller alle)
   const visCount = Number.isFinite(visCountInput)
@@ -398,7 +407,10 @@ export const DuelView: React.FC<DuelViewProps> = ({ labBots, labBotsLoaded, user
       total,
       aInfo: botInfo(aP, aD),
       bInfo: botInfo(bP, bD),
+      openings: variedOpenings ? 'varied' : 'same',
     };
+    const tracker = new VarietyTracker();
+    setVariety(null);
     stopRef.current = false;
     skipRef.current = false;
     pausedRef.current = false;
@@ -432,7 +444,23 @@ export const DuelView: React.FC<DuelViewProps> = ({ labBots, labBotsLoaded, user
         tieBreakNoise: TIE_BREAK_NOISE,
         maxPlies: maxPliesForBoard,
         recordMoves,
+        ...(variedOpenings
+          ? (() => {
+              const op = openingForGame(i);
+              return { startState: op.state, startPlies: op.uci.length };
+            })()
+          : {}),
       };
+    };
+    // Registrerer et ferdig parti i variasjonsmålingen (åpningstrekkene regnes med)
+    const trackGame = (i: number, aWhite: boolean, moves: { uci: string; boardSnapshot?: number[] }[]) => {
+      const op = variedOpenings ? openingForGame(i) : null;
+      const opening = op ? op.uci.map((u, k) => ({ uci: u, boardSnapshot: op.plyBoards[k] })) : [];
+      tracker.add({
+        whiteBotId: aWhite ? 'A' : 'B',
+        blackBotId: aWhite ? 'B' : 'A',
+        moves: [...opening, ...moves],
+      });
     };
 
     // Pause: venter til Fortsett, Neste parti eller Stopp
@@ -464,8 +492,25 @@ export const DuelView: React.FC<DuelViewProps> = ({ labBots, labBotsLoaded, user
     const playVisualGame = async (i: number): Promise<GameRec | null> => {
       const aWhite = i % 2 === 0;
       skipRef.current = false;
-      const gen = playGameSteps(gameOpts(i, false));
-      setLive({ gameNo: i + 1, aWhite, current: null, moves: [], endNote: null });
+      const gen = playGameSteps(gameOpts(i, true));
+      const vop = variedOpenings ? openingForGame(i) : null;
+      setLive({
+        gameNo: i + 1,
+        aWhite,
+        current: vop
+          ? {
+              ply: vop.uci.length,
+              moverTurn: vop.movers[vop.movers.length - 1],
+              uci: vop.uci[vop.uci.length - 1],
+              from: vop.lastFrom,
+              to: vop.lastTo,
+              boardSnapshot: vop.board,
+              dim: 5,
+            }
+          : null,
+        moves: vop ? vop.uci.map((u, k) => ({ uci: u, moverTurn: vop.movers[k] })) : [],
+        endNote: null,
+      });
       let step = gen.next();
       while (!step.done) {
         await waitWhilePaused();
@@ -485,6 +530,7 @@ export const DuelView: React.FC<DuelViewProps> = ({ labBots, labBotsLoaded, user
         step = gen.next();
       }
       const res = step.value;
+      trackGame(i, aWhite, res.moves);
       const rec: GameRec = {
         aWhite,
         result: res.result,
@@ -509,6 +555,7 @@ export const DuelView: React.FC<DuelViewProps> = ({ labBots, labBotsLoaded, user
           const rec = await playVisualGame(i);
           if (!rec) break;
           setGames((prev) => [...prev, rec]);
+          setVariety(tracker.summary());
           i++;
           if (i >= visualN) setVisualPlaying(false);
           continue;
@@ -517,7 +564,8 @@ export const DuelView: React.FC<DuelViewProps> = ({ labBots, labBotsLoaded, user
         const batchStart = performance.now();
         while (i < total && !stopRef.current && performance.now() - batchStart < BATCH_MS) {
           const aWhite = i % 2 === 0;
-          const res = playOneGame(gameOpts(i, false));
+          const res = playOneGame(gameOpts(i, true));
+          trackGame(i, aWhite, res.moves);
           batch.push({
             aWhite,
             result: res.result,
@@ -529,6 +577,7 @@ export const DuelView: React.FC<DuelViewProps> = ({ labBots, labBotsLoaded, user
         }
         if (batch.length > 0) {
           setGames((prev) => [...prev, ...batch]);
+          setVariety(tracker.summary());
         }
         await new Promise<void>((resolve) => setTimeout(resolve, 0));
       }
@@ -575,6 +624,7 @@ export const DuelView: React.FC<DuelViewProps> = ({ labBots, labBotsLoaded, user
   );
 
   const estimate = useMemo(() => ratingEstimate(games), [games]);
+  const gameScores = useMemo(() => games.map((g) => g.aScore as number), [games]);
 
   const endCounts = useMemo(() => {
     const counts: Record<GameEndKind, number> = {
@@ -773,6 +823,29 @@ export const DuelView: React.FC<DuelViewProps> = ({ labBots, labBotsLoaded, user
         </div>
 
         <div className="space-y-2">
+          <div className="text-xs text-slate-400 font-semibold">Åpninger</div>
+          <div className="flex flex-wrap gap-2">
+            <Pill active={openingMode === 'same'} disabled={running} onClick={() => setOpeningMode('same')}>
+              Samme start
+            </Pill>
+            <Pill
+              active={openingMode === 'varied'}
+              disabled={running || board !== '5x5'}
+              onClick={() => setOpeningMode('varied')}
+            >
+              Varierte åpninger
+            </Pill>
+          </div>
+          <p className="text-xs text-slate-500 font-mono">
+            {board !== '5x5'
+              ? 'Varierte åpninger finnes bare for 5×5.'
+              : openingMode === 'varied'
+              ? `Alle ${getOpenings5x5(OPENING_PLIES).length.toLocaleString('nb-NO')} ulike stillinger etter ${OPENING_PLIES} halvtrekk, i fast rekkefølge. Hver åpning spilles to ganger med byttede farger.`
+              : 'Alle partier starter fra standardoppstillingen.'}
+          </p>
+        </div>
+
+        <div className="space-y-2">
           <div className="text-xs text-slate-400 font-semibold">Visning</div>
           <div className="flex flex-wrap gap-2">
             <Pill active={viewMode === 'raskt'} disabled={running} onClick={() => setViewMode('raskt')}>
@@ -891,7 +964,7 @@ export const DuelView: React.FC<DuelViewProps> = ({ labBots, labBotsLoaded, user
           <>
             <div className="space-y-1">
               <div className="text-base font-semibold text-white">
-                {`${runConfig.aLabel}-D${runConfig.aDepth} mot ${runConfig.bLabel}-D${runConfig.bDepth} · ${runConfig.board} · ${runConfig.total} partier · maks ${runConfig.maxPlies} halvtrekk`}
+                {`${runConfig.aLabel}-D${runConfig.aDepth} mot ${runConfig.bLabel}-D${runConfig.bDepth} · ${runConfig.board} · ${runConfig.total} partier · maks ${runConfig.maxPlies} halvtrekk${runConfig.openings === 'varied' ? ' · varierte åpninger' : ''}`}
               </div>
               <div className="flex flex-wrap gap-x-4 gap-y-1 text-xs font-mono text-slate-400">
                 <span>
@@ -1018,6 +1091,25 @@ export const DuelView: React.FC<DuelViewProps> = ({ labBots, labBotsLoaded, user
                 Ratingforskjellen er et anslag fra denne duellen og endrer ikke rating i tabellene.
               </p>
             </div>
+
+            {variety && (
+              <div className="rounded-xl bg-slate-950/60 border border-slate-800 p-3 space-y-1">
+                <div className="text-[11px] uppercase tracking-wider text-slate-400 font-semibold">
+                  Variasjon ({runConfig.openings === 'varied' ? 'varierte åpninger' : 'samme start'})
+                </div>
+                {formatVarietyLines(variety).map((line) => (
+                  <p key={line} className="text-xs font-mono text-slate-300">
+                    {line}
+                  </p>
+                ))}
+              </div>
+            )}
+
+            <DuelConvergence
+              scores={gameScores}
+              aName={`${runConfig.aLabel}-D${runConfig.aDepth}`}
+              bName={`${runConfig.bLabel}-D${runConfig.bDepth}`}
+            />
 
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
               <div className="rounded-xl bg-slate-950/60 border border-slate-800 p-3 space-y-1.5">

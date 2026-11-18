@@ -2,6 +2,7 @@ import { Chess } from 'chess.js';
 import {
   createInitial5x5State,
   formatMove5x5,
+  type FiveByFiveState,
 } from './fiveByFiveEngine';
 import { MlpValueNetwork } from './mlpNetwork';
 import { SeededRandom } from './prng';
@@ -38,7 +39,7 @@ export interface TournamentMove5x5 {
 
 /** Maks antall halvtrekk (plies) per brett før partiet stoppes og regnes som remis. */
 export const MAX_GAME_PLIES_BY_BOARD: Record<GameBoardFormat, number> = {
-  '5x5': 100,
+  '5x5': 200, // økt fra 100 (18.11.2026): 100 stoppet 35–46 % av partiene mot en svak bot og presset ratingforskjellen sammen
   '6x6': 150,
   '8x8': 200,
 };
@@ -67,6 +68,10 @@ export interface PlayGameOptions {
   tieBreakNoise: number;
   maxPlies: number;
   recordMoves?: boolean;
+  /** Bare 5×5: start fra denne stillingen i stedet for standardoppstillingen (Duell «Varierte åpninger»). */
+  startState?: FiveByFiveState;
+  /** Antall halvtrekk som allerede er spilt i startState. Teller med i maxPlies og i ply-nummereringen. */
+  startPlies?: number;
 }
 
 export interface PlayGameResult {
@@ -171,7 +176,7 @@ export function* playGameSteps(o: PlayGameOptions): Generator<PlyInfo, PlayGameR
   }
   const recordMoves = o.recordMoves !== false;
   const moves: TournamentMove5x5[] = [];
-  let plies = 0;
+  let plies = o.board === '5x5' && o.startState ? (o.startPlies ?? 0) : 0;
   let lastCandidates: { uci: string; score: number; isTerminal: boolean }[] = [];
 
   let terminal = false;
@@ -296,7 +301,7 @@ export function* playGameSteps(o: PlayGameOptions): Generator<PlyInfo, PlayGameR
       reason = termReason || 'Remis';
     }
   } else {
-    let state = createInitial5x5State();
+    let state = o.startState ?? createInitial5x5State();
     while (!state.isTerminal && plies < o.maxPlies) {
       const moverTurn = state.turn;
       const activeNet = moverTurn === 1 ? o.whiteNet : o.blackNet;
