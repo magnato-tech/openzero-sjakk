@@ -5,10 +5,10 @@ import { prefix5M } from './botDisplayName';
 
 export type BotBoard = '5x5' | '6x6' | '8x8';
 export type BotBrainFormat = '5x5' | '6x6' | '8x8';
-export type BrainFilterTag = '5M' | '6M' | '8M' | 'Mine';
+export type BrainFilterTag = '5M' | '6M' | '8M' | 'Mine' | 'T2';
 export type DepthFilter = 0 | 1;
 
-export const BRAIN_FILTER_TAGS: BrainFilterTag[] = ['5M', '6M', '8M', 'Mine'];
+export const BRAIN_FILTER_TAGS: BrainFilterTag[] = ['5M', '6M', '8M', 'Mine', 'T2'];
 
 /** Minimum av feltene en bot-rad må ha for å kunne filtreres og sorteres. */
 export interface BotListRow {
@@ -45,8 +45,15 @@ export function sortParticipants<T>(list: T[], getName: (item: T) => string): T[
   });
 }
 
-/** Hjernetagg for filteret: barnebotter er «Mine», ellers brettet hjernen er laget for. */
-export function brainTagOf(p: Pick<BotListRow, 'isKids' | 'brainFormat'>): BrainFilterTag {
+/** Test 2-bot (6M…T2, natt-løpet 19.11.2026): navnet, uten «-D0» og tekst etter « · », slutter på T2. */
+export function isTest2Row(p: Pick<BotListRow, 'label'>): boolean {
+  return /^6M\d+T2$/.test(sortKeyForParticipant(p.label));
+}
+
+/** Hjernetagg for filteret: barnebotter er «Mine», ellers brettet hjernen er laget for. T2 er et eget tillegg. */
+export function brainTagOf(
+  p: Pick<BotListRow, 'isKids' | 'brainFormat'>
+): Exclude<BrainFilterTag, 'T2'> {
   if (p.isKids) return 'Mine';
   if (p.brainFormat === '6x6') return '6M';
   if (p.brainFormat === '8x8') return '8M';
@@ -88,12 +95,15 @@ export function filterByDepth<T extends BotListRow>(list: T[], depth: DepthFilte
 /** Tom liste = alle. Flere valgte hjernetagger betyr «eller». */
 export function filterByBrain<T extends BotListRow>(list: T[], selected: Set<string>): T[] {
   if (selected.size === 0) return list;
-  return list.filter((p) => selected.has(brainTagOf(p)));
+  return list.filter((p) => selected.has(brainTagOf(p)) || (selected.has('T2') && isTest2Row(p)));
 }
 
 export function countByBrain(list: BotListRow[]): Record<BrainFilterTag, number> {
-  const counts: Record<BrainFilterTag, number> = { '5M': 0, '6M': 0, '8M': 0, Mine: 0 };
-  for (const p of list) counts[brainTagOf(p)]++;
+  const counts: Record<BrainFilterTag, number> = { '5M': 0, '6M': 0, '8M': 0, Mine: 0, T2: 0 };
+  for (const p of list) {
+    counts[brainTagOf(p)]++;
+    if (isTest2Row(p)) counts.T2++;
+  }
   return counts;
 }
 

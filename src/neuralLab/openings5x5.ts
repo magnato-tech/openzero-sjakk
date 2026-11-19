@@ -33,9 +33,34 @@ function positionKey(s: State5x5): string {
 
 let cache: Map<number, Opening5x5[]> | null = null;
 
+/** Fast blanding (19.11.2026): bredde-først-rekkefølgen grupperer åpningene etter første trekk (de første 400 partiene startet alle med 1. Na3),
+ *  så delmengder av listen ga skjeve anslag. En fast permutasjon gjør at hver forstavelse av listen er et representativt utvalg,
+ *  mens en full runde fortsatt gir alle åpninger samme vekt. */
+export const OPENING_SHUFFLE_SEED = 20261119;
+
+function mulberry32(seed: number): () => number {
+  let a = seed >>> 0;
+  return () => {
+    a = (a + 0x6d2b79f5) >>> 0;
+    let t = a;
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+function shuffleInPlace<T>(arr: T[], seed: number): T[] {
+  const rnd = mulberry32(seed + arr.length);
+  for (let i = arr.length - 1; i > 0; i--) {
+    const j = Math.floor(rnd() * (i + 1));
+    [arr[i], arr[j]] = [arr[j], arr[i]];
+  }
+  return arr;
+}
+
 /**
- * Alle ulike stillinger etter `plies` halvtrekk. Rekkefølgen er fast (bredde først, i motorens trekkrekkefølge;
- * første sekvens som når en stilling beholdes). Stillinger som allerede er avgjort tas ikke med.
+ * Alle ulike stillinger etter `plies` halvtrekk. Rekkefølgen er fast og blandet med et fast frø (først bredde først,
+ * første sekvens som når en stilling beholdes, så en deterministisk permutasjon). Stillinger som allerede er avgjort tas ikke med.
  */
 export function getOpenings5x5(plies: number = OPENING_PLIES): Opening5x5[] {
   if (!cache) cache = new Map();
@@ -68,7 +93,7 @@ export function getOpenings5x5(plies: number = OPENING_PLIES): Opening5x5[] {
     }
     level = next;
   }
-  const result = level.filter((o) => !o.state.isTerminal);
+  const result = shuffleInPlace(level.filter((o) => !o.state.isTerminal), OPENING_SHUFFLE_SEED);
   cache.set(plies, result);
   return result;
 }

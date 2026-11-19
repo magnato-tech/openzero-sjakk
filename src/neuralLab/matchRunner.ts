@@ -11,6 +11,7 @@ import { selectMoveWith5x5Transfer8x8WithDepth, Move8x8Selection } from './depth
 import {
   createInitial6x6State,
   selectMoveWith5x5Transfer6x6,
+  type State6x6,
 } from './multiBoardTransferEngine';
 import { INPUT_DIM_6X6, selectMoveNative6x6 } from './sixBySixBrain';
 import {
@@ -70,7 +71,11 @@ export interface PlayGameOptions {
   recordMoves?: boolean;
   /** Bare 5×5: start fra denne stillingen i stedet for standardoppstillingen (Duell «Varierte åpninger»). */
   startState?: FiveByFiveState;
-  /** Antall halvtrekk som allerede er spilt i startState. Teller med i maxPlies og i ply-nummereringen. */
+  /** Bare 6×6: start fra denne stillingen (openings6x6.ts). */
+  startState6x6?: State6x6;
+  /** Bare 8×8: UCI-trekk som spilles fra standardstillingen før partiet (openings8x8.ts). */
+  startMoves8x8?: string[];
+  /** Antall halvtrekk som allerede er spilt i startState (eller startMoves8x8). Teller med i maxPlies og i ply-nummereringen. */
   startPlies?: number;
 }
 
@@ -176,7 +181,9 @@ export function* playGameSteps(o: PlayGameOptions): Generator<PlyInfo, PlayGameR
   }
   const recordMoves = o.recordMoves !== false;
   const moves: TournamentMove5x5[] = [];
-  let plies = o.board === '5x5' && o.startState ? (o.startPlies ?? 0) : 0;
+  let plies =
+    (o.board === '5x5' && o.startState) || (o.board === '6x6' && o.startState6x6) ? (o.startPlies ?? 0) : 0;
+  if (o.board === '8x8' && o.startMoves8x8) plies = o.startPlies ?? o.startMoves8x8.length;
   let lastCandidates: { uci: string; score: number; isTerminal: boolean }[] = [];
 
   let terminal = false;
@@ -185,7 +192,7 @@ export function* playGameSteps(o: PlayGameOptions): Generator<PlyInfo, PlayGameR
   let reason = 'Remis';
 
   if (o.board === '6x6') {
-    let state6 = createInitial6x6State();
+    let state6 = o.startState6x6 ?? createInitial6x6State();
     while (!state6.isTerminal && plies < o.maxPlies) {
       const moverTurn = state6.turn;
       const activeNet = moverTurn === 1 ? o.whiteNet : o.blackNet;
@@ -236,6 +243,15 @@ export function* playGameSteps(o: PlayGameOptions): Generator<PlyInfo, PlayGameR
     const chess = new Chess();
     // Repetisjonsmappen for 8×8-hjerner (842 inntak). Startstillingen teller som én forekomst.
     const repetitionCounts = new Map<string, number>([[positionKey8x8(chess), 1]]);
+    // Åpningstrekkene (startMoves8x8) spilles først, og hver stilling de gir teller i repetisjonsmappen.
+    for (const uci of o.startMoves8x8 ?? []) {
+      const from = uci.slice(0, 2);
+      const to = uci.slice(2, 4);
+      const promotion = uci.length > 4 ? uci[4] : undefined;
+      chess.move(promotion ? { from, to, promotion } : { from, to });
+      const key = positionKey8x8(chess);
+      repetitionCounts.set(key, (repetitionCounts.get(key) || 0) + 1);
+    }
     let isTerm = false;
     let termWinner: 1 | -1 | 0 | null = null;
     let termReason: string | null = null;

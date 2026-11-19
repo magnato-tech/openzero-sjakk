@@ -44,9 +44,16 @@ interface BotFilter {
   depth: DepthTag[];
   status: StatusFilter[];
   showUnplayable: boolean;
+  /** Bare Test 2-botter (6M…T2, laget i natt-løpet 19.11.2026). */
+  t2: boolean;
 }
 
-const FILTER_EMPTY: BotFilter = { brain: [], depth: [], status: [], showUnplayable: false };
+const FILTER_EMPTY: BotFilter = { brain: [], depth: [], status: [], showUnplayable: false, t2: false };
+
+/** True for Test 2-botter: mTag slutter på T2 (f.eks. 6M696T2). */
+function isTest2Bot(bot: { mTag: string }): boolean {
+  return /^6M\d+T2$/.test(bot.mTag);
+}
 
 /** Leser lagret filtervalg. Tåler manglende localStorage og ugyldig innhold. Søketekst lagres ikke. */
 function readFilter(): BotFilter {
@@ -63,6 +70,7 @@ function readFilter(): BotFilter {
       depth: pick(parsed.depth, DEPTH_TAGS),
       status: pick(parsed.status, STATUS_FILTERS),
       showUnplayable: parsed.showUnplayable === true,
+      t2: parsed.t2 === true,
     };
   } catch {
     return FILTER_EMPTY;
@@ -151,8 +159,9 @@ export const TournamentBotTable: React.FC<TournamentBotTableProps> = ({
   const [filter, setFilter] = useState<BotFilter>(readFilter);
   const [search, setSearch] = useState('');
   const [sort, setSort] = useState<{ key: SortKey; dir: SortDir }>({ key: 'rating', dir: 'desc' });
-  const [topN, setTopN] = useState(8);
-  const [evenN, setEvenN] = useState(8);
+  // Antall deltakere som Topp N og Jevnt utvalg bruker. Tom tekst mens brukeren skriver.
+  const [countText, setCountText] = useState('8');
+  const participantCount = Number(countText);
   const [notice, setNotice] = useState<string | null>(null);
 
   // Lagre filtervalget, slik at det huskes neste gang siden åpnes. Feil ved lagring ignoreres.
@@ -239,8 +248,12 @@ export const TournamentBotTable: React.FC<TournamentBotTableProps> = ({
   }, [candidateRows, sort, boardFormat, selectedSet]);
 
   const matchesFilter = (bot: ExtendedTournamentParticipant): boolean => {
-    if (filter.brain.length > 0 && !filter.brain.includes(brainTagOf(bot))) return false;
-    if (filter.depth.length > 0 && !filter.depth.includes(depthTagOf(bot))) return false;
+    // Barnebottene (tilfeldige trekk på alle brett) er alltid med, uansett kategori og dybde
+    if (!bot.isUserBot) {
+      if (filter.brain.length > 0 && !filter.brain.includes(brainTagOf(bot))) return false;
+      if (filter.depth.length > 0 && !filter.depth.includes(depthTagOf(bot))) return false;
+      if (filter.t2 && !isTest2Bot(bot)) return false;
+    }
     if (filter.status.length > 0) {
       const status: StatusFilter = selectedSet.has(bot.id) ? 'selected' : 'unselected';
       if (!filter.status.includes(status)) return false;
@@ -255,8 +268,12 @@ export const TournamentBotTable: React.FC<TournamentBotTableProps> = ({
 
   const visibleRows = sortedRows.filter((b) => matchesFilter(b));
   const visiblePlayable = visibleRows.filter((b) => isPlayableInFormat(b));
+  // Barnebottene legges alltid til utvalget, i tillegg til de N fra kategorien. Totalt høyst MAX_TOURNAMENT_BOTS.
+  const kidIds = allAvailableBots.filter((b) => b.isUserBot && isPlayableInFormat(b)).map((b) => b.id);
+  const maxOthers = Math.max(MIN_TOURNAMENT_BOTS, MAX_TOURNAMENT_BOTS - kidIds.length);
+  const othersVisible = visiblePlayable.filter((b) => !b.isUserBot);
 
-  const filterActive = filter.brain.length > 0 || filter.depth.length > 0 || filter.status.length > 0 || search.trim() !== '';
+  const filterActive = filter.brain.length > 0 || filter.depth.length > 0 || filter.status.length > 0 || filter.t2 || search.trim() !== '';
 
   // Oversikt over utvalget (alltid synlig, uavhengig av filter)
   const selectedBrainCounts: Record<TableBrainTag, number> = { '5M': 0, '6M': 0, '8M': 0, Mine: 0 };
@@ -367,16 +384,16 @@ export const TournamentBotTable: React.FC<TournamentBotTableProps> = ({
   };
 
   const removeAllVisible = () => {
-    const visibleIds = new Set(visibleRows.map((b) => b.id));
+    const visibleIds = new Set(visibleRows.filter((b) => !b.isUserBot).map((b) => b.id));
     commitSelection(
       selectedIds.filter((id) => !visibleIds.has(id)),
       selectedIds
     );
   };
 
-  const selectTopN = () => {
-    const count = clampCount(topN);
-    const ranked = [...visiblePlayable].sort((a, b) => {
+  /** De viste, spillbare botene med høyest rating først. Umålte havner nederst (høyest versjon først). */
+  const rankedVisible = () =>
+    [...othersVisible].sort((a, b) => {
       const ra = ratingOf(a, boardFormat);
       const rb = ratingOf(b, boardFormat);
       if (ra === null || rb === null) {
@@ -385,16 +402,37 @@ export const TournamentBotTable: React.FC<TournamentBotTableProps> = ({
       }
       return rb - ra || b.generationIndex - a.generationIndex;
     });
+
+  const selectTopN = () => {
+    const count = Math.min(clampCount(participantCount), maxOthers);
     commitSelection(
-      ranked.slice(0, count).map((b) => b.id),
+      [
+        ...rankedVisible()
+          .slice(0, count)
+          .map((b) => b.id),
+        ...kidIds,
+      ],
+      selectedIds
+    );
+  };
+
+  /** Alle i kategorien (erstatter valget). Er de flere enn maks, tas de med høyest rating. */
+  const selectAllInCategory = () => {
+    commitSelection(
+      [
+        ...rankedVisible()
+          .slice(0, maxOthers)
+          .map((b) => b.id),
+        ...kidIds,
+      ],
       selectedIds
     );
   };
 
   const selectEvenSpread = () => {
-    const count = clampCount(evenN);
+    const count = Math.min(clampCount(participantCount), maxOthers);
     // Svakest først: umålte, deretter stigende rating
-    const pool = [...visiblePlayable].sort((a, b) => {
+    const pool = [...othersVisible].sort((a, b) => {
       const ra = ratingOf(a, boardFormat);
       const rb = ratingOf(b, boardFormat);
       if (ra === null || rb === null) {
@@ -414,7 +452,7 @@ export const TournamentBotTable: React.FC<TournamentBotTableProps> = ({
       const idx = k === 1 ? 0 : Math.round((i * (len - 1)) / (k - 1));
       ids.push(pool[idx].id);
     }
-    commitSelection(ids, selectedIds);
+    commitSelection([...ids, ...kidIds], selectedIds);
   };
 
   const sortArrow = (key: SortKey) =>
@@ -453,74 +491,39 @@ export const TournamentBotTable: React.FC<TournamentBotTableProps> = ({
         </div>
       ))}
 
-      {/* Utvalg på en gang: virker på de viste botene */}
+      {/* Trinn 1: antall deltakere */}
       <div className="flex flex-wrap items-center gap-1.5">
-        <button
-          type="button"
-          onClick={selectAllVisible}
-          disabled={visiblePlayable.length === 0}
-          className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 text-xs font-semibold cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
-        >
-          Velg alle viste
-        </button>
-        <button
-          type="button"
-          onClick={removeAllVisible}
-          disabled={visibleRows.length === 0}
-          className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 text-xs font-semibold cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
-        >
-          Fjern alle viste
-        </button>
-        <span className="flex items-center gap-1 text-xs text-slate-400 ml-1">
-          Topp
-          <input
-            type="number"
-            min={MIN_TOURNAMENT_BOTS}
-            max={MAX_TOURNAMENT_BOTS}
-            value={topN}
-            onChange={(e) => setTopN(Number(e.target.value))}
-            className="w-14 px-1.5 py-0.5 rounded-md bg-slate-950 border border-slate-700 text-slate-200 font-mono text-xs"
-          />
+        <span className="text-xs font-bold text-white mr-1">1. Antall</span>
+        <input
+          type="number"
+          min={MIN_TOURNAMENT_BOTS}
+          max={MAX_TOURNAMENT_BOTS}
+          value={countText}
+          onChange={(e) => setCountText(e.target.value)}
+          aria-label="Antall deltakere"
+          className="w-16 px-1.5 py-0.5 rounded-md bg-slate-950 border border-slate-700 text-slate-200 font-mono text-xs"
+        />
+        {[16, 8].map((q) => (
+          <button
+            key={q}
+            type="button"
+            onClick={() => setCountText(String(q))}
+            className={countCls(participantCount === q)}
+          >
+            {q}
+          </button>
+        ))}
+        <span className="text-[11px] text-slate-500 ml-1">
+          ({MIN_TOURNAMENT_BOTS}–{MAX_TOURNAMENT_BOTS}). Du kan også klikke på botene i tabellen en og en.
         </span>
-        <button
-          type="button"
-          onClick={selectTopN}
-          disabled={visiblePlayable.length === 0}
-          className="px-2.5 py-1 rounded-lg bg-emerald-500/20 hover:bg-emerald-500/30 border border-emerald-400/40 text-emerald-200 text-xs font-semibold cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
-        >
-          Velg topp N
-        </button>
-        <span className="flex items-center gap-1 text-xs text-slate-400 ml-1">
-          Jevnt utvalg
-          <input
-            type="number"
-            min={MIN_TOURNAMENT_BOTS}
-            max={MAX_TOURNAMENT_BOTS}
-            value={evenN}
-            onChange={(e) => setEvenN(Number(e.target.value))}
-            className="w-14 px-1.5 py-0.5 rounded-md bg-slate-950 border border-slate-700 text-slate-200 font-mono text-xs"
-          />
-        </span>
-        <button
-          type="button"
-          onClick={selectEvenSpread}
-          disabled={visiblePlayable.length === 0}
-          className="px-2.5 py-1 rounded-lg bg-sky-500/20 hover:bg-sky-500/30 border border-sky-400/40 text-sky-200 text-xs font-semibold cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
-        >
-          Velg jevnt utvalg
-        </button>
       </div>
-      <p className="text-[11px] text-slate-500 -mt-1">
-        «Topp N» og «Jevnt utvalg» erstatter valget med de viste botene. «Velg alle» og «Fjern alle» legger til eller
-        fjerner de viste.
-      </p>
       {notice && (
         <p className="text-xs text-amber-300">{notice}</p>
       )}
 
       {/* Filterlinje */}
       <div className="flex flex-wrap items-center gap-1 bg-slate-950 p-1 rounded-xl border border-slate-800 self-start">
-        <span className="text-[11px] text-slate-400 px-1.5">Hjerne:</span>
+        <span className="text-[11px] text-slate-400 px-1.5">2. Kategori:</span>
         {TABLE_BRAIN_TAGS.map((tag) => {
           const active = filter.brain.includes(tag);
           return (
@@ -552,6 +555,16 @@ export const TournamentBotTable: React.FC<TournamentBotTableProps> = ({
           );
         })}
         <span className="w-px h-4 bg-slate-700 mx-1" aria-hidden="true" />
+        <button
+          type="button"
+          aria-pressed={filter.t2}
+          title="Bare de 16 botene fra natt-løpet 19.11.2026 (6M…T2)"
+          onClick={() => setFilter((f) => ({ ...f, t2: !f.t2 }))}
+          className={countCls(filter.t2)}
+        >
+          Test 2 ({playableBots.filter(isTest2Bot).length})
+        </button>
+        <span className="w-px h-4 bg-slate-700 mx-1" aria-hidden="true" />
         <span className="text-[11px] text-slate-400 px-1.5">Status:</span>
         {(
           [
@@ -582,6 +595,47 @@ export const TournamentBotTable: React.FC<TournamentBotTableProps> = ({
           </button>
         )}
       </div>
+      {/* Trinn 3: utvalg i kategorien */}
+      <div className="flex flex-wrap items-center gap-1.5">
+        <span className="text-xs font-bold text-white mr-1">3. Utvalg</span>
+        <button
+          type="button"
+          onClick={selectTopN}
+          disabled={othersVisible.length === 0}
+          className="px-2.5 py-1 rounded-lg border text-xs font-semibold cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed bg-emerald-500/20 hover:bg-emerald-500/30 border-emerald-400/40 text-emerald-200"
+        >
+          Topp N
+        </button>
+        <button
+          type="button"
+          onClick={selectEvenSpread}
+          disabled={othersVisible.length === 0}
+          className="px-2.5 py-1 rounded-lg border text-xs font-semibold cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed bg-sky-500/20 hover:bg-sky-500/30 border-sky-400/40 text-sky-200"
+        >
+          Jevnt utvalg
+        </button>
+        <button
+          type="button"
+          onClick={selectAllInCategory}
+          disabled={othersVisible.length === 0}
+          className="px-2.5 py-1 rounded-lg border text-xs font-semibold cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed bg-slate-800 hover:bg-slate-700 border-slate-700 text-slate-200"
+        >
+          Alle
+        </button>
+        <button
+          type="button"
+          onClick={removeAllVisible}
+          disabled={visibleRows.length === 0}
+          className="px-2.5 py-1 rounded-lg border text-xs font-semibold cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed bg-slate-800 hover:bg-slate-700 border-slate-700 text-slate-200 ml-2"
+        >
+          Fjern alle viste
+        </button>
+      </div>
+      <p className="text-[11px] text-slate-500 -mt-1">
+        Topp N, Jevnt utvalg og Alle erstatter valget med botene i kategorien. Barnebottene ({kidIds.length}, tilfeldige
+        trekk på alle brett) er alltid med i tillegg, og totalt kan høyst {MAX_TOURNAMENT_BOTS} være med. «Fjern alle viste»
+        fjerner ikke barnebottene.
+      </p>
       <div className="flex flex-wrap items-center gap-3">
         <input
           type="search"

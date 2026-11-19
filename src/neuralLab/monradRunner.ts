@@ -1,21 +1,30 @@
 /**
- * Kjøremotor for Monrad-turneringen (sveitsisk system) mellom 5×5-botter. Ingen React her.
+ * Kjøremotor for Monrad-turneringen (sveitsisk system) mellom botene på ett brett: 5×5, 6×6 eller 8×8. Ingen React her.
  *
  * Motoren (monrad.ts) er ren og brukes som den er. Kjøreren spiller partiene i biter og lagrer etter hver bit
- * i IndexedDB under nøkkelen `monrad_run_v1` (samme database og store som botlisten). Vektene lagres ikke, bare
- * id-er, resultater og åpninger.
+ * i IndexedDB. Hvert brett har sin egen nøkkel: 5×5 `monrad_run_v1`, 6×6 `monrad_run_v1_6x6`, 8×8 `monrad_run_v1_8x8`.
+ * Vektene lagres ikke, bare id-er, resultater og åpninger.
  *
- * Gjenopptak: alt som trengs for å fortsette ligger i lagringen. Partiene er deterministiske (frø per oppgjør og
- * parti, og åpningen per oppgjør kommer fra et frø), så et parti som ble avbrutt av sideinnlasting spilles om igjen
- * og gir samme resultat. Ingen rating skrives til botene.
+ * Gjenopptak: alt som trengs for å fortsette ligger i lagringen. Partiene er deterministiske (frø per oppgjør og parti,
+ * og åpningen per oppgjør er fast ut fra frø og runde), så et parti som ble avbrutt spilles om igjen og gir samme resultat.
  *
- * Partier: samme 5×5 D0-spill som playOneGame og ratingRunner, men startet fra en varied åpning (4 tilfeldige
- * halvtrekk). playOneGame starter alltid fra startstillingen, så spilløkken her følger playOneGame sin 5×5-gren
- * steg for steg (samme selektor, støy, maks halvtrekk og sluttreglene).
+ * Partiene spilles med playOneGame (samme regler som Turnering, D0 mot D0). Barnebotter (isUserBot) er med som faste
+ * referanser på 100. Når turneringen er ferdig, sendes ratingen til setOnComplete én gang, men bare når ankeret er en
+ * barnebot. Serier kjører flere turneringer med samme deltakere og nytt frø.
+ *
+ * Eldre 5×5-løp (uten board, series, openingMode og anchorIsKid) fortsetter med de gamle tilfeldige åpningene og skriver
+ * ingen rating, så de gir samme resultat som før.
  */
 import type { LabTournamentBot } from './labTournamentBots';
-import { createNetForBot, getBotBrainFormat, getBotSearchDepth } from './labTournamentBots';
-import { defaultMaxPliesFor } from './matchRunner';
+import {
+  canBotPlayOnBoard,
+  createNetForBotOnBoard,
+  getBotFormatGames,
+  getBotFormatRating,
+  getBotSearchDepth,
+  UNMEASURED_START_RATING,
+} from './labTournamentBots';
+import { defaultMaxPliesFor, playOneGame } from './matchRunner';
 import {
   applyMove5x5,
   createInitial5x5State,
@@ -23,9 +32,21 @@ import {
   STATE_INPUT_DIM,
   type FiveByFiveState,
 } from './fiveByFiveEngine';
-import { selectMoveForLabBot5x5WithDepth } from './depthSearch5x5';
+import { getOpenings5x5 } from './openings5x5';
+import { getOpenings6x6 } from './openings6x6';
+import { openingByIndex8x8 } from './openings8x8';
+import type { State6x6 } from './multiBoardTransferEngine';
+import { INPUT_DIM_6X6 } from './sixBySixBrain';
+import { INPUT_DIM_8X8 } from './eightByEightBrain';
 import type { MlpValueNetwork } from './mlpNetwork';
 import { SeededRandom } from './prng';
+import {
+  computeMonradEloUpdates,
+  type ComputeMonradEloInput,
+  type MonradBoard,
+  type MonradRatingBot,
+  type MonradRatingUpdate,
+} from './monradRatings';
 import {
   applyRoundResults,
   createMonrad,
@@ -41,12 +62,18 @@ import {
   type MonradState,
 } from './monrad';
 
+export type { MonradBoard, MonradRatingUpdate } from './monradRatings';
+
 // ---------------------------------------------------------------------------
 // Konstanter
 // ---------------------------------------------------------------------------
 
-/** Nøkkel for Monrad-løpets tilstand i IndexedDB. Aldri botlisten-nøkkelen. */
-const MONRAD_RUN_KEY = 'monrad_run_v1';
+/** Nøkkel for Monrad-løpet per brett i IndexedDB. Aldri botlisten-nøkkelen. */
+const MONRAD_RUN_KEY_BY_BOARD: Record<MonradBoard, string> = {
+  '5x5': 'monrad_run_v1',
+  '6x6': 'monrad_run_v1_6x6',
+  '8x8': 'monrad_run_v1_8x8',
+};
 /** Samme IndexedDB-oppsett som labTournamentBots.ts og ratingRunner.ts. */
 const LAB_DB_NAME = 'openzero_5x5_lab_db';
 const LAB_DB_VERSION = 1;
@@ -54,7 +81,7 @@ const LAB_STORE_NAME = 'checkpoints';
 
 /** Tie-break-støy, samme verdi som Turnering og ratingløpet bruker. */
 const TIE_BREAK_NOISE = 0.015;
-/** Åpningen er 4 tilfeldige halvtrekk, samme som varied-modus i A/B-testen. */
+/** Eldre 5×5-løp: åpningen er 4 tilfeldige halvtrekk. */
 const OPENING_PLIES = 4;
 const OPENING_ATTEMPTS = 10_000;
 /** En bit spiller høyst så mange partier, og stopper tidligere hvis den bruker mer enn så mange ms. */
@@ -62,17 +89,24 @@ const CHUNK_MAX_GAMES = 20;
 const CHUNK_MAX_MS = 60;
 
 export const MONRAD_DEFAULT_ROUNDS = 15;
-export const MONRAD_DEFAULT_GAMES_PER_PAIRING = 10;
+/** Fast 2 partier per oppgjør: hvit og svart på samme åpning. */
+export const MONRAD_DEFAULT_GAMES_PER_PAIRING = 2;
 /** Standardfrø. Endres ikke, så en turnering kan gjentas. */
 export const MONRAD_DEFAULT_SEED = 20261118;
+/** Frøet øker med dette fra en turnering i serien til den neste. */
+const SERIES_SEED_STEP = 7919;
 
-/** Ankeret i Elo-beregningen: bot med mTag M0 (ellers laveste seed) settes til 100. */
+/** Ankeret i Elo-beregningen uten barnebot: bot med mTag M0 (ellers laveste seed) settes til 100. */
 const ANCHOR_TAG = 'M0';
 const ANCHOR_RATING = 100;
 
 // ---------------------------------------------------------------------------
 // Typer
 // ---------------------------------------------------------------------------
+
+/** Bot i botlisten. Barnebotter har isUserBot = true og nullvekter. */
+export type MonradBotInput = LabTournamentBot & { isUserBot?: boolean };
+export type BotProvider = () => MonradBotInput[];
 
 export interface MonradConfig {
   /** Deltakerne i den rekkefølgen de ble valgt. Ingen vekter. */
@@ -81,6 +115,14 @@ export interface MonradConfig {
   /** Partier per oppgjør. Partall, halvparten med hver farge på samme åpning. */
   gamesPerPairing: number;
   seed: number;
+  /** Brettet turneringen spilles på. Mangler i gamle lagrede turneringer = '5x5'. */
+  board: MonradBoard;
+}
+
+/** Plassen i serien. index er 1-basert, og total er antall turneringer i serien. */
+export interface MonradSeries {
+  index: number;
+  total: number;
 }
 
 export interface MonradLabel {
@@ -99,7 +141,7 @@ export interface MonradGameRecord {
   reason: string;
 }
 
-/** Åpningen som brukes i ett oppgjør (4 halvtrekk i UCI-form). */
+/** Åpningen som brukes i ett oppgjør (UCI-form). */
 export interface MonradOpeningRecord {
   round: number;
   a: string;
@@ -111,10 +153,17 @@ interface MonradRunPersisted {
   version: 1;
   config: MonradConfig;
   anchorId: string;
+  /** True når ankeret er en barnebot. Bare da skrives ratingen. */
+  anchorIsKid: boolean;
   labels: Record<string, MonradLabel>;
   state: MonradState;
   games: MonradGameRecord[];
   openings: MonradOpeningRecord[];
+  /** 'list' = åpningslisten for brettet (nye løp). 'random4' = eldre 5×5-løp med tilfeldige åpninger. */
+  openingMode: 'list' | 'random4';
+  series: MonradSeries;
+  /** True når ratingen er skrevet (eller det ikke skulle skrives). Hindrer dobbeltskriving. */
+  ratingsApplied: boolean;
   gameMsTotal: number;
   gameMsCount: number;
   startedAtMs: number | null;
@@ -145,6 +194,10 @@ export interface MonradStatus {
   avgGameMs: number | null;
   /** Anslag for gjenstående tid i ms. null når det ikke kan regnes ut. */
   etaMs: number | null;
+  /** Plassen i serien (1-basert). 0 uten løp. */
+  seriesIndex: number;
+  /** Antall turneringer i serien. 0 uten løp. */
+  seriesTotal: number;
 }
 
 export interface MonradRow {
@@ -165,19 +218,44 @@ export interface MonradRow {
   isAnchor: boolean;
 }
 
-export type BotProvider = () => LabTournamentBot[];
+export interface MonradStartConfig {
+  botIds: string[];
+  rounds: number;
+  /** Standard 2. Partall på minst 2. */
+  gamesPerPairing?: number;
+  seed?: number;
+  /** Må være samme brett som kjøreren. Standard er kjørerens brett. */
+  board?: MonradBoard;
+  /** Antall turneringer i serien. Standard 1. */
+  series?: { total: number };
+}
+
+/** Åpningen for ett oppgjør, slik playOneGame trenger den. */
+interface GameOpening {
+  uci: string[];
+  startState?: FiveByFiveState;
+  startState6x6?: State6x6;
+  startMoves8x8?: string[];
+}
+
+type RatingCallback = (updates: Map<string, MonradRatingUpdate>, board: MonradBoard) => Promise<void> | void;
 
 // ---------------------------------------------------------------------------
 // Hjelpere
 // ---------------------------------------------------------------------------
 
-/** Bare botter med 5×5-hjerne og D0 er med i Monrad. Kandidat-botter (-Kand) er ikke med. */
+/**
+ * Om en bot kan være med i Monrad på et brett. Barnebotter (isUserBot) er alltid med.
+ * Andre må være D0, ikke være en -Kand-kandidat, og kunne spille på brettet (canBotPlayOnBoard).
+ */
 export function isMonradEligible(
-  bot: Pick<LabTournamentBot, 'brainFormat' | 'searchDepth' | 'mTag'>
+  bot: Pick<LabTournamentBot, 'brainFormat' | 'searchDepth' | 'mTag'> & { isUserBot?: boolean },
+  board: MonradBoard = '5x5'
 ): boolean {
-  if (getBotBrainFormat(bot) !== '5x5') return false;
+  if (bot.isUserBot === true) return true;
   if (getBotSearchDepth(bot) !== 0) return false;
-  return !bot.mTag.endsWith('-Kand');
+  if (bot.mTag.endsWith('-Kand')) return false;
+  return canBotPlayOnBoard(bot, board, 0);
 }
 
 function errMsg(err: unknown): string {
@@ -199,8 +277,13 @@ function isRunComplete(run: MonradRunPersisted): boolean {
   return isComplete(run.state);
 }
 
-/** Åpningen for et oppgjør: 4 tilfeldige halvtrekk, og avsluttede åpninger kastes og trekkes på nytt. */
-function makeOpening(seed: number): { state: FiveByFiveState; uci: string[] } {
+/** Turneringen er helt ferdig: alle runder spilt, rating håndtert og ingen flere turneringer i serien. */
+function runIsFinished(run: MonradRunPersisted): boolean {
+  return isRunComplete(run) && run.ratingsApplied && run.series.index >= run.series.total;
+}
+
+/** Eldre 5×5-åpning: 4 tilfeldige halvtrekk, og avsluttede åpninger kastes og trekkes på nytt. Uendret for eldre løp. */
+function makeLegacyOpening(seed: number): { state: FiveByFiveState; uci: string[] } {
   for (let attempt = 0; attempt < OPENING_ATTEMPTS; attempt++) {
     const rng = new SeededRandom(mixHash(seed, attempt));
     let s: FiveByFiveState = createInitial5x5State();
@@ -215,6 +298,28 @@ function makeOpening(seed: number): { state: FiveByFiveState; uci: string[] } {
     if (!s.isTerminal && uci.length === OPENING_PLIES) return { state: s, uci };
   }
   throw new Error('Fant ingen åpning uten avslutning');
+}
+
+/**
+ * Åpningsindeks for oppgjør k (0-basert) i runde r: idx = (seed % len + (r-1) * parPerRunde + k) % len.
+ * Ulike turneringer (ulikt seed) og runder får ulike åpninger. Begge partiene i et oppgjør bruker samme indeks.
+ */
+function listIndex(seed: number, round: number, pairsPerRound: number, k: number, len: number): number {
+  const base = ((seed % len) + len) % len;
+  return (base + (round - 1) * pairsPerRound + k) % len;
+}
+
+/** Eldre løp får bare board, series og ratingsApplied satt til standardverdier ved lesing. Ingenting skrives. */
+function normalizeRun(raw: MonradRunPersisted | null): MonradRunPersisted | null {
+  if (!raw) return null;
+  return {
+    ...raw,
+    config: { ...raw.config, board: raw.config.board ?? '5x5' },
+    anchorIsKid: raw.anchorIsKid ?? false,
+    openingMode: raw.openingMode ?? 'random4',
+    series: raw.series ?? { index: 1, total: 1 },
+    ratingsApplied: raw.ratingsApplied ?? true,
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -233,12 +338,12 @@ function openLabDB(): Promise<IDBDatabase> {
   });
 }
 
-async function readRunFromIDB(): Promise<MonradRunPersisted | null> {
+async function readRunFromIDB(key: string): Promise<MonradRunPersisted | null> {
   const db = await openLabDB();
   try {
     return await new Promise<MonradRunPersisted | null>((resolve, reject) => {
       const tx = db.transaction(LAB_STORE_NAME, 'readonly');
-      const req = tx.objectStore(LAB_STORE_NAME).get(MONRAD_RUN_KEY);
+      const req = tx.objectStore(LAB_STORE_NAME).get(key);
       req.onsuccess = () => resolve((req.result as MonradRunPersisted | undefined) ?? null);
       req.onerror = () => reject(req.error);
     });
@@ -247,14 +352,14 @@ async function readRunFromIDB(): Promise<MonradRunPersisted | null> {
   }
 }
 
-async function writeRunToIDB(run: MonradRunPersisted | null): Promise<void> {
+async function writeRunToIDB(key: string, run: MonradRunPersisted | null): Promise<void> {
   const db = await openLabDB();
   try {
     await new Promise<void>((resolve, reject) => {
       const tx = db.transaction(LAB_STORE_NAME, 'readwrite');
       const store = tx.objectStore(LAB_STORE_NAME);
-      if (run === null) store.delete(MONRAD_RUN_KEY);
-      else store.put(run, MONRAD_RUN_KEY);
+      if (run === null) store.delete(key);
+      else store.put(run, key);
       tx.oncomplete = () => resolve();
       tx.onerror = () => reject(tx.error);
       tx.onabort = () => reject(tx.error ?? new Error('Lagring av Monrad-turneringen ble avbrutt'));
@@ -269,7 +374,10 @@ async function writeRunToIDB(run: MonradRunPersisted | null): Promise<void> {
 // ---------------------------------------------------------------------------
 
 export class MonradRunner {
+  readonly board: MonradBoard;
+  private readonly storageKey: string;
   private botProvider: BotProvider = () => [];
+  private onComplete: RatingCallback | null = null;
   private subscribers = new Set<() => void>();
   private run: MonradRunPersisted | null = null;
   private loaded = false;
@@ -286,11 +394,22 @@ export class MonradRunner {
 
   /** Netter bygget fra botlisten, per bot-id. Bygges ved første bruk i denne økten. */
   private nets = new Map<string, MlpValueNetwork>();
-  private tempInput = new Float32Array(STATE_INPUT_DIM);
+  /** Dekker største inntak (842 for 8×8-hjerner), så ingen trenger ny buffer. */
+  private tempInput = new Float32Array(Math.max(STATE_INPUT_DIM, INPUT_DIM_6X6, INPUT_DIM_8X8));
   private eloCache: { run: MonradRunPersisted; count: number; result: EloResult | null } | null = null;
+
+  constructor(board: MonradBoard = '5x5') {
+    this.board = board;
+    this.storageKey = MONRAD_RUN_KEY_BY_BOARD[board];
+  }
 
   setBotProvider(fn: BotProvider): void {
     this.botProvider = fn;
+  }
+
+  /** Kobler lagringen av ratingen. Kalles nøyaktig én gang per ferdig turnering med barnebot-anker. */
+  setOnComplete(cb: RatingCallback | null): void {
+    this.onComplete = cb;
   }
 
   subscribe(fn: () => void): () => void {
@@ -314,12 +433,15 @@ export class MonradRunner {
   load(): Promise<void> {
     if (!this.loadPromise) {
       this.loadPromise = (async () => {
-        this.run = await readRunFromIDB();
+        this.run = normalizeRun(await readRunFromIDB(this.storageKey));
         this.loaded = true;
-        if (this.run) {
-          this.message = isRunComplete(this.run)
+        const run = this.run;
+        if (run) {
+          this.message = runIsFinished(run)
             ? 'Turneringen er ferdig.'
-            : 'Turneringen er pauset. Trykk Fortsett for å gå videre der den slapp.';
+            : isRunComplete(run)
+              ? 'Turneringen er ferdig. Trykk Fortsett for å fullføre ratingen og serien.'
+              : 'Turneringen er pauset. Trykk Fortsett for å gå videre der den slapp.';
         }
         this.notify();
       })();
@@ -362,6 +484,8 @@ export class MonradRunner {
       gamesTotal,
       avgGameMs,
       etaMs: avgGameMs !== null && remaining > 0 ? remaining * avgGameMs : null,
+      seriesIndex: run ? run.series.index : 0,
+      seriesTotal: run ? run.series.total : 0,
     };
   }
 
@@ -412,6 +536,34 @@ export class MonradRunner {
     });
   }
 
+  /**
+   * Ratingen turneringen gir for hver bot, uten å skrive noe. Brukes av onComplete og kan kalles av panelet.
+   * null uten løp. Kaster feil hvis en deltaker mangler i botlisten.
+   */
+  getRatingUpdates(bots: MonradBotInput[]): Map<string, MonradRatingUpdate> | null {
+    const run = this.run;
+    if (!run) return null;
+    return this.buildRatingUpdates(run, bots);
+  }
+
+  private buildRatingUpdates(run: MonradRunPersisted, bots: MonradBotInput[]): Map<string, MonradRatingUpdate> {
+    const byId = new Map(bots.map((b) => [b.id, b]));
+    const board = run.config.board;
+    const inputs: MonradRatingBot[] = run.config.botIds.map((id) => {
+      const bot = byId.get(id);
+      if (!bot) throw new Error(`Botten ${run.labels[id]?.mTag ?? id} finnes ikke i botlisten lenger`);
+      const kid = bot.isUserBot === true;
+      return {
+        id,
+        isKid: kid,
+        rating: kid ? ANCHOR_RATING : getBotFormatRating(bot, board),
+        priorGames: getBotFormatGames(bot, board),
+      };
+    });
+    const input: ComputeMonradEloInput = { board, games: run.games, bots: inputs };
+    return computeMonradEloUpdates(input);
+  }
+
   private getElo(): EloResult | null {
     const run = this.run;
     if (!run) return null;
@@ -435,70 +587,111 @@ export class MonradRunner {
   }
 
   /**
-   * Starter en ny turnering. Kaster feil hvis en pågående (ikke ferdig) turnering finnes, eller hvis valget er
-   * ugyldig. Ingen vekter eller rating skrives til botene.
+   * Starter en ny turnering (eller en serie). Kaster feil hvis en pågående (ikke ferdig) turnering finnes,
+   * eller hvis valget er ugyldig. Ratingen skrives først når turneringen er ferdig, og bare med barnebot-anker.
    */
-  async start(config: Omit<MonradConfig, 'seed'> & { seed?: number }): Promise<void> {
+  async start(config: MonradStartConfig): Promise<void> {
     await this.load();
     if (this.running) throw new Error('Turneringen kjører allerede');
-    if (this.run && !isRunComplete(this.run)) {
+    if (this.run && !runIsFinished(this.run)) {
       throw new Error('Det finnes en pågående Monrad-turnering. Fortsett den, eller slett den først.');
     }
+    const board = config.board ?? this.board;
+    if (board !== this.board) throw new Error(`Denne kjøreren er for ${this.board}, ikke ${board}`);
+    const gamesPerPairing = config.gamesPerPairing ?? MONRAD_DEFAULT_GAMES_PER_PAIRING;
+    const total = config.series?.total ?? 1;
+    if (!Number.isInteger(total) || total < 1) throw new Error('Antall turneringer i serien må være et heltall på minst 1');
     if (!Number.isInteger(config.rounds) || config.rounds < 1) {
       throw new Error('Antall runder må være et heltall på minst 1');
     }
-    if (!Number.isInteger(config.gamesPerPairing) || config.gamesPerPairing < 2 || config.gamesPerPairing % 2 !== 0) {
+    if (!Number.isInteger(gamesPerPairing) || gamesPerPairing < 2 || gamesPerPairing % 2 !== 0) {
       throw new Error('Partier per oppgjør må være et partall på minst 2');
     }
     if (config.botIds.length < 2) throw new Error('Velg minst to botter');
     if (new Set(config.botIds).size !== config.botIds.length) throw new Error('Samme bot er valgt flere ganger');
 
-    const byId = new Map(this.botProvider().map((b) => [b.id, b]));
-    const labels: Record<string, MonradLabel> = {};
-    const players: MonradPlayer[] = config.botIds.map((id) => {
-      const bot = byId.get(id);
-      if (!bot) throw new Error(`Botten ${id} finnes ikke i botlisten`);
-      if (!isMonradEligible(bot)) throw new Error(`${bot.mTag} er ikke en 5×5 D0-bot og kan ikke være med`);
-      labels[id] = { name: bot.name, mTag: bot.mTag };
-      return {
-        id,
-        name: bot.name,
-        seedRating: Number.isFinite(bot.initialLabElo) ? bot.initialLabElo : 0,
-        seedTiebreak: bot.generationIndex,
-      };
-    });
-    const state = createMonrad(players, { rounds: config.rounds, gamesPerPairing: config.gamesPerPairing });
-    const anchor =
-      state.players.find((p) => labels[p.id].mTag === ANCHOR_TAG) ?? state.players[state.players.length - 1];
-
+    this.run = this.buildRun(
+      {
+        botIds: config.botIds.slice(),
+        rounds: config.rounds,
+        gamesPerPairing,
+        seed: config.seed ?? MONRAD_DEFAULT_SEED,
+        board,
+        series: { index: 1, total },
+      },
+      this.botProvider()
+    );
     this.nets.clear();
     this.eloCache = null;
     this.lastError = null;
-    this.run = {
+    await this.persist();
+    this.startLoop();
+  }
+
+  /** Lager et nytt løp fra valget. Kaster feil hvis en deltaker ikke kan spille på brettet. Skriver ingenting. */
+  private buildRun(
+    c: {
+      botIds: string[];
+      rounds: number;
+      gamesPerPairing: number;
+      seed: number;
+      board: MonradBoard;
+      series: MonradSeries;
+    },
+    bots: MonradBotInput[]
+  ): MonradRunPersisted {
+    const byId = new Map(bots.map((b) => [b.id, b]));
+    const labels: Record<string, MonradLabel> = {};
+    const players: MonradPlayer[] = c.botIds.map((id) => {
+      const bot = byId.get(id);
+      if (!bot) throw new Error(`Botten ${id} finnes ikke i botlisten`);
+      if (!isMonradEligible(bot, c.board)) {
+        throw new Error(`${bot.mTag} kan ikke være med på ${c.board}`);
+      }
+      labels[id] = { name: bot.name, mTag: bot.mTag };
+      // Seeding etter ratingen på brettet (ikke 5×5-ratingen), og 100 for botter som ikke er målt ennå.
+      const startRating = getBotFormatRating(bot, c.board) ?? UNMEASURED_START_RATING;
+      return {
+        id,
+        name: bot.name,
+        seedRating: startRating,
+        seedTiebreak: bot.generationIndex,
+      };
+    });
+    const state = createMonrad(players, { rounds: c.rounds, gamesPerPairing: c.gamesPerPairing });
+    const kidIds = c.botIds.filter((id) => byId.get(id)?.isUserBot === true);
+    const anchorId =
+      kidIds[0] ??
+      (state.players.find((p) => labels[p.id].mTag === ANCHOR_TAG) ?? state.players[state.players.length - 1]).id;
+    return {
       version: 1,
       config: {
-        botIds: config.botIds.slice(),
-        rounds: config.rounds,
-        gamesPerPairing: config.gamesPerPairing,
-        seed: config.seed ?? MONRAD_DEFAULT_SEED,
+        botIds: c.botIds.slice(),
+        rounds: c.rounds,
+        gamesPerPairing: c.gamesPerPairing,
+        seed: c.seed,
+        board: c.board,
       },
-      anchorId: anchor.id,
+      anchorId,
+      anchorIsKid: kidIds.length > 0,
       labels,
       state,
       games: [],
       openings: [],
+      openingMode: 'list',
+      series: c.series,
+      ratingsApplied: false,
       gameMsTotal: 0,
       gameMsCount: 0,
       startedAtMs: Date.now(),
       updatedAt: new Date().toISOString(),
     };
-    await this.persist();
-    this.startLoop();
   }
 
-  /** Fortsetter en pauset eller stoppet turnering der den slapp. Starter ikke en ny. */
+  /** Fortsetter en pauset eller stoppet turnering der den slapp, eller skriver ratingen og starter neste i serien. */
   resume(): void {
-    if (!this.run || isRunComplete(this.run)) return;
+    const run = this.run;
+    if (!run || runIsFinished(run)) return;
     if (this.running) {
       if (!this.paused) return;
       this.paused = false;
@@ -520,7 +713,7 @@ export class MonradRunner {
     this.notify();
   }
 
-  /** Stopper etter pågående bit. Turneringen kan fortsettes med resume(). */
+  /** Stopper etter pågående bit. Turneringen kan fortsettes med resume(). Ingen ny turnering i serien starter. */
   stop(): void {
     if (!this.running) return;
     this.stopRequested = true;
@@ -538,7 +731,7 @@ export class MonradRunner {
     this.lastError = null;
     this.phase = 'idle';
     this.message = 'Ikke startet';
-    await writeRunToIDB(null);
+    await writeRunToIDB(this.storageKey, null);
     this.notify();
   }
 
@@ -575,12 +768,19 @@ export class MonradRunner {
   private async persist(): Promise<void> {
     if (!this.run) return;
     this.run.updatedAt = new Date().toISOString();
-    await writeRunToIDB(this.run);
+    await writeRunToIDB(this.storageKey, this.run);
   }
 
   private async loop(): Promise<void> {
     try {
       for (;;) {
+        const run = this.run;
+        if (!run) return;
+        if (isRunComplete(run)) {
+          // Ferdig turnering: rating, så neste i serien. Stoppet turnering skriver ingenting.
+          if (await this.finishTournament(run)) continue;
+          return;
+        }
         if (this.stopRequested) {
           this.phase = 'idle';
           this.message = 'Stoppet. Trykk Fortsett for å gå videre.';
@@ -592,14 +792,6 @@ export class MonradRunner {
           this.notify();
           await this.waitForResume();
           continue;
-        }
-        const run = this.run;
-        if (!run) return;
-        if (isRunComplete(run)) {
-          this.phase = 'done';
-          this.message = 'Turneringen er ferdig.';
-          this.notify();
-          return;
         }
 
         // Parring: runde 1, eller Monrad-parring etter forrige runde. Lagres med én gang.
@@ -633,6 +825,86 @@ export class MonradRunner {
     }
   }
 
+  /**
+   * Kalles når alle runder er spilt. Skriver ratingen nøyaktig én gang (bare med barnebot-anker), og starter
+   * neste turnering i serien hvis den finnes og stopp ikke er bedt. Returnerer true når loopen skal fortsette
+   * med et nytt løp.
+   */
+  private async finishTournament(run: MonradRunPersisted): Promise<boolean> {
+    if (!run.ratingsApplied) {
+      if (!run.anchorIsKid) {
+        run.ratingsApplied = true;
+        this.message = 'Ingen barnebot med: ingen rating skrives.';
+        await this.persist();
+      } else {
+        const cb = this.onComplete;
+        if (!cb) {
+          this.phase = 'idle';
+          this.message = 'Turneringen er ferdig. Ratingen skrives når lagringen er klar. Trykk Fortsett for å prøve igjen.';
+          this.notify();
+          return false;
+        }
+        let updates: Map<string, MonradRatingUpdate>;
+        try {
+          updates = this.buildRatingUpdates(run, this.botProvider());
+        } catch (err) {
+          this.phase = 'error';
+          this.lastError = errMsg(err);
+          this.message = `Feil ved rating: ${this.lastError}. Trykk Fortsett for å prøve igjen.`;
+          this.notify();
+          return false;
+        }
+        // Markeres og lagres før skrivingen, så ratingen aldri skrives to ganger ved omlasting.
+        run.ratingsApplied = true;
+        await this.persist();
+        try {
+          await cb(updates, run.config.board);
+          this.message = 'Ratingen er skrevet til botene.';
+        } catch (err) {
+          this.phase = 'error';
+          this.lastError = errMsg(err);
+          this.message = `Turneringen er ferdig, men ratingen ble ikke skrevet: ${this.lastError}`;
+          this.notify();
+          return false;
+        }
+      }
+    }
+
+    const s = run.series;
+    if (s.index >= s.total) {
+      this.phase = 'done';
+      this.message = s.total > 1 ? `Serien er ferdig (${s.total} turneringer).` : 'Turneringen er ferdig.';
+      this.notify();
+      return false;
+    }
+    if (this.stopRequested) {
+      this.phase = 'idle';
+      this.message = 'Stoppet. Turneringen er ferdig; trykk Fortsett for å starte neste i serien.';
+      this.notify();
+      return false;
+    }
+
+    const next = this.buildRun(
+      {
+        botIds: run.config.botIds.slice(),
+        rounds: run.config.rounds,
+        gamesPerPairing: run.config.gamesPerPairing,
+        seed: run.config.seed + SERIES_SEED_STEP,
+        board: run.config.board,
+        series: { index: s.index + 1, total: s.total },
+      },
+      this.botProvider()
+    );
+    this.nets.clear();
+    this.eloCache = null;
+    this.run = next;
+    await this.persist();
+    this.phase = 'playing';
+    this.message = `Turnering ${next.series.index} av ${next.series.total} i serien starter…`;
+    this.notify();
+    return true;
+  }
+
   private nonByePairings(round: MonradRound): Array<{ a: string; b: string }> {
     return round.pairings.filter((p): p is { a: string; b: string } => p.b !== null);
   }
@@ -656,7 +928,7 @@ export class MonradRunner {
       const g = c % gp;
       const pair = pairs[k];
       const k1 = k + 1; // 1-basert, som i frøene
-      const opening = makeOpening(mixHash(run.config.seed, round.number, k1, 77));
+      const opening = this.openingFor(run, round.number, k, k1);
       if (!run.openings.some((o) => o.round === round.number && o.a === pair.a && o.b === pair.b)) {
         run.openings.push({ round: round.number, a: pair.a, b: pair.b, uci: opening.uci.join(' ') });
       }
@@ -668,7 +940,7 @@ export class MonradRunner {
         pair.a,
         pair.b,
         aWhite,
-        opening.state,
+        opening,
         mixHash(run.config.seed, round.number, k1, g + 1)
       );
       run.gameMsTotal += performance.now() - t1;
@@ -681,30 +953,61 @@ export class MonradRunner {
     if (played > 0) await this.persist();
   }
 
-  /** Spiller ett parti fra åpningen (5×5, D0 mot D0). Samme spilløkke som playOneGame sin 5×5-gren. */
+  /** Åpningen for oppgjør k (0-basert) i runden. Nye løp bruker listen for brettet, eldre løp de gamle åpningene. */
+  private openingFor(run: MonradRunPersisted, round: number, k: number, k1: number): GameOpening {
+    if (run.openingMode !== 'list') {
+      const legacy = makeLegacyOpening(mixHash(run.config.seed, round, k1, 77));
+      return { uci: legacy.uci, startState: legacy.state };
+    }
+    const pairsPerRound = Math.floor(run.config.botIds.length / 2);
+    switch (run.config.board) {
+      case '5x5': {
+        const list = getOpenings5x5();
+        const o = list[listIndex(run.config.seed, round, pairsPerRound, k, list.length)];
+        return { uci: o.uci, startState: o.state };
+      }
+      case '6x6': {
+        const list = getOpenings6x6();
+        const o = list[listIndex(run.config.seed, round, pairsPerRound, k, list.length)];
+        return { uci: o.uci, startState6x6: o.state };
+      }
+      case '8x8': {
+        const o = openingByIndex8x8(listIndex(run.config.seed, round, pairsPerRound, k, 1_000_000));
+        return { uci: o.uci, startMoves8x8: o.uci };
+      }
+    }
+  }
+
+  /** Spiller ett parti fra åpningen med playOneGame (samme regler som Turnering, D0 mot D0). */
   private playFromOpening(
     run: MonradRunPersisted,
     round: number,
     a: string,
     b: string,
     aWhite: boolean,
-    opening: FiveByFiveState,
+    opening: GameOpening,
     gameSeed: number
   ): MonradGameRecord {
+    const board = run.config.board;
     const whiteNet = this.netFor(aWhite ? a : b, run);
     const blackNet = this.netFor(aWhite ? b : a, run);
-    const rng = new SeededRandom(gameSeed >>> 0);
-    const maxPlies = defaultMaxPliesFor('5x5');
-    let s: FiveByFiveState = opening;
-    let plies = OPENING_PLIES;
-    while (!s.isTerminal && plies < maxPlies) {
-      const net = s.turn === 1 ? whiteNet : blackNet;
-      const sel = selectMoveForLabBot5x5WithDepth(0, s, net, rng, this.tempInput, TIE_BREAK_NOISE);
-      s = sel.nextState;
-      plies++;
-    }
-    const winner = s.isTerminal ? (s.terminalWinner === 1 ? 1 : s.terminalWinner === -1 ? -1 : 0) : 0;
-    const scoreWhite = winner === 1 ? 1 : winner === -1 ? 0 : 0.5;
+    const result = playOneGame({
+      board,
+      whiteNet,
+      blackNet,
+      whiteDepth: 0,
+      blackDepth: 0,
+      rng: new SeededRandom(gameSeed >>> 0),
+      tempInput: this.tempInput,
+      tieBreakNoise: TIE_BREAK_NOISE,
+      maxPlies: defaultMaxPliesFor(board),
+      recordMoves: false,
+      startState: opening.startState,
+      startState6x6: opening.startState6x6,
+      startMoves8x8: opening.startMoves8x8,
+      startPlies: opening.uci.length,
+    });
+    const scoreWhite = result.result === '1-0' ? 1 : result.result === '0-1' ? 0 : 0.5;
     const scoreA = aWhite ? scoreWhite : 1 - scoreWhite;
     return {
       round,
@@ -712,18 +1015,21 @@ export class MonradRunner {
       b,
       aWhite,
       scoreA,
-      plies,
-      reason: s.isTerminal ? String(s.terminationReason) : 'max_plies',
+      plies: result.plies,
+      reason: result.reason,
     };
   }
 
   private netFor(botId: string, run: MonradRunPersisted): MlpValueNetwork {
     const cached = this.nets.get(botId);
     if (cached) return cached;
-    const bot = this.botProvider().find((b) => b.id === botId);
+    const all = this.botProvider();
+    const bot = all.find((b) => b.id === botId);
     if (!bot) throw new Error(`Botten ${run.labels[botId]?.mTag ?? botId} finnes ikke i botlisten lenger`);
-    if (!isMonradEligible(bot)) throw new Error(`${bot.mTag} er ikke en 5×5 D0-bot lenger`);
-    const net = createNetForBot(bot);
+    if (!isMonradEligible(bot, run.config.board)) {
+      throw new Error(`${bot.mTag} kan ikke spille på ${run.config.board} lenger`);
+    }
+    const net = createNetForBotOnBoard(bot, run.config.board, all);
     this.nets.set(botId, net);
     return net;
   }
@@ -746,10 +1052,17 @@ export class MonradRunner {
 // Fabrikk
 // ---------------------------------------------------------------------------
 
-let singleton: MonradRunner | null = null;
+const runners = new Map<MonradBoard, MonradRunner>();
 
-/** Én Monrad-kjører i hele appen. Lever selv om React-komponenten avmonteres. */
-export function getMonradRunner(): MonradRunner {
-  if (!singleton) singleton = new MonradRunner();
-  return singleton;
+/**
+ * Én Monrad-kjører per brett i hele appen. Lever selv om React-komponenten avmonteres.
+ * Uten argument gir 5×5-kjøreren, så eksisterende kall fungerer som før.
+ */
+export function getMonradRunner(board: MonradBoard = '5x5'): MonradRunner {
+  let runner = runners.get(board);
+  if (!runner) {
+    runner = new MonradRunner(board);
+    runners.set(board, runner);
+  }
+  return runner;
 }

@@ -2,18 +2,50 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Play, Pause, Square, RotateCcw } from 'lucide-react';
 import type { LabTournamentBot } from '../neuralLab/labTournamentBots';
 import {
+  getBotFormatRating,
+  saveTournamentBotsToIDB,
+  withBotFormatRating,
+} from '../neuralLab/labTournamentBots';
+import {
   getMonradRunner,
   isMonradEligible,
-  MONRAD_DEFAULT_GAMES_PER_PAIRING,
   MONRAD_DEFAULT_ROUNDS,
   MONRAD_DEFAULT_SEED,
+  type MonradBoard,
+  type MonradBotInput,
   type MonradRow,
 } from '../neuralLab/monradRunner';
 import { displayBotName, displayBotTag } from '../neuralLab/botDisplayName';
+import { AVA_BOT_RATING, createZeroWeightsLike } from '../services/avaBots';
+import type { BotProfile } from '../types/bot';
 
 export interface MonradPanelProps {
   labBots: LabTournamentBot[];
+  /** Barnebottene (Mine botter). De er alltid med og er ankeret på 100. */
+  userBots?: BotProfile[];
+  /** Kalles med den nye botlisten når ratingen er skrevet. */
+  onUpdateLabBots?: (bots: LabTournamentBot[]) => void;
 }
+
+const BOARDS: { id: MonradBoard; label: string }[] = [
+  { id: '5x5', label: '5×5' },
+  { id: '6x6', label: '6×6' },
+  { id: '8x8', label: '8×8' },
+];
+
+type Category = '5M' | '6M' | '8M' | 'T2';
+const CATEGORIES: Category[] = ['5M', '6M', '8M', 'T2'];
+
+function categoryOf(bot: LabTournamentBot): Category[] {
+  const out: Category[] = [];
+  if (bot.brainFormat === '6x6') out.push('6M');
+  else if (bot.brainFormat === '8x8') out.push('8M');
+  else out.push('5M');
+  if (/^6M\d+T2$/.test(bot.mTag)) out.push('T2');
+  return out;
+}
+
+const MIN_BOTS = 2;
 
 // ---------------------------------------------------------------------------
 // Hjelpere
@@ -112,9 +144,9 @@ const MonradInfo: React.FC = () => {
               færrest frirunder en frirunde. Den gir full poengsum, men ingen partier og ingen motstander.
             </li>
             <li>
-              <span className="font-bold text-white">Oppgjør:</span> hvert oppgjør er flere partier mellom samme to
-              botter, halvparten med hver farge, alle fra samme åpning (4 tilfeldige halvtrekk). Seier gir 1, remis
-              0,5 og tap 0.
+              <span className="font-bold text-white">Oppgjør:</span> hvert oppgjør er to partier mellom samme to
+              botter, ett med hver farge, begge fra samme åpning (4 halvtrekk, ulik åpning for hvert oppgjør). Seier
+              gir 1, remis 0,5 og tap 0.
             </li>
           </ol>
           <p>
@@ -122,9 +154,14 @@ const MonradInfo: React.FC = () => {
             poeng), deretter seed.
           </p>
           <p>
-            <span className="font-bold text-white">Elo:</span> regnes ut fra alle partiene samtidig, med Elo-formelen
-            (400-skala): forventet score = 1 / (1 + 10^((Rb − Ra) / 400)). Ankeret (bot M0, ellers laveste seed) settes
-            til 100. «±» er standardfeilen. Ingen rating skrives til botene.
+            <span className="font-bold text-white">Elo i stillingen:</span> regnes ut fra alle partiene samtidig (400-skala), med
+            barnebotten som anker på 100. «±» er standardfeilen.
+          </p>
+          <p>
+            <span className="font-bold text-white">Rating til botene:</span> når turneringen er ferdig, oppdateres hver
+            bots rating for brettet med vanlig Elo, partiene i rekkefølge fra botens rating fra før. K-faktoren går ned
+            med antall partier. Barnebottene står fast på 100. Er ingen barnebot med, skrives ingen rating. En stoppet
+            turnering skriver ingenting.
           </p>
           <p>
             <span className="font-bold text-white">Stopp og fortsett:</span> turneringen lagres i nettleseren. Stopp
@@ -140,29 +177,106 @@ const MonradInfo: React.FC = () => {
 // Panel
 // ---------------------------------------------------------------------------
 
-export const MonradPanel: React.FC<MonradPanelProps> = ({ labBots }) => {
-  const runner = getMonradRunner();
+export const MonradPanel: React.FC<MonradPanelProps> = ({ labBots, userBots = [], onUpdateLabBots }) => {
+  const [board, setBoard] = useState<MonradBoard>('5x5');
+  const runner = getMonradRunner(board);
 
-  // Holder siste botliste, slik at botprovideren alltid gir siste verdier
-  const latestRef = useRef(labBots);
-  latestRef.current = labBots;
+  // Siste botliste. Oppdateres også rett etter at en rating er skrevet, så neste turnering i serien starter fra den nye.
+  const labBotsRef = useRef(labBots);
+  labBotsRef.current = labBots;
+  const onUpdateRef = useRef(onUpdateLabBots);
+  onUpdateRef.current = onUpdateLabBots;
+
+  // Barnebottene: nullvekter gir «matt i ett hvis mulig, ellers tilfeldig». Samme oppskrift som i Turnering.
+  const kidBots = useMemo<MonradBotInput[]>(() => {
+    const m0 = [...labBots]
+      .filter((b) => (b.brainFormat ?? '5x5') === '5x5')
+      .sort((a, b) => a.generationIndex - b.generationIndex)[0];
+    if (!m0) return [];
+    const zero = createZeroWeightsLike(m0.weights);
+    return userBots.map((ub) => ({
+      id: ub.id,
+      mTag: ub.name,
+      generationIndex: 0,
+      name: ub.name,
+      modelVersionId: 'avabot_random_mate1',
+      source: 'lab_trained_milestone' as const,
+      trainingGames: 0,
+      decidedGames: 0,
+      optimizerSteps: 0,
+      trainingMs: 0,
+      qualifyingWinRate: null,
+      defeatedRefId: null,
+      holdOutProbeScore: m0.holdOutProbeScore,
+      weightNormL2: m0.weightNormL2,
+      weightsChecksum: m0.weightsChecksum,
+      initialLabElo: AVA_BOT_RATING,
+      colorHex: '#fbbf24',
+      createdAtIso: m0.createdAtIso,
+      weights: zero,
+      isUserBot: true,
+    }));
+  }, [labBots, userBots]);
+  const kidsRef = useRef(kidBots);
+  kidsRef.current = kidBots;
 
   const [, setTick] = useState(0);
   const [loaded, setLoaded] = useState(runner.isLoaded());
   const [loadError, setLoadError] = useState<string | null>(null);
+  const [ratingNote, setRatingNote] = useState<string | null>(null);
 
   // Oppsett (brukes bare når ingen pågående turnering finnes)
   const [roundsText, setRoundsText] = useState(String(MONRAD_DEFAULT_ROUNDS));
-  const [gppText, setGppText] = useState(String(MONRAD_DEFAULT_GAMES_PER_PAIRING));
-  /** Botter som brukeren har tatt bort. Alle andre 5×5 D0-botter er med. */
-  const [excluded, setExcluded] = useState<string[]>([]);
+  const [seriesText, setSeriesText] = useState('1');
+  const [countText, setCountText] = useState('8');
+  const [categories, setCategories] = useState<Category[]>([]);
+  /** Utvalgsmåte. Topp N, Jevnt utvalg og Alle følger antallet og kategorien med en gang. Manuelt = avkrysset en og en. */
+  const [mode, setMode] = useState<'top' | 'even' | 'all' | 'manual'>('top');
+  /** Manuelt valg (uten barnebotter) per brett. */
+  const [selectedByBoard, setSelectedByBoard] = useState<Record<MonradBoard, string[] | null>>({
+    '5x5': null,
+    '6x6': null,
+    '8x8': null,
+  });
   const [filterText, setFilterText] = useState('');
   const [actionError, setActionError] = useState<string | null>(null);
   /** Rundenummeret som vises i rundeoversikten. null = siste runde. */
   const [viewRound, setViewRound] = useState<number | null>(null);
 
+  // Alle tre kjørerne får botlisten og ratingskrivingen, så en turnering på et annet brett kan fullføres i bakgrunnen.
   useEffect(() => {
-    runner.setBotProvider(() => latestRef.current);
+    for (const b of BOARDS) {
+      const r = getMonradRunner(b.id);
+      r.setBotProvider(() => [...labBotsRef.current, ...kidsRef.current]);
+      r.setOnComplete(async (updates, brd) => {
+        const base = labBotsRef.current;
+        const nowIso = new Date().toISOString();
+        let n = 0;
+        const next = base.map((bot) => {
+          const u = updates.get(bot.id);
+          if (!u) return bot;
+          n++;
+          return {
+            ...withBotFormatRating(bot, brd, u.rating, u.games),
+            previousLabElo: brd === '5x5' ? bot.initialLabElo : bot.previousLabElo,
+            ratingCalibratedFromTournament: true,
+            lastCalibratedAtIso: nowIso,
+          };
+        });
+        if (n === 0) return;
+        await saveTournamentBotsToIDB(next);
+        labBotsRef.current = next;
+        onUpdateRef.current?.(next);
+        setRatingNote(`Rating skrevet til ${n} botter (${brd.replace('x', '×')}).`);
+      });
+    }
+    return () => {
+      for (const b of BOARDS) getMonradRunner(b.id).setOnComplete(null);
+    };
+  }, []);
+
+  useEffect(() => {
+    setLoaded(runner.isLoaded());
     const unsubscribe = runner.subscribe(() => setTick((t) => t + 1));
     let alive = true;
     runner
@@ -190,20 +304,36 @@ export const MonradPanel: React.FC<MonradPanelProps> = ({ labBots }) => {
   /** Oppsettet låses når en turnering finnes og ikke er ferdig, eller mens den kjører. */
   const setupLocked = status.running || hasActiveRun;
 
-  const eligible = useMemo(
-    () => labBots.filter((b) => isMonradEligible(b)).sort((a, b) => a.generationIndex - b.generationIndex),
-    [labBots]
-  );
-  const excludedSet = useMemo(() => new Set(excluded), [excluded]);
+  const ratingOfBot = (b: LabTournamentBot) => getBotFormatRating(b, board);
 
-  /** Botene som er med: fra den lagrede turneringen når den finnes, ellers fra valget. */
-  const selectedIds: string[] = setupLocked && status.config
-    ? status.config.botIds
-    : eligible.filter((b) => !excludedSet.has(b.id)).map((b) => b.id);
-  const selectedSet = new Set(selectedIds);
+  /** Botene som kan spille brettet, sterkest først (umålte nederst). Barnebottene er ikke med her. */
+  const eligible = useMemo(
+    () =>
+      labBots
+        .filter((b) => isMonradEligible(b, board))
+        .sort((a, b) => {
+          const ra = getBotFormatRating(a, board);
+          const rb = getBotFormatRating(b, board);
+          if (ra === null || rb === null) {
+            if (ra === rb) return b.generationIndex - a.generationIndex;
+            return ra === null ? 1 : -1;
+          }
+          return rb - ra || b.generationIndex - a.generationIndex;
+        }),
+    [labBots, board]
+  );
+  const kidIds = kidBots.map((b) => b.id);
+
+  const categoryCounts: Record<Category, number> = { '5M': 0, '6M': 0, '8M': 0, T2: 0 };
+  for (const b of eligible) for (const c of categoryOf(b)) categoryCounts[c]++;
+
+  /** Eligible etter kategori (ingen valgt = alle). */
+  const inCategory = eligible.filter(
+    (b) => categories.length === 0 || categoryOf(b).some((c) => categories.includes(c))
+  );
 
   const filterNorm = filterText.trim().toLowerCase();
-  const visible = eligible.filter((b) => {
+  const visible = inCategory.filter((b) => {
     if (!filterNorm) return true;
     return (
       displayBotName(b.name).toLowerCase().includes(filterNorm) ||
@@ -211,17 +341,55 @@ export const MonradPanel: React.FC<MonradPanelProps> = ({ labBots }) => {
     );
   });
 
-  const shownRounds = status.config && setupLocked ? String(status.config.rounds) : roundsText;
-  const shownGpp = status.config && setupLocked ? String(status.config.gamesPerPairing) : gppText;
+  const eligibleIdSet = new Set(eligible.map((b) => b.id));
+  const participantCount = Math.max(MIN_BOTS, Math.trunc(Number(countText)) || MIN_BOTS);
+  /** Jevnt fordelt fra svakest til sterkest. */
+  const evenSpread = (): string[] => {
+    const pool = [...inCategory].reverse();
+    const len = pool.length;
+    const k = Math.min(participantCount, len);
+    const ids: string[] = [];
+    for (let i = 0; i < k; i++) {
+      const j = k === 1 ? 0 : Math.round((i * (len - 1)) / (k - 1));
+      ids.push(pool[j].id);
+    }
+    return ids;
+  };
+  /** Valgte lab-botter etter utvalgsmåte, antall og kategori. */
+  const chosenLab: string[] =
+    mode === 'top'
+      ? inCategory.slice(0, participantCount).map((b) => b.id)
+      : mode === 'even'
+        ? evenSpread()
+        : mode === 'all'
+          ? inCategory.map((b) => b.id)
+          : (selectedByBoard[board] ?? []).filter((id) => eligibleIdSet.has(id));
+  const selectedIds: string[] = setupLocked && status.config ? status.config.botIds : [...chosenLab, ...kidIds];
+  const selectedSet = new Set(selectedIds);
+
+  const setManual = (ids: string[]) => {
+    setSelectedByBoard((s) => ({ ...s, [board]: ids }));
+    setMode('manual');
+  };
+  const toggleBot = (id: string, checked: boolean) =>
+    setManual(checked ? [...chosenLab.filter((x) => x !== id), id] : chosenLab.filter((x) => x !== id));
+  const toggleCategory = (c: Category) =>
+    setCategories((cs) => (cs.includes(c) ? cs.filter((x) => x !== c) : [...cs, c]));
 
   // Start, pause, fortsett, stopp, ny turnering
   const handleStart = async () => {
     setActionError(null);
+    setRatingNote(null);
     try {
       const rounds = parseIntText(roundsText, 'Antall runder', 1);
-      const gp = parseIntText(gppText, 'Partier per oppgjør', 2);
-      if (gp % 2 !== 0) throw new Error('Partier per oppgjør må være et partall (halvparten med hver farge)');
-      await runner.start({ botIds: selectedIds, rounds, gamesPerPairing: gp, seed: MONRAD_DEFAULT_SEED });
+      const total = parseIntText(seriesText, 'Antall turneringer', 1);
+      await runner.start({
+        botIds: selectedIds,
+        rounds,
+        board,
+        seed: MONRAD_DEFAULT_SEED,
+        series: { total },
+      });
       setViewRound(null);
     } catch (err) {
       setActionError(errMsg(err));
@@ -234,13 +402,12 @@ export const MonradPanel: React.FC<MonradPanelProps> = ({ labBots }) => {
     runner.reset().catch((err: unknown) => setActionError(errMsg(err)));
   };
 
-  const toggleBot = (id: string, checked: boolean) => {
-    setExcluded((ex) => (checked ? ex.filter((x) => x !== id) : ex.includes(id) ? ex : [...ex, id]));
-  };
-
-  const visibleIds = visible.map((b) => b.id);
-  const selectVisible = () => setExcluded((ex) => ex.filter((x) => !visibleIds.includes(x)));
-  const removeVisible = () => setExcluded((ex) => Array.from(new Set([...ex, ...visibleIds])));
+  const shownRounds = status.config && setupLocked ? String(status.config.rounds) : roundsText;
+  const shownSeries = setupLocked && status.seriesTotal > 0 ? String(status.seriesTotal) : seriesText;
+  const labBotById = new Map<string, MonradBotInput>([...labBots, ...kidBots].map((b) => [b.id, b]));
+  const shownBotList: MonradBotInput[] = setupLocked
+    ? selectedIds.map((id) => labBotById.get(id)).filter((b): b is MonradBotInput => !!b)
+    : [...visible, ...kidBots];
 
   // Rundeoversikt
   const roundCount = state ? state.rounds.length : 0;
@@ -250,13 +417,41 @@ export const MonradPanel: React.FC<MonradPanelProps> = ({ labBots }) => {
   const seedOf = (id: string) => (state ? state.seedIndex[id] + 1 : 0);
 
   const gamesProgress = status.gamesTotal > 0 ? Math.min(100, (status.gamesDone / status.gamesTotal) * 100) : 0;
+  const boardLabel = BOARDS.find((b) => b.id === board)!.label;
+  const modeCls = (active: boolean) =>
+    `${btnBase} ${
+      active
+        ? 'bg-emerald-400 text-slate-950 border-emerald-300'
+        : 'bg-slate-900 border-slate-700 text-slate-300 hover:text-white hover:border-slate-500'
+    }`;
+  const chipCls = (active: boolean) =>
+    `px-2.5 py-1 rounded-lg text-xs font-semibold font-mono tabular-nums cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed ${
+      active ? 'bg-emerald-400 text-slate-950 font-bold' : 'text-slate-400 hover:text-white'
+    }`;
 
   return (
     <div className="bg-slate-900/90 border border-amber-400/35 rounded-2xl p-4 sm:p-5 flex flex-col gap-5">
-      {/* a) Overskrift */}
+      {/* a) Overskrift og brett */}
       <div className="flex flex-wrap items-center gap-2">
-        <h2 className="text-sm font-bold text-white">Monrad-turnering (sveitsisk) · 5×5</h2>
+        <h2 className="text-sm font-bold text-white">Monrad-turnering (sveitsisk) · {boardLabel}</h2>
         <MonradInfo />
+        <div className="flex items-center gap-1 bg-slate-950 p-1 rounded-xl border border-slate-800 ml-2">
+          {BOARDS.map((b) => (
+            <button
+              key={b.id}
+              type="button"
+              aria-pressed={board === b.id}
+              onClick={() => {
+                setBoard(b.id);
+                setViewRound(null);
+                setActionError(null);
+              }}
+              className={chipCls(board === b.id)}
+            >
+              {b.label}
+            </button>
+          ))}
+        </div>
       </div>
 
       {loadError && (
@@ -280,18 +475,31 @@ export const MonradPanel: React.FC<MonradPanelProps> = ({ labBots }) => {
               className={`w-24 ${inputClass}`}
             />
           </label>
-          <label className="flex flex-col gap-1 text-[11px] text-slate-400">
-            Partier per oppgjør
-            <input
-              type="number"
-              min={2}
-              step={2}
-              value={shownGpp}
-              disabled={setupLocked}
-              onChange={(e) => setGppText(e.target.value)}
-              className={`w-24 ${inputClass}`}
-            />
-          </label>
+          <div className="flex flex-col gap-1 text-[11px] text-slate-400">
+            Turneringer på rad
+            <div className="flex items-center gap-1">
+              <input
+                type="number"
+                min={1}
+                step={1}
+                value={shownSeries}
+                disabled={setupLocked}
+                onChange={(e) => setSeriesText(e.target.value)}
+                className={`w-20 ${inputClass}`}
+              />
+              {[1, 3, 5, 10].map((q) => (
+                <button
+                  key={q}
+                  type="button"
+                  disabled={setupLocked}
+                  onClick={() => setSeriesText(String(q))}
+                  className={chipCls(shownSeries === String(q))}
+                >
+                  {q}
+                </button>
+              ))}
+            </div>
+          </div>
           <div className="flex flex-wrap items-center gap-2">
             {status.running && !status.paused && (
               <button type="button" onClick={() => runner.pause()} className={btnSecondary}>
@@ -327,7 +535,7 @@ export const MonradPanel: React.FC<MonradPanelProps> = ({ labBots }) => {
               <button
                 type="button"
                 onClick={handleStart}
-                disabled={!loaded || selectedIds.length < 2}
+                disabled={!loaded || selectedIds.length < MIN_BOTS}
                 className={btnPrimary}
               >
                 <Play className="inline w-3.5 h-3.5 mr-1" />
@@ -342,55 +550,133 @@ export const MonradPanel: React.FC<MonradPanelProps> = ({ labBots }) => {
             {actionError}
           </div>
         )}
+        {ratingNote && (
+          <div className="rounded-lg border border-emerald-400/40 bg-emerald-500/10 px-3 py-2 text-xs text-emerald-200">
+            {ratingNote}
+          </div>
+        )}
+        {kidIds.length === 0 && !setupLocked && (
+          <div className="rounded-lg border border-amber-400/40 bg-amber-500/10 px-3 py-2 text-xs text-amber-200">
+            Ingen barnebotter finnes. Uten dem er det ikke noe anker, og ingen rating skrives til botene.
+          </div>
+        )}
 
-        {/* Utvalg av botter */}
+        {/* Utvalg av botter: 1 antall, 2 kategori, 3 utvalg */}
         <div className="flex flex-col gap-2 border border-slate-800 rounded-xl p-3">
-          <div className="flex flex-wrap items-center gap-2 justify-between">
-            <div className="text-xs text-slate-300">
-              <span className="font-bold text-white">{selectedIds.length}</span> av {eligible.length} 5×5 D0-botter
-              er med
-              {labBots.length > eligible.length && (
-                <span className="text-slate-500"> · {labBots.length - eligible.length} andre botter er ikke med</span>
-              )}
-            </div>
-            {!setupLocked && (
-              <div className="flex flex-wrap items-center gap-2">
+          {!setupLocked && (
+            <>
+              <div className="flex flex-wrap items-center gap-1.5">
+                <span className="text-xs font-bold text-white mr-1">1. Antall</span>
+                <input
+                  type="number"
+                  min={MIN_BOTS}
+                  value={countText}
+                  onChange={(e) => setCountText(e.target.value)}
+                  aria-label="Antall deltakere"
+                  className={`w-16 ${inputClass}`}
+                />
+                {[16, 8].map((q) => (
+                  <button
+                    key={q}
+                    type="button"
+                    onClick={() => setCountText(String(q))}
+                    className={chipCls(participantCount === q)}
+                  >
+                    {q}
+                  </button>
+                ))}
+                <span className="text-[11px] text-slate-500 ml-1">+ barnebottene ({kidIds.length}), alltid med.</span>
+              </div>
+              <div className="flex flex-wrap items-center gap-1 bg-slate-950 p-1 rounded-xl border border-slate-800 self-start">
+                <span className="text-[11px] text-slate-400 px-1.5">2. Kategori:</span>
+                {CATEGORIES.map((c) => (
+                  <button
+                    key={c}
+                    type="button"
+                    aria-pressed={categories.includes(c)}
+                    disabled={categoryCounts[c] === 0 && !categories.includes(c)}
+                    title={categoryCounts[c] === 0 ? `ingen ${c}-botter spiller ${boardLabel}` : undefined}
+                    onClick={() => toggleCategory(c)}
+                    className={chipCls(categories.includes(c))}
+                  >
+                    {c === 'T2' ? 'Test 2' : c} ({categoryCounts[c]})
+                  </button>
+                ))}
+                {categories.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => setCategories([])}
+                    className="px-2.5 py-1 rounded-lg text-xs font-semibold cursor-pointer text-sky-300 hover:text-sky-200"
+                  >
+                    Vis alle
+                  </button>
+                )}
+              </div>
+              <div className="flex flex-wrap items-center gap-1.5">
+                <span className="text-xs font-bold text-white mr-1">3. Utvalg</span>
+                <button type="button" onClick={() => setMode('top')} disabled={inCategory.length === 0} className={modeCls(mode === 'top')}>
+                  Topp N
+                </button>
+                <button type="button" onClick={() => setMode('even')} disabled={inCategory.length === 0} className={modeCls(mode === 'even')}>
+                  Jevnt utvalg
+                </button>
+                <button type="button" onClick={() => setMode('all')} disabled={inCategory.length === 0} className={modeCls(mode === 'all')}>
+                  Alle
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setManual([])}
+                  disabled={chosenLab.length === 0}
+                  className={btnSecondary}
+                >
+                  Fjern alle
+                </button>
                 <input
                   type="search"
                   value={filterText}
                   onChange={(e) => setFilterText(e.target.value)}
                   placeholder="Søk etter bot"
-                  className={`w-40 ${inputClass}`}
+                  className={`w-40 ml-2 ${inputClass}`}
                 />
-                <button type="button" onClick={selectVisible} disabled={visible.length === 0} className={btnSecondary}>
-                  Velg synlige
-                </button>
-                <button type="button" onClick={removeVisible} disabled={visible.length === 0} className={btnSecondary}>
-                  Fjern synlige
-                </button>
               </div>
+            </>
+          )}
+          <div className="text-xs text-slate-300">
+            <span className="font-bold text-white">{selectedIds.length}</span> botter er med
+            {!setupLocked && (
+              <span className="text-slate-500">
+                {' '}
+                ({chosenLab.length} valgt av {eligible.length} som kan spille {boardLabel} + {kidIds.length}{' '}
+                barnebotter). Du kan også krysse av en og en.
+              </span>
             )}
           </div>
-          {eligible.length === 0 ? (
-            <div className="text-xs text-slate-500">Ingen 5×5 D0-botter i botlisten.</div>
+          {eligible.length === 0 && !setupLocked ? (
+            <div className="text-xs text-slate-500">Ingen botter kan spille {boardLabel} (D0).</div>
           ) : (
             <div className="max-h-56 overflow-y-auto grid grid-cols-1 sm:grid-cols-2 gap-x-4 gap-y-1 pr-1">
-              {(setupLocked ? eligible.filter((b) => selectedSet.has(b.id)) : visible).map((b) => {
+              {shownBotList.map((b) => {
+                const isKid = b.isUserBot === true;
                 const checked = selectedSet.has(b.id);
+                const rating = isKid ? AVA_BOT_RATING : ratingOfBot(b);
                 return (
                   <label
                     key={b.id}
-                    className={`flex items-center gap-2 text-xs ${setupLocked ? 'text-slate-300' : 'text-slate-200 cursor-pointer'}`}
+                    className={`flex items-center gap-2 text-xs ${
+                      setupLocked || isKid ? 'text-slate-300' : 'text-slate-200 cursor-pointer'
+                    }`}
                   >
                     <input
                       type="checkbox"
                       checked={checked}
-                      disabled={setupLocked}
+                      disabled={setupLocked || isKid}
                       onChange={(e) => toggleBot(b.id, e.target.checked)}
                       className="accent-amber-400"
                     />
-                    <span className="truncate">{displayBotName(b.name)}</span>
-                    <span className="text-slate-500 shrink-0">{displayBotTag(b.mTag)}</span>
+                    <span className="truncate">{isKid ? `★ ${displayBotName(b.name)}` : displayBotName(b.name)}</span>
+                    <span className="text-slate-500 shrink-0">
+                      {isKid ? 'barnebot' : displayBotTag(b.mTag)} · {rating === null ? 'ikke målt' : rating}
+                    </span>
                   </label>
                 );
               })}
@@ -399,14 +685,14 @@ export const MonradPanel: React.FC<MonradPanelProps> = ({ labBots }) => {
         </div>
       </section>
 
-      {/* c) Fremdrift */}
+            {/* c) Fremdrift */}
       <section className="flex flex-col gap-2">
         <div className="flex flex-wrap items-center gap-x-5 gap-y-1 text-xs text-slate-300">
           <span>
             {status.complete
               ? `Ferdig etter ${status.roundsTotal} runder`
               : status.hasRun
-                ? `Runde ${status.currentRound} av ${status.roundsTotal}`
+                ? `${status.seriesTotal > 1 ? `Turnering ${status.seriesIndex} av ${status.seriesTotal} · ` : ''}Runde ${status.currentRound} av ${status.roundsTotal}`
                 : 'Ingen turnering startet'}
           </span>
           <span>

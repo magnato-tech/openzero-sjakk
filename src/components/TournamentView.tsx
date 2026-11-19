@@ -1600,7 +1600,7 @@ export const TournamentView: React.FC<TournamentViewProps> = ({
     return (
       <div className="w-full max-w-7xl mx-auto flex flex-col gap-5 py-2 animate-in fade-in duration-200">
         {modeToggle}
-        <MonradPanel labBots={labBots} />
+        <MonradPanel labBots={labBots} userBots={userBots} onUpdateLabBots={onUpdateLabBots} />
       </div>
     );
   }
@@ -1743,24 +1743,10 @@ export const TournamentView: React.FC<TournamentViewProps> = ({
             </button>
             <button
               type="button"
-              onClick={() => applyParticipantIds(selectTopRatedLabBotIds(16))}
-              className="px-2.5 py-1 rounded-lg bg-emerald-500/20 hover:bg-emerald-500/30 border border-emerald-400/40 text-emerald-200 text-xs font-mono cursor-pointer"
-            >
-              Topp 16
-            </button>
-            <button
-              type="button"
               onClick={() => applyParticipantIds([...DEFAULT_TOURNAMENT_BOT_IDS])}
               className="px-2.5 py-1 rounded-lg bg-sky-500/20 hover:bg-sky-500/30 border border-sky-400/40 text-sky-200 text-xs font-mono cursor-pointer"
             >
               8 botter
-            </button>
-            <button
-              type="button"
-              onClick={() => applyParticipantIds(selectTopRatedLabBotIds(8))}
-              className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-300 text-xs font-mono cursor-pointer"
-            >
-              Topp 8
             </button>
             <button
               type="button"
