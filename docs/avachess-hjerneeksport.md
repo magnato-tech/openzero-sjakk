@@ -21,7 +21,7 @@ Dette dokumentet erstatter forslaget `avachess-trained-bot.v1` med conv-nett. M�
 | Inndata | 13 plan × N×N | 335 tall (brikker, tellere, gjentakelser) for 5×5 |
 | Trekkregel | ikke spesifisert | Dybde D0: 1 halvtrekk fremover. D1: også motpartens svar. Matt i ett tas alltid, lik verdi avgjøres tilfeldig |
 | Brett | 5×5 først | 5×5 først (6×6 og 8×8 senere, egne rekker) |
-| Rating | partall 100–500, én per plass | samme hylleplasser, regnet ut fra målt Elo |
+| Rating | partall 100–2000, én per plass | samme hylleplasser, regnet ut fra målt Elo |
 | Vekter | JSON-tall | float32 som base64 (se 4.3) |
 | Overføring | ikke spesifisert | OpenZero sender (push) til AvaChess med `PUT` |
 
@@ -183,7 +183,7 @@ Mangler `searchDepth`, er hjernen D0.
 
 **Regler for feltene**
 
-- `rating` er hylleplassen: partall fra 100 til 500. Vi regner den ut fra den målte Elo-ratingen ved å runde til nærmeste partall. Hvis to hjerner lander på samme plass, sender vi bare den ene.
+- `rating` er hylleplassen: partall fra 100 til 2000. Vi regner den ut fra den målte Elo-ratingen ved å runde til nærmeste partall. Hvis to hjerner lander på samme plass, sender vi bare den ene.
 - `board` er brettformatet: `5x5`, `6x6`, `7x7` eller `8x8`. Hvert format har sin egen ratingskala.
 - `network` og `policy` er hjernen. Det er dette AvaChess kopierer inn i sin bot med samme `board` og `rating`.
 - Vi sender bare hjerner der ratingen er målt i en egen ratingturnering med fryste botter og barnebottene fast på 100. Hvilken bot hjernen kommer fra, og hvordan ratingen ble målt, holder vi rede på hos oss. Det sendes ikke.
@@ -210,7 +210,7 @@ OpenZero kjører bare lokalt på én PC og har ingen tjener. Dere kan derfor ikk
 | `PUT /brains/5x5/102?dryRun=true` | Validerer uten å lagre | `200` ok eller `400` feil |
 | `POST /brains:validate` | Som `dryRun`, men for en hel `.jsonl`-fil | `200` med resultat per linje |
 
-**Validering hos dere:** `schema`, `board`, `rating` (partall 100–500), `network.type`, `encoding`, `paramCount = 59649`, at base64 dekoder til 238 596 byte, at SHA-256 stemmer og at ingen verdi er NaN eller uendelig.
+**Validering hos dere:** `schema`, `board`, `rating` (partall 100–2000), `network.type`, `encoding`, `paramCount = 59649`, at base64 dekoder til 238 596 byte, at SHA-256 stemmer og at ingen verdi er NaN eller uendelig.
 
 **Idempotens:** samme pakke to ganger gir samme resultat. Vi sammenligner `sha256` fra `GET /brains` og sender bare plasser som er nye eller endret.
 

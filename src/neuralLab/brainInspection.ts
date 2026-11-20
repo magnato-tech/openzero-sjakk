@@ -145,9 +145,9 @@ export function kFactorForGames(games: number): number {
   return 8;
 }
 
-/** Plass i eksporten for en rating: jevn, mellom 100 og 500. */
+/** Plass i eksporten for en rating: jevn, mellom 100 og 2000. */
 export function shelfSlotForRating(rating: number): number {
-  return Math.min(500, Math.max(100, 2 * Math.round(rating / 2)));
+  return Math.min(2000, Math.max(100, 2 * Math.round(rating / 2)));
 }
 
 /** Minste antall ratingpartier i et brettformat før ratingen registreres (NSF krever 5; vi bruker 10). */

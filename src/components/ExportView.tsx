@@ -24,6 +24,7 @@ import type {
   ShelfPlan,
 } from '../services/avachessBrainExport';
 import { soundEffects } from '../audio/soundFx';
+import { Export8MV2Panel } from './Export8MV2Panel';
 import { displayBotName, displayBotTag } from '../neuralLab/botDisplayName';
 
 interface ExportViewProps {
@@ -32,8 +33,8 @@ interface ExportViewProps {
 
 type ShelfGroup = ShelfPlan['groups'][number];
 
-/** Alle plasser på ratingstigen, 100 til 500 med steg 2. */
-const SHELF_SLOTS: number[] = Array.from({ length: 201 }, (_, i) => 100 + i * 2);
+/** Alle plasser på ratingstigen, 100 til 2000 med steg 2. */
+const SHELF_SLOTS: number[] = Array.from({ length: 951 }, (_, i) => 100 + i * 2);
 const ZERO_ID = '__nullvekter__';
 const ENDELIG_MIN_GAMES = 30;
 const MIN_GAMES_OPTIONS: number[] = [10, 30, 50];
@@ -417,7 +418,7 @@ export const ExportView: React.FC<ExportViewProps> = ({ labBots }) => {
         <div className="flex flex-col gap-1">
           <h2 className="text-base sm:text-lg font-bold text-white">Ratingstigen</h2>
           <p className="text-xs text-slate-400">
-            Hver rute er en plass, fra 100 til 500. Klikk på en plass for å se hvilken bot som ligger der.
+            Hver rute er en plass, fra 100 til 2000. Klikk på en plass for å se hvilken bot som ligger der.
           </p>
         </div>
 
@@ -620,6 +621,9 @@ export const ExportView: React.FC<ExportViewProps> = ({ labBots }) => {
           )}
         </div>
       </section>
+
+      <Export8MV2Panel labBots={labBots} family="8x8-m" />
+      <Export8MV2Panel labBots={labBots} family="8x8-v2" />
     </div>
   );
 };

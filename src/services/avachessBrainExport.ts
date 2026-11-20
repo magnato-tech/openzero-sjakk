@@ -281,8 +281,8 @@ export async function verifyBrainPackage(
   }
 
   const r = pkg.rating;
-  if (!Number.isInteger(r) || r % 2 !== 0 || r < 100 || r > 500) {
-    errors.push(`Rating ${r} er ikke et partall mellom 100 og 500.`);
+  if (!Number.isInteger(r) || r % 2 !== 0 || r < 100 || r > 2000) {
+    errors.push(`Rating ${r} er ikke et partall mellom 100 og 2000.`);
   }
 
   return errors;
