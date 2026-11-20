@@ -42,7 +42,7 @@ for (const [name, bot, params, dim, count, family] of [
   ['8M', mkM(), p1, 842, 124545, '8x8-m'],
 ] as const) {
   const pkg = await buildBrainPackage8x8(bot);
-  check(`${name}: skjema`, pkg.schema === 'openzero-brain.v2' && pkg.board === '8x8' && pkg.family === family &&
+  check(`${name}: skjema`, pkg.schema === (family === '8x8-v2' ? 'openzero-brain.v2' : 'openzero-brain.v1') && pkg.board === (family === '8x8-v2' ? '8x8-v2' : '8x8') &&
     pkg.network.inputDim === dim && pkg.network.paramCount === count);
   check(`${name}: verifisering uten feil`, (await verifyBrainPackage8x8(pkg, params)).length === 0);
   const bad = { ...pkg, network: { ...pkg.network, sha256: '0'.repeat(64) } };

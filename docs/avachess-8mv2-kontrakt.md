@@ -3,16 +3,16 @@
 **Dato:** 20. november 2026 · **Fra:** OpenZero · **Til:** AvaChess-teamet
 Tillegg til `avachess-hjerneeksport.md` (versjon 2-utkast). Den gjelder 5×5 med 335 inntak. Dette dokumentet gjelder **8MV2**: en 8×8-hjerne som i tillegg til brikkene får objektive sjakkfakta som inntak.
 
-## 0. To separate familier på 8×8
+## 0. To separate biblioteker på 8×8 (oppdatert 20.11.2026)
 
-8×8 eksporteres i **to separate biblioteker**, med hver sin fil og hvert sitt endepunkt, fordi nettene har ulikt inntak og ulik spillkode:
+AvaChess har allerede biblioteket `/api/bot-library/v1` (se `docs/avachess-endringer-v2.md` for det som må endres). 8×8 eksporteres i **to separate filer og biblioteker**, fordi nettene har ulikt inntak og ulik spillkode:
 
-| Familie (`family`) | Bot | Inntak | Parametre | `encoding` | Sti |
+| Bot | `board` i stien | `schema` | Inntak | Parametre | `encoding` |
 |---|---|---|---|---|---|
-| `8x8-m` | 8M | 842 | 124 545 | `openzero-8x8-state842.v1` | `/brains/8x8-m/{rating}` |
-| `8x8-v2` | 8MV2 | 2122 | 288 385 | `openzero-8x8-state2122-d.v1` | `/brains/8x8-v2/{rating}` |
+| 8M | `8x8` | `openzero-brain.v1` | 842 | 124 545 | `openzero-8x8-state842.v1` (støttet allerede hos AvaChess) |
+| 8MV2 | `8x8-v2` | `openzero-brain.v2` | 2122 | 288 385 | `openzero-8x8-state2122-d.v1` |
 
-Pakken har feltet `"family"`. Den samme ratingen kan finnes i begge bibliotekene uten å kollidere. 5×5 er uendret. Resten av dokumentet beskriver 8MV2 (`8x8-v2`); for `8x8-m` gjelder det samme, men med 842 inntak uten faktaplan (kapittel 4 punkt 3 faller bort) og 124 545 parametre (498 180 byte, `W1[j × 842 + i]`).
+Samme rating kan finnes i begge uten å kollidere. 5×5 er uendret. Resten av dokumentet beskriver 8MV2; for 8M gjelder det samme med 842 inntak uten faktaplan og 124 545 parametre. Ratingstigen er partall fra 100 til 2000.
 
 ## 1. Hva er annerledes
 
@@ -34,8 +34,7 @@ Pakken har feltet `"family"`. Den samme ratingen kan finnes i begge bibliotekene
 ```json
 {
   "schema": "openzero-brain.v2",
-  "board": "8x8",
-  "family": "8x8-v2",
+  "board": "8x8-v2",
   "rating": 418,
   "network": {
     "type": "openzero-mlp-value.v1",
@@ -54,27 +53,13 @@ Pakken har feltet `"family"`. Den samme ratingen kan finnes i begge bibliotekene
 
 Vektene er én vektor, float32 little-endian, base64, med SHA-256 av de rå bytene (288 385 × 4 = 1 153 540 byte). Rekkefølge: `W1[j × 2122 + i]` (j = skjult enhet 0–127), `b1` (128), `W2[k × 128 + j]`, `b2` (128), `W3` (128), `b3` (1). Beregning som i v1: `ReLU, ReLU, tanh`.
 
-Pakken lastes ned fra OpenZero (Eksport-fanen, seksjonene «8M» og «8MV2»), som én JSONL-fil med én linje. En bot kan bare lastes ned når den har **målt rating på 8×8** (minst 10 ratingpartier). Rating i pakken er ratingen rundet til nærmeste partall.
+Pakken lastes ned fra OpenZero (Eksport-fanen, brett 8×8, Type 8M eller 8MV2), som én JSONL-fil med én linje. En bot kan bare lastes ned når den har **målt rating på 8×8** (minst 10 ratingpartier). Rating i pakken er ratingen rundet til nærmeste partall.
 
-## 3. Endepunkter AvaChess må lage
+## 3. Endepunkter
 
-Samme mønster som i v1-dokumentet, med to endringer: stien har familien (`8x8-m` eller `8x8-v2`) i stedet for brettet, og serveren må godta `schema: "openzero-brain.v2"`. Base-URL og autentisering som i v1 (`Authorization: Bearer <nøkkel>`, én base-URL for staging og én for produksjon). Tabellen viser `8x8-v2`; `8x8-m` har nøyaktig de samme endepunktene med `8x8-m` i stien.
+Endepunktene finnes allerede i AvaChess (`/api/bot-library/v1`: `GET /brains?board=`, `GET|PUT /brains/{board}/{rating}`, `?dryRun=true`, `POST /brains:validate`, Bearer-nøkkel). Det som må endres for 8MV2 (nytt brett `8x8-v2`, schema v2, rating til 2000, lagring av pakker over 1 MiB) står i `docs/avachess-endringer-v2.md`.
 
-| Metode og sti | Hva det gjør | Svar |
-|---|---|---|
-| `GET /brains?family=8x8-v2` | Liste over plassene som finnes | `200` `[{ "rating": 418, "sha256": "…", "importedAtIso": "…" }]` |
-| `GET /brains/8x8-v2/418` | Én hel pakke, for kontroll | `200` pakke · `404` hvis tom |
-| `PUT /brains/8x8-v2/418` | Laster opp eller erstatter én plass. Body = pakken. `family` og `rating` i body må være lik stien | `200` lagret · `400` valideringsfeil med liste · `401`/`403` nøkkel |
-| `PUT /brains/8x8-v2/418?dryRun=true` | Validerer uten å lagre | `200` ok eller `400` |
-| `POST /brains:validate` | Validerer en hel `.jsonl`-fil (hver linje går til sin familie etter `family`) | `200` resultat per linje |
-
-**Validering for v2:** `schema = openzero-brain.v2`, `board = 8x8`, `rating` er partall 100–2000, `network.type = openzero-mlp-value.v1`, `encoding = openzero-8x8-state2122-d.v1`, `inputDim = 2122`, `paramCount = 288385`, base64 gir 1 153 540 byte, SHA-256 stemmer, ingen NaN eller uendelig.
-
-**Størrelse:** en pakke er ca. 1,54 MB som tekst. Det er over 1 MiB-grensen for et Firestore-dokument. Lagre derfor `paramsF32Base64` i fillager (Cloud Storage) eller del den i biter, og behold metadata (`rating`, `sha256`, `paramCount`) i dokumentet. Dette må AvaChess avgjøre. Hvis `PUT` skal ta imot hele pakken, må body-grensen være minst 2 MB.
-
-**Idempotens og erstatning:** som i v1 (`sha256` sammenlignes, samme `(board, rating)` erstatter forrige).
-
-**Fil som reserve:** `openzero-brain-8x8-v2-<rating>-<bot>-<dato>.jsonl` og `openzero-brain-8x8-m-<rating>-<bot>-<dato>.jsonl`, én fil per familie.
+**Fil som import:** `openzero-brain-8x8-v2-<rating>-<bot>-<dato>.jsonl` og `openzero-brains-8x8-v2-<dato>[-PROVE].jsonl` (8MV2), tilsvarende `8x8-m` i filnavnet for 8M.
 
 ## 4. Det AvaChess må lage i selve spillet
 

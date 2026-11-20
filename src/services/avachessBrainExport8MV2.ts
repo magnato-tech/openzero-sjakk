@@ -21,10 +21,14 @@ import {
  * Eksport av 8×8-hjerner til AvaChess, i to familier med hvert sitt bibliotek:
  *  - '8x8-m':  8M, 842 inntak, 124 545 parametre (vanlig inntak)
  *  - '8x8-v2': 8MV2, 2122 inntak (inntakssett D med sjakkfakta), 288 385 parametre
- * Pakkeformat `openzero-brain.v2` (feltet `family` skiller dem), beskrevet i docs/avachess-8mv2-kontrakt.md.
+ * Pakkeformat følger AvaChess sitt eksisterende bibliotek (`/api/bot-library/v1`, `board` i stien):
+ *  - 8M:   `openzero-brain.v1`, board '8x8' (AvaChess støtter dette allerede)
+ *  - 8MV2: `openzero-brain.v2`, board '8x8-v2' (nytt)
+ * Beskrevet i docs/avachess-8mv2-kontrakt.md og docs/avachess-endringer-v2.md.
  * Rating er påkrevd: en bot uten målt rating på 8×8 kan ikke eksporteres. Bare D0 eksporteres.
  */
 
+export const BRAIN_V1_SCHEMA = 'openzero-brain.v1';
 export const BRAIN_V2_SCHEMA = 'openzero-brain.v2';
 export const ENCODING_8MV2 = 'openzero-8x8-state2122-d.v1';
 export const ENCODING_8M = 'openzero-8x8-state842.v1';
@@ -33,6 +37,9 @@ export type Family8x8 = '8x8-m' | '8x8-v2';
 
 export interface FamilyInfo {
   family: Family8x8;
+  /** Pakkens schema og board-verdi (AvaChess sin sti: /brains/<board>/<rating>). */
+  schema: typeof BRAIN_V1_SCHEMA | typeof BRAIN_V2_SCHEMA;
+  board: '8x8' | '8x8-v2';
   label: string;
   encoding: string;
   inputDim: number;
@@ -40,14 +47,13 @@ export interface FamilyInfo {
 }
 
 export const FAMILY_INFO: Record<Family8x8, FamilyInfo> = {
-  '8x8-m': { family: '8x8-m', label: '8M', encoding: ENCODING_8M, inputDim: INPUT_DIM_8X8, paramCount: TOTAL_PARAMS_8X8 },
-  '8x8-v2': { family: '8x8-v2', label: '8MV2', encoding: ENCODING_8MV2, inputDim: 2122, paramCount: PARAMS_8MV2_D },
+  '8x8-m': { family: '8x8-m', schema: BRAIN_V1_SCHEMA, board: '8x8', label: '8M', encoding: ENCODING_8M, inputDim: INPUT_DIM_8X8, paramCount: TOTAL_PARAMS_8X8 },
+  '8x8-v2': { family: '8x8-v2', schema: BRAIN_V2_SCHEMA, board: '8x8-v2', label: '8MV2', encoding: ENCODING_8MV2, inputDim: 2122, paramCount: PARAMS_8MV2_D },
 };
 
 export interface BrainPackageV2 {
-  schema: typeof BRAIN_V2_SCHEMA;
-  board: '8x8';
-  family: Family8x8;
+  schema: typeof BRAIN_V1_SCHEMA | typeof BRAIN_V2_SCHEMA;
+  board: '8x8' | '8x8-v2';
   rating: number;
   network: {
     type: 'openzero-mlp-value.v1';
@@ -146,9 +152,8 @@ export async function buildBrainPackage8x8(bot: LabTournamentBot): Promise<Brain
   const rating = ratingSlot8MV2(getBotFormatRating(bot, '8x8') as number);
   const { base64, bytes } = encodeParams(bot.weights.params, info.paramCount);
   return {
-    schema: BRAIN_V2_SCHEMA,
-    board: '8x8',
-    family: info.family,
+    schema: info.schema,
+    board: info.board,
     rating,
     network: {
       type: 'openzero-mlp-value.v1',
@@ -189,8 +194,10 @@ export async function verifyBrainPackage8x8(
   originalParams: ArrayLike<number>
 ): Promise<string[]> {
   const errors: string[] = [];
-  const info = FAMILY_INFO[pkg.family];
-  if (!info) return [`Ukjent familie ${String(pkg.family)}.`];
+  const family: Family8x8 | null = pkg.board === '8x8' ? '8x8-m' : pkg.board === '8x8-v2' ? '8x8-v2' : null;
+  if (!family) return [`Ukjent brett ${String(pkg.board)}.`];
+  const info = FAMILY_INFO[family];
+  if (pkg.schema !== info.schema) errors.push(`Schema ${pkg.schema} stemmer ikke med ${info.board} (forventet ${info.schema}).`);
   if (pkg.network.encoding !== info.encoding || pkg.network.inputDim !== info.inputDim) {
     errors.push('Koding eller inntaksantall stemmer ikke med familien.');
   }
@@ -217,8 +224,8 @@ export async function verifyBrainPackage8x8(
       break;
     }
   }
-  const a = startPositionValue(pkg.family, decoded);
-  const b = startPositionValue(pkg.family, Float32Array.from(originalParams));
+  const a = startPositionValue(family, decoded);
+  const b = startPositionValue(family, Float32Array.from(originalParams));
   if (!Object.is(a, b)) errors.push(`Startstilling gir ulik vurdering etter tilbakelesing (${a} mot ${b}).`);
   if (!Number.isInteger(pkg.rating) || pkg.rating % 2 !== 0 || pkg.rating < 100 || pkg.rating > 2000) {
     errors.push(`Rating ${pkg.rating} er ikke et partall mellom 100 og 2000.`);
@@ -240,7 +247,7 @@ export async function buildSingleBrainFile8x8(
   const date = `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
   return {
     text: errors.length > 0 ? '' : JSON.stringify(pkg) + '\n',
-    filename: `openzero-brain-${pkg.family}-${pkg.rating}-${bot.mTag}-${date}.jsonl`,
+    filename: `openzero-brain-${FAMILY_INFO[familyOfBot(bot) as Family8x8].family}-${pkg.rating}-${bot.mTag}-${date}.jsonl`,
     errors,
     sha256: pkg.network.sha256,
     rating: pkg.rating,

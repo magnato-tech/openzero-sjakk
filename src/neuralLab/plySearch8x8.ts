@@ -39,6 +39,8 @@ import {
   selectMoveNative8x8,
 } from './eightByEightBrain';
 import type { EncodeNet8x8 } from './eightByEightBrain';
+import { orderMovesForcedFirst } from './moveOrdering8x8';
+import type { TrusselModus8x8 } from './moveOrdering8x8';
 
 /** Resultat i samme form som D0/D1 (selectMoveNative8x8). */
 export type Select8x8 = ReturnType<typeof selectMoveNative8x8>;
@@ -58,6 +60,23 @@ const PROMO_ORDER_BONUS = 50;
 const VICTIM_VALUE: Record<string, number> = { p: 1, n: 3, b: 3, r: 5, q: 9, k: 0 };
 const ATTACKER_VALUE: Record<string, number> = { N: 3, B: 3, R: 5, Q: 9, K: 10 };
 
+/** Valg for trekkrekkefølgen (plan 040, steg 1). Gir bare fart, aldri en annen score. */
+export interface PlyOptions8x8 {
+  /** Tvungne trekk først i alle noder (moveOrdering8x8). Av gir dagens rekkefølge. */
+  forcedFirst?: boolean;
+  /** Mattrusseldeteksjon: av, bare ved roten, eller i alle noder. */
+  mateThreat?: TrusselModus8x8;
+  /** Deteksjon av våre trusler: av, bare ved roten, eller i alle noder. */
+  ourThreats?: TrusselModus8x8;
+}
+
+/** Standardverdier. Settes etter målingen i src/neuralLab/tests/benchPly8x8.mts. */
+export const DEFAULT_PLY_OPTIONS_8X8: Required<PlyOptions8x8> = {
+  forcedFirst: false,
+  mateThreat: 'root',
+  ourThreats: 'root',
+};
+
 interface SearchCtx {
   chess: Chess;
   net: MlpValueNetwork;
@@ -70,6 +89,9 @@ interface SearchCtx {
   canAbort: boolean;
   aborted: boolean;
   nodes: number;
+  forcedFirst: boolean;
+  mateThreat: TrusselModus8x8;
+  ourThreats: TrusselModus8x8;
 }
 
 /** Koder for 842-nett: samme som selectMoveNative8x8 bruker når encodeV2 ikke er gitt. */
@@ -130,7 +152,10 @@ function negamax(ctx: SearchCtx, d: number, ply: number, alpha: number, beta: nu
   if (d === 0) return leafValue(ctx);
 
   let best = -Infinity;
-  for (const san of orderedMoves(chess)) {
+  const rekkefolge = ctx.forcedFirst
+    ? orderMovesForcedFirst(chess, { prevBestSan: null, mateThreat: ctx.mateThreat, ourThreats: ctx.ourThreats, isRoot: false })
+    : orderedMoves(chess);
+  for (const san of rekkefolge) {
     chess.move(san);
     let v = -negamax(ctx, d - 1, ply + 1, -beta, -alpha);
     // Matt-trekk har «#» i SAN. Seieren gir tillegg fra halvtrekk 3 fra roten.
@@ -151,6 +176,8 @@ function negamax(ctx: SearchCtx, d: number, ply: number, alpha: number, beta: nu
  *
  * `encode` er koderen for inntaket (encodeStateForNet8x8). Den kan utelates for 842-nett.
  * `timeLimitMs` er valgfri. Dybde 1 avbrytes aldri.
+ * `options` styrer trekkrekkefølgen. Med forcedFirst av brukes dagens rekkefølge uendret.
+ * Rekkefølgen endrer aldri scorene: ved roten brukes fullt vindu, og alle rottrekk får nøyaktig score.
  */
 export function selectMoveForBotPly8x8(
   chess: Chess,
@@ -161,8 +188,12 @@ export function selectMoveForBotPly8x8(
   tieBreakNoise: number,
   repetitionCounts: Map<string, number>,
   encode?: EncodeNet8x8,
-  timeLimitMs?: number
+  timeLimitMs?: number,
+  options?: PlyOptions8x8
 ): PlySelection8x8 {
+  const forcedFirst = options?.forcedFirst ?? DEFAULT_PLY_OPTIONS_8X8.forcedFirst;
+  const mateThreat = options?.mateThreat ?? DEFAULT_PLY_OPTIONS_8X8.mateThreat;
+  const ourThreats = options?.ourThreats ?? DEFAULT_PLY_OPTIONS_8X8.ourThreats;
   const v2 = isNet8x8V2(net);
   if (!v2 && net.inputDim !== INPUT_DIM_8X8) {
     throw new Error('selectMoveForBotPly8x8 krever en 8×8-hjerne (842 eller 2122 inntak)');
@@ -193,6 +224,9 @@ export function selectMoveForBotPly8x8(
     canAbort: false,
     aborted: false,
     nodes: 0,
+    forcedFirst,
+    mateThreat,
+    ourThreats,
   };
 
   // Rotklassifisering, som D0/D1: terminal etter trekket (isGameOver) og matt (isCheckmate)
@@ -215,7 +249,21 @@ export function selectMoveForBotPly8x8(
   for (let d = 1; d <= maxPly; d++) {
     ctx.canAbort = completedDepth >= 1;
     const dScores: number[] = new Array(legal.length);
-    for (let i = 0; i < legal.length; i++) {
+    // Rotrekkenes rekkefølge. Påvirker bare hvilket trekk som undersøkes først, ikke scorene.
+    let rootOrder: number[] = legal.map((_, i) => i);
+    if (forcedFirst) {
+      let prevBestSan: string | null = null;
+      if (d > 1) {
+        let bi = 0;
+        for (let i = 1; i < scores.length; i++) if (scores[i] > scores[bi]) bi = i;
+        prevBestSan = legal[bi].san;
+      }
+      const sanIdx = new Map<string, number>(legal.map((m, i) => [m.san, i] as const));
+      rootOrder = orderMovesForcedFirst(chess, { prevBestSan, mateThreat, ourThreats, isRoot: true }).map(
+        (san) => sanIdx.get(san) as number
+      );
+    }
+    for (const i of rootOrder) {
       chess.move(legal[i]);
       // Rotverdi: −V(etter trekket, d−1). Terminal etter trekket gir +1 ved matt og 0 ved remis.
       dScores[i] = -negamax(ctx, d - 1, 1, -Infinity, Infinity);
