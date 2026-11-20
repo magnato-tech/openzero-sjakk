@@ -236,6 +236,7 @@ export const MonradPanel: React.FC<MonradPanelProps> = ({ labBots, userBots = []
   const [categories, setCategories] = useState<Category[]>([]);
   /** Utvalgsmåte. Topp N, Jevnt utvalg og Alle følger antallet og kategorien med en gang. Manuelt = avkrysset en og en. */
   const [mode, setMode] = useState<'top' | 'even' | 'all' | 'manual'>('top');
+  const [excludedKids, setExcludedKids] = useState<Set<string>>(() => new Set());
   /** Manuelt valg (uten barnebotter) per brett. */
   const [selectedByBoard, setSelectedByBoard] = useState<Record<MonradBoard, string[] | null>>({
     '5x5': null,
@@ -327,6 +328,8 @@ export const MonradPanel: React.FC<MonradPanelProps> = ({ labBots, userBots = []
     [labBots, board]
   );
   const kidIds = kidBots.map((b) => b.id);
+  /** Barnebotter brukeren har tatt bort (alle er med som standard). Minst én må være med: de er ankeret på 100. */
+  const activeKidIds = kidIds.filter((id) => !excludedKids.has(id));
 
   const categoryCounts: Record<Category, number> = { '5M': 0, '5MV2': 0, '6M': 0, '6MV2': 0, '8M': 0, '8MV2': 0, T2: 0 };
   for (const b of eligible) for (const c of categoryOf(b)) categoryCounts[c]++;
@@ -368,9 +371,16 @@ export const MonradPanel: React.FC<MonradPanelProps> = ({ labBots, userBots = []
         : mode === 'all'
           ? inCategory.map((b) => b.id)
           : (selectedByBoard[board] ?? []).filter((id) => eligibleIdSet.has(id));
-  const selectedIds: string[] = setupLocked && status.config ? status.config.botIds : [...chosenLab, ...kidIds];
+  const selectedIds: string[] = setupLocked && status.config ? status.config.botIds : [...chosenLab, ...activeKidIds];
   const selectedSet = new Set(selectedIds);
 
+  const toggleKid = (id: string, checked: boolean) =>
+    setExcludedKids((prev) => {
+      const next = new Set(prev);
+      if (checked) next.delete(id);
+      else if (activeKidIds.length > 1) next.add(id);
+      return next;
+    });
   const setManual = (ids: string[]) => {
     setSelectedByBoard((s) => ({ ...s, [board]: ids }));
     setMode('manual');
@@ -589,7 +599,7 @@ export const MonradPanel: React.FC<MonradPanelProps> = ({ labBots, userBots = []
                     {q}
                   </button>
                 ))}
-                <span className="text-[11px] text-slate-500 ml-1">+ barnebottene ({kidIds.length}), alltid med.</span>
+                <span className="text-[11px] text-slate-500 ml-1">+ barnebotter ({activeKidIds.length} av {kidIds.length} er med, minst én). Kryss av nedenfor.</span>
               </div>
               <div className="flex flex-wrap items-center gap-1 bg-slate-950 p-1 rounded-xl border border-slate-800 self-start">
                 <span className="text-[11px] text-slate-400 px-1.5">2. Kategori:</span>
@@ -650,8 +660,8 @@ export const MonradPanel: React.FC<MonradPanelProps> = ({ labBots, userBots = []
             {!setupLocked && (
               <span className="text-slate-500">
                 {' '}
-                ({chosenLab.length} valgt av {eligible.length} som kan spille {boardLabel} + {kidIds.length}{' '}
-                barnebotter). Du kan også krysse av en og en.
+                ({chosenLab.length} valgt av {eligible.length} som kan spille {boardLabel} + {activeKidIds.length}{' '}
+                av {kidIds.length} barnebotter). Du kan krysse av en og en, også barnebottene (minst én må være med).
               </span>
             )}
           </div>
@@ -667,14 +677,14 @@ export const MonradPanel: React.FC<MonradPanelProps> = ({ labBots, userBots = []
                   <label
                     key={b.id}
                     className={`flex items-center gap-2 text-xs ${
-                      setupLocked || isKid ? 'text-slate-300' : 'text-slate-200 cursor-pointer'
+                      setupLocked || (isKid && checked && activeKidIds.length <= 1) ? 'text-slate-300' : 'text-slate-200 cursor-pointer'
                     }`}
                   >
                     <input
                       type="checkbox"
                       checked={checked}
-                      disabled={setupLocked || isKid}
-                      onChange={(e) => toggleBot(b.id, e.target.checked)}
+                      disabled={setupLocked || (isKid && checked && activeKidIds.length <= 1)}
+                      onChange={(e) => (isKid ? toggleKid(b.id, e.target.checked) : toggleBot(b.id, e.target.checked))}
                       className="accent-amber-400"
                     />
                     <span className="truncate">{isKid ? `★ ${displayBotName(b.name)}` : displayBotName(b.name)}</span>
