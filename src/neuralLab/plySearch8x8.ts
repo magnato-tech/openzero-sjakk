@@ -72,7 +72,7 @@ export interface PlyOptions8x8 {
 
 /** Standardverdier. Settes etter målingen i src/neuralLab/tests/benchPly8x8.mts. */
 export const DEFAULT_PLY_OPTIONS_8X8: Required<PlyOptions8x8> = {
-  forcedFirst: false,
+  forcedFirst: true, // på etter bestilling 20.11.2026; målt: ca. 11 % færre noder, men tregere i tid (klassifiseringen bruker chess.js), se plan 040 steg 2
   mateThreat: 'root',
   ourThreats: 'root',
 };
