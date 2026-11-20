@@ -24,14 +24,24 @@ import type {
   ShelfPlan,
 } from '../services/avachessBrainExport';
 import { soundEffects } from '../audio/soundFx';
-import { Export8MV2Panel } from './Export8MV2Panel';
 import { displayBotName, displayBotTag } from '../neuralLab/botDisplayName';
+import {
+  planShelf8x8,
+  buildShelfFile8x8,
+  shaForBot8x8,
+  shelfFilename8x8,
+  FAMILY_INFO,
+} from '../services/avachessBrainExport8MV2';
+import type { Family8x8 } from '../services/avachessBrainExport8MV2';
 
 interface ExportViewProps {
   labBots: LabTournamentBot[];
 }
 
 type ShelfGroup = ShelfPlan['groups'][number];
+type BoardChoice = '5x5' | '8x8';
+/** 8×8-familiene i valgrekkefølge: 8M først (standard), så 8MV2. */
+const FAMILY_CHOICES: Family8x8[] = ['8x8-m', '8x8-v2'];
 
 /** Alle plasser på ratingstigen, 100 til 2000 med steg 2. */
 const SHELF_SLOTS: number[] = Array.from({ length: 951 }, (_, i) => 100 + i * 2);
@@ -87,6 +97,8 @@ function pickCandidate(group: ShelfGroup, choice: Record<number, string>): Shelf
 }
 
 export const ExportView: React.FC<ExportViewProps> = ({ labBots }) => {
+  const [board, setBoard] = useState<BoardChoice>('5x5');
+  const [family8, setFamily8] = useState<Family8x8>('8x8-m');
   const [minGames, setMinGames] = useState<number>(30);
   const [kind, setKind] = useState<'prove' | 'endelig'>('prove');
   const [choice, setChoice] = useState<Record<number, string>>({});
@@ -97,9 +109,14 @@ export const ExportView: React.FC<ExportViewProps> = ({ labBots }) => {
   const [status, setStatus] = useState<string | null>(null);
   const [errors, setErrors] = useState<string[]>([]);
 
+  const isEight = board === '8x8';
+
   const plan = useMemo(
-    () => planShelf(labBots, { board: '5x5', minGames, depth: 0 }),
-    [labBots, minGames]
+    () =>
+      isEight
+        ? planShelf8x8(labBots, family8, minGames)
+        : planShelf(labBots, { board: '5x5', minGames, depth: 0 }),
+    [labBots, minGames, isEight, family8]
   );
   const groupBySlot = useMemo(
     () => new Map(plan.groups.map((g) => [g.slot, g] as const)),
@@ -113,33 +130,46 @@ export const ExportView: React.FC<ExportViewProps> = ({ labBots }) => {
   // Kontrollsum per valgt bot (samme tall som i fila). Beregnes asynkront.
   useEffect(() => {
     let cancelled = false;
-    const todo: { id: string; params: ArrayLike<number> }[] = [
-      { id: ZERO_ID, params: zeroParams() },
-      ...picked.map((c) => ({ id: c.bot.id, params: c.bot.weights.params })),
-    ];
     (async () => {
       const computed: Record<string, string> = {};
-      for (const t of todo) computed[t.id] = await slotSha256(t.params);
+      if (isEight) {
+        // 8×8: sjekksummen tas fra pakken, slik den står i fila. 'ukjent' hvis pakken ikke kan lages.
+        for (const c of picked) {
+          try {
+            computed[c.bot.id] = await shaForBot8x8(c.bot);
+          } catch {
+            computed[c.bot.id] = 'ukjent';
+          }
+        }
+      } else {
+        const todo: { id: string; params: ArrayLike<number> }[] = [
+          { id: ZERO_ID, params: zeroParams() },
+          ...picked.map((c) => ({ id: c.bot.id, params: c.bot.weights.params })),
+        ];
+        for (const t of todo) computed[t.id] = await slotSha256(t.params);
+      }
       if (!cancelled) setShaByBot((prev) => ({ ...prev, ...computed }));
     })();
     return () => {
       cancelled = true;
     };
-  }, [picked]);
+  }, [picked, isEight]);
 
-  const shaReady = picked.every((c) => !!shaByBot[c.bot.id]) && !!shaByBot[ZERO_ID];
+  // 8×8 har ingen nullvektbot på plass 100, så bare 5×5 venter på den.
+  const shaReady = picked.every((c) => !!shaByBot[c.bot.id]) && (isEight || !!shaByBot[ZERO_ID]);
 
   const currentSlots: ExportSlotInput[] | null = useMemo(() => {
     if (!shaReady) return null;
-    return [
-      { slot: 100, botId: ZERO_ID, sha256: shaByBot[ZERO_ID] },
-      ...picked.map((c) => ({ slot: c.slot, botId: c.bot.id, sha256: shaByBot[c.bot.id] })),
-    ];
-  }, [shaReady, picked, shaByBot]);
+    const pickedSlots = picked.map((c) => ({ slot: c.slot, botId: c.bot.id, sha256: shaByBot[c.bot.id] }));
+    return isEight ? pickedSlots : [{ slot: 100, botId: ZERO_ID, sha256: shaByBot[ZERO_ID] }, ...pickedSlots];
+  }, [shaReady, picked, shaByBot, isEight]);
 
   const diff: ExportDiff | null = useMemo(
-    () => (currentSlots ? diffAgainstLastExport(currentSlots, history) : null),
-    [currentSlots, history]
+    () =>
+      currentSlots
+        ? diffAgainstLastExport(currentSlots, history, board, isEight ? family8 : undefined)
+        : null,
+    [currentSlots, history, board, isEight, family8]
   );
 
   const changedCount = diff
@@ -161,6 +191,33 @@ export const ExportView: React.FC<ExportViewProps> = ({ labBots }) => {
     setErrors([]);
     setStatus(null);
     try {
+      if (isEight) {
+        const result8 = await buildShelfFile8x8(picked.map((c) => ({ slot: c.slot, bot: c.bot })));
+        if (result8.errors.length > 0) {
+          setErrors(result8.errors);
+          return;
+        }
+        const filename8 = shelfFilename8x8(family8, localDateString(), effectiveKind === 'prove');
+        downloadTextFile(filename8, result8.text);
+        appendExportHistory({
+          atIso: new Date().toISOString(),
+          board: '8x8',
+          family: family8,
+          kind: effectiveKind,
+          minGames,
+          slots: picked.map((c) => ({
+            slot: c.slot,
+            botId: c.bot.id,
+            sha256: result8.shaBySlot.get(c.slot) ?? '',
+          })),
+        });
+        setHistory(loadExportHistory());
+        soundEffects.playCapture();
+        setStatus(
+          `Lastet ned ${filename8} med ${result8.count} hjerner (${FAMILY_INFO[family8].label}). Alle kontroller bestått (vektlengde, byte, SHA-256, tilbakelesing og startstilling).`
+        );
+        return;
+      }
       const entries = [
         { rating: 100, params: zeroParams(), label: 'Plass 100 (nullvekter)' },
         ...picked.map((c) => ({
@@ -212,9 +269,14 @@ export const ExportView: React.FC<ExportViewProps> = ({ labBots }) => {
     return bot ? formatBotDisplayTag(bot) : botId;
   };
 
-  const selGroup = selectedSlot !== null && selectedSlot !== 100 ? groupBySlot.get(selectedSlot) : undefined;
+  const selGroup =
+    selectedSlot !== null && (isEight || selectedSlot !== 100) ? groupBySlot.get(selectedSlot) : undefined;
   const selPicked = selGroup ? pickCandidate(selGroup, choice) : null;
   const canDownload = picked.length > 0 && !busy;
+  const summaryBoard = isEight ? `8×8 · ${FAMILY_INFO[family8].label} · D0` : '5×5 · D0';
+  const displayFilename = isEight
+    ? shelfFilename8x8(family8, localDateString(), effectiveKind === 'prove')
+    : `openzero-brains-5x5-${localDateString()}${effectiveKind === 'prove' ? '-PROVE' : ''}.jsonl`;
 
   return (
     <div className="max-w-5xl mx-auto w-full flex flex-col gap-6 animate-in fade-in duration-200">
@@ -238,25 +300,68 @@ export const ExportView: React.FC<ExportViewProps> = ({ labBots }) => {
           <div className="flex flex-wrap gap-2" role="group" aria-label="Brettformat">
             <button
               type="button"
-              aria-pressed={true}
-              className="px-3.5 py-1.5 rounded-full border text-xs sm:text-sm font-bold border-amber-400/60 bg-amber-500/15 text-amber-300"
+              aria-pressed={board === '5x5'}
+              onClick={() => setBoard('5x5')}
+              className={`px-3.5 py-1.5 rounded-full border text-xs sm:text-sm font-bold transition-all cursor-pointer ${
+                board === '5x5'
+                  ? 'border-amber-400/60 bg-amber-500/15 text-amber-300'
+                  : 'border-slate-700 bg-slate-950/60 text-slate-400 hover:text-slate-200'
+              }`}
             >
               5×5
             </button>
-            {['6×6', '8×8'].map((label) => (
-              <button
-                key={label}
-                type="button"
-                disabled
-                aria-pressed={false}
-                className="px-3.5 py-1.5 rounded-full border text-xs sm:text-sm font-bold border-slate-800 bg-slate-950/60 text-slate-600 cursor-not-allowed"
-              >
-                {label}
-                <span className="ml-1.5 text-[10px] font-normal text-slate-500">Kommer senere</span>
-              </button>
-            ))}
+            <button
+              type="button"
+              disabled
+              aria-pressed={false}
+              className="px-3.5 py-1.5 rounded-full border text-xs sm:text-sm font-bold border-slate-800 bg-slate-950/60 text-slate-600 cursor-not-allowed"
+            >
+              6×6
+              <span className="ml-1.5 text-[10px] font-normal text-slate-500">Kommer senere</span>
+            </button>
+            <button
+              type="button"
+              aria-pressed={board === '8x8'}
+              onClick={() => setBoard('8x8')}
+              className={`px-3.5 py-1.5 rounded-full border text-xs sm:text-sm font-bold transition-all cursor-pointer ${
+                board === '8x8'
+                  ? 'border-amber-400/60 bg-amber-500/15 text-amber-300'
+                  : 'border-slate-700 bg-slate-950/60 text-slate-400 hover:text-slate-200'
+              }`}
+            >
+              8×8
+            </button>
           </div>
         </div>
+
+        {/* 1b. Type (bare 8×8): 8M eller 8MV2, to eget bibliotek */}
+        {isEight && (
+          <div className="flex flex-col gap-2">
+            <span className="text-xs font-semibold text-slate-400 uppercase tracking-wide">Type</span>
+            <div className="flex flex-wrap gap-2" role="group" aria-label="Type 8×8">
+              {FAMILY_CHOICES.map((f) => (
+                <button
+                  key={f}
+                  type="button"
+                  aria-pressed={family8 === f}
+                  onClick={() => setFamily8(f)}
+                  className={`px-3.5 py-1.5 rounded-full border text-xs sm:text-sm font-bold transition-all cursor-pointer ${
+                    family8 === f
+                      ? 'border-amber-400/60 bg-amber-500/15 text-amber-300'
+                      : 'border-slate-700 bg-slate-950/60 text-slate-400 hover:text-slate-200'
+                  }`}
+                >
+                  {FAMILY_INFO[f].label}
+                </button>
+              ))}
+            </div>
+            <p className="text-xs text-slate-500">
+              {family8 === '8x8-v2'
+                ? '8MV2: inntakssett D med sjakkfakta (2122 inntak). Eget bibliotek, egen fil.'
+                : '8M: vanlig inntak (842 inntak). Eget bibliotek, egen fil.'}
+            </p>
+          </div>
+        )}
 
         {/* 2. Krav til rating */}
         <div className="flex flex-col gap-2">
@@ -353,7 +458,7 @@ export const ExportView: React.FC<ExportViewProps> = ({ labBots }) => {
 
         {/* 5. Oppsummering */}
         <p className="text-sm text-slate-300 border-t border-white/10 pt-4">
-          <span className="font-mono">5×5 · D0 · minst {minGames} partier</span>
+          <span className="font-mono">{summaryBoard} · minst {minGames} partier</span>
           {' · '}
           <span className="font-mono">
             {picked.length} plasser fylt av {SHELF_SLOTS.length}
@@ -383,10 +488,7 @@ export const ExportView: React.FC<ExportViewProps> = ({ labBots }) => {
             <Download className="w-5 h-5" />
             <span>{busy ? 'Lager fil …' : 'Last ned'}</span>
           </button>
-          <span className="text-xs text-slate-500 font-mono">
-            openzero-brains-5x5-{localDateString()}
-            {effectiveKind === 'prove' ? '-PROVE' : ''}.jsonl
-          </span>
+          <span className="text-xs text-slate-500 font-mono">{displayFilename}</span>
           {picked.length === 0 && (
             <span className="text-xs text-slate-400">
               Ingen botter har nok ratingpartier til å få plass. Senk kravet eller mål flere partier.
@@ -423,10 +525,12 @@ export const ExportView: React.FC<ExportViewProps> = ({ labBots }) => {
         </div>
 
         <div className="flex flex-wrap items-center gap-x-4 gap-y-2 text-[11px] text-slate-400">
-          <span className="flex items-center gap-1.5">
-            <span className="inline-block w-3 h-3 rounded bg-sky-500/30 border border-sky-400/50" />
-            Barnebot (nullvekter)
-          </span>
+          {!isEight && (
+            <span className="flex items-center gap-1.5">
+              <span className="inline-block w-3 h-3 rounded bg-sky-500/30 border border-sky-400/50" />
+              Barnebot (nullvekter)
+            </span>
+          )}
           <span className="flex items-center gap-1.5">
             <span className="inline-block w-3 h-3 rounded bg-orange-500/30 border border-orange-400/60" />
             10–29 partier
@@ -458,7 +562,7 @@ export const ExportView: React.FC<ExportViewProps> = ({ labBots }) => {
           style={{ gridTemplateColumns: 'repeat(auto-fill, minmax(3.5rem, 1fr))' }}
         >
           {SHELF_SLOTS.map((slot) => {
-            const isZero = slot === 100;
+            const isZero = !isEight && slot === 100;
             const group = groupBySlot.get(slot);
             const cand = group ? pickCandidate(group, choice) : null;
             const st = diff && cand ? diff.statusBySlot[slot] : undefined;
@@ -512,7 +616,7 @@ export const ExportView: React.FC<ExportViewProps> = ({ labBots }) => {
               </button>
             </div>
 
-            {selectedSlot === 100 ? (
+            {!isEight && selectedSlot === 100 ? (
               <p className="text-sm text-slate-300">
                 Barnebot (nullvekter): alle vekter er 0. Tilfeldige lovlige trekk, matt i ett når det finnes.
                 Plass 100 er alltid med i fila.
@@ -569,8 +673,13 @@ export const ExportView: React.FC<ExportViewProps> = ({ labBots }) => {
 
       {/* Lister */}
       <section className="flex flex-col gap-3">
-        {labBots.some((b) => b.featureSet !== undefined) && (
-          <p className="text-xs text-slate-500">5MV2- og 6MV2-botter eksporteres i nytt format senere. 8M og 8MV2 har egne seksjoner lenger ned på siden.</p>
+        {!isEight && labBots.some((b) => b.featureSet !== undefined) && (
+          <p className="text-xs text-slate-500">5MV2- og 6MV2-botter eksporteres i nytt format senere.</p>
+        )}
+        {isEight && (
+          <p className="text-xs text-slate-500">
+            Hver bot under «Ikke med» har en grunn: ikke målt på 8×8, for få ratingpartier, D1, annen familie enn {FAMILY_INFO[family8].label}, eller annet brett.
+          </p>
         )}
         <details className="rounded-xl border border-slate-800/80 bg-slate-950/40 text-sm text-slate-300">
           <summary className="cursor-pointer px-4 py-2.5 text-xs font-semibold text-slate-400">
@@ -614,16 +723,16 @@ export const ExportView: React.FC<ExportViewProps> = ({ labBots }) => {
               {history.slice(0, 5).map((h, i) => (
                 <li key={`${h.atIso}-${i}`} className="text-xs text-slate-300 font-mono">
                   {new Date(h.atIso).toLocaleString('nb-NO')} · {h.kind === 'prove' ? 'Prøvefil' : 'Endelig fil'} ·{' '}
-                  {h.board} · minst {h.minGames} partier · {h.slots.length} plasser
+                  {h.board === '8x8'
+                    ? `8×8 · ${h.family ? FAMILY_INFO[h.family].label : 'ukjent familie'}`
+                    : h.board}{' '}
+                  · minst {h.minGames} partier · {h.slots.length} plasser
                 </li>
               ))}
             </ul>
           )}
         </div>
       </section>
-
-      <Export8MV2Panel labBots={labBots} family="8x8-m" />
-      <Export8MV2Panel labBots={labBots} family="8x8-v2" />
     </div>
   );
 };

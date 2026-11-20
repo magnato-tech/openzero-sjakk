@@ -14,6 +14,7 @@ import {
   MIN_RATING_GAMES,
 } from '../neuralLab/brainInspection';
 import type { RatingStatus } from '../neuralLab/brainInspection';
+import type { Family8x8 } from './avachessBrainExport8MV2';
 
 /* ------------------------------------------------------------------ */
 /* Ratingstigen                                                        */
@@ -28,7 +29,8 @@ export interface ShelfCandidate {
 }
 
 export interface ShelfPlan {
-  slot100: 'zero';
+  /** 'zero': 5×5 har alltid hjernen uten vekter på plass 100. 'none': 8×8 har ingen spesialplass. */
+  slot100: 'zero' | 'none';
   groups: { slot: number; candidates: ShelfCandidate[]; defaultBotId: string }[];
   excluded: { bot: LabTournamentBot; reason: string }[];
 }
@@ -50,14 +52,14 @@ export function planShelf(bots: LabTournamentBot[], options: ShelfPlanOptions): 
   for (const bot of bots) {
     // 5MV2-, 6MV2- og 8MV2-botter (featureSet) har annet inntak og vektformat: de er ikke med i eksporten ennå
     if (bot.featureSet !== undefined) {
-      excluded.push({ bot, reason: getBotBrainFormat(bot) === '8x8' ? '8MV2 eksporteres i egen seksjon under' : `${getBotTags(bot).brain}-botter eksporteres i nytt format senere` });
+      excluded.push({ bot, reason: getBotBrainFormat(bot) === '8x8' ? '8MV2 eksporteres på brettet 8×8' : `${getBotTags(bot).brain}-botter eksporteres i nytt format senere` });
       continue;
     }
     const brain = getBotBrainFormat(bot);
     if (brain !== '5x5') {
       excluded.push({
         bot,
-        reason: brain === '8x8' ? '8×8-hjerner eksporteres i egne seksjoner under (8M og 8MV2)' : '6×6-hjerne kan ikke eksporteres ennå',
+        reason: brain === '8x8' ? '8×8-hjerner eksporteres på brettet 8×8' : '6×6-hjerne kan ikke eksporteres ennå',
       });
       continue;
     }
@@ -390,9 +392,14 @@ export interface ExportHistorySlot {
   sha256: string;
 }
 
+export type ExportBoard = '5x5' | '8x8';
+
 export interface ExportHistoryEntry {
   atIso: string;
-  board: '5x5';
+  /** Eldre oppføringer er alltid '5x5'. */
+  board: ExportBoard;
+  /** Bare for 8×8: hvilken familie (8M eller 8MV2). Mangler for 5×5. */
+  family?: Family8x8;
   kind: 'prove' | 'endelig';
   minGames: number;
   slots: ExportHistorySlot[];
@@ -445,9 +452,13 @@ export interface ExportDiff {
 export function diffAgainstLastExport(
   currentSlots: ExportSlotInput[],
   history: ExportHistoryEntry[] = loadExportHistory(),
-  board: '5x5' = '5x5'
+  board: ExportBoard = '5x5',
+  family?: Family8x8
 ): ExportDiff {
-  const last = history.find((e) => e.board === board);
+  // 5×5 har ingen familie. 8×8 sammenlignes bare mot forrige eksport i samme familie.
+  const last = history.find(
+    (e) => e.board === board && (board === '5x5' || e.family === family)
+  );
   const lastBySlot = new Map((last?.slots ?? []).map((s) => [s.slot, s] as const));
   const statusBySlot: Record<number, SlotChangeStatus> = {};
   for (const s of currentSlots) {

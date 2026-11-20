@@ -6,7 +6,8 @@ import {
   getBotFormatRating,
   getBotSearchDepth,
 } from '../neuralLab/labTournamentBots';
-import { MIN_RATING_GAMES } from '../neuralLab/brainInspection';
+import { MIN_RATING_GAMES, ratingStatusFor, shelfSlotForRating } from '../neuralLab/brainInspection';
+import type { ShelfCandidate, ShelfPlan } from './avachessBrainExport';
 import { createNetForFeatureSet8x8, encodeStateForNet8x8, FEATURE_SET_8X8_DIMS } from '../neuralLab/featureSets8x8';
 import { PARAMS_8MV2_D } from '../neuralLab/expandV6To8';
 import {
@@ -246,3 +247,113 @@ export async function buildSingleBrainFile8x8(
   };
 }
 export const buildSingleBrainFile8MV2 = buildSingleBrainFile8x8;
+
+/* ------------------------------------------------------------------ */
+/* Ratingstigen for 8×8                                                */
+/* ------------------------------------------------------------------ */
+
+/**
+ * Deler 8×8-botter i den valgte familien inn i ratingplasser (100–2000, partall).
+ * Kandidatene må være D0, ha riktig vektlengde for familien og målt 8×8-rating med minst
+ * minGames partier. Plass 100 er en vanlig plass her (ingen nullvektbot).
+ */
+export function planShelf8x8(bots: LabTournamentBot[], family: Family8x8, minGames: number): ShelfPlan {
+  const info = FAMILY_INFO[family];
+  const excluded: ShelfPlan['excluded'] = [];
+  const bySlot = new Map<number, ShelfCandidate[]>();
+
+  for (const bot of bots) {
+    const botFamily = familyOfBot(bot);
+    if (botFamily === null) {
+      const brain = getBotBrainFormat(bot);
+      excluded.push({
+        bot,
+        reason:
+          brain === '8x8'
+            ? 'Ukjent 8×8-inntakssett, eksporteres ikke'
+            : `${brain === '6x6' ? '6×6' : '5×5'}-hjerne, ikke 8×8`,
+      });
+      continue;
+    }
+    if (botFamily !== family) {
+      excluded.push({ bot, reason: `Annen familie (${FAMILY_INFO[botFamily].label}), ikke ${info.label}` });
+      continue;
+    }
+    const depth = getBotSearchDepth(bot);
+    if (depth !== 0) {
+      excluded.push({ bot, reason: depth > 0 ? 'D1 eksporteres ikke ennå (bare D0)' : `Dybde D${depth} er ikke valgt` });
+      continue;
+    }
+    const rating = getBotFormatRating(bot, '8x8');
+    const games = getBotFormatGames(bot, '8x8');
+    if (rating === null || games === 0) {
+      excluded.push({ bot, reason: 'Ikke målt på 8×8 (ingen rating)' });
+      continue;
+    }
+    if (games < minGames) {
+      excluded.push({ bot, reason: `Under ${minGames} ratingpartier på 8×8 (har ${games})` });
+      continue;
+    }
+    if (bot.weights?.params?.length !== info.paramCount) {
+      excluded.push({ bot, reason: 'Vektene mangler eller har feil lengde' });
+      continue;
+    }
+    const slot = shelfSlotForRating(rating);
+    const candidate: ShelfCandidate = { bot, rating, slot, games, status: ratingStatusFor(bot, '8x8') };
+    const list = bySlot.get(slot);
+    if (list) list.push(candidate);
+    else bySlot.set(slot, [candidate]);
+  }
+
+  const groups = [...bySlot.entries()]
+    .sort(([a], [b]) => a - b)
+    .map(([slot, list]) => {
+      const candidates = [...list].sort(
+        (a, b) => b.games - a.games || b.bot.generationIndex - a.bot.generationIndex
+      );
+      return { slot, candidates, defaultBotId: candidates[0].bot.id };
+    });
+
+  return { slot100: 'none', groups, excluded };
+}
+
+/** SHA-256 for vektene til en 8×8-bot, slik den står i pakken (pkg.network.sha256). Kaster hvis botten ikke kan eksporteres. */
+export async function shaForBot8x8(bot: LabTournamentBot): Promise<string> {
+  return (await buildBrainPackage8x8(bot)).network.sha256;
+}
+
+export interface ShelfFile8x8Result {
+  text: string;
+  count: number;
+  errors: string[];
+  /** SHA-256 per plass, fra pakkene som ble kontrollert. */
+  shaBySlot: Map<number, string>;
+}
+
+/** JSONL med én pakke per plass, hver kontrollert. Ved feil er teksten tom. */
+export async function buildShelfFile8x8(
+  entries: { slot: number; bot: LabTournamentBot }[]
+): Promise<ShelfFile8x8Result> {
+  const sorted = [...entries].sort((a, b) => a.slot - b.slot);
+  const errors: string[] = [];
+  const lines: string[] = [];
+  const shaBySlot = new Map<number, string>();
+  for (const { slot, bot } of sorted) {
+    try {
+      const pkg = await buildBrainPackage8x8(bot);
+      const problems = await verifyBrainPackage8x8(pkg, bot.weights.params);
+      for (const p of problems) errors.push(`${bot.mTag} (plass ${slot}): ${p}`);
+      lines.push(JSON.stringify(pkg));
+      shaBySlot.set(slot, pkg.network.sha256);
+    } catch (e) {
+      errors.push(`${bot.mTag} (plass ${slot}): ${e instanceof Error ? e.message : String(e)}`);
+    }
+  }
+  if (errors.length > 0) return { text: '', count: sorted.length, errors, shaBySlot };
+  return { text: lines.join('\n') + '\n', count: sorted.length, errors, shaBySlot };
+}
+
+/** Filnavn for en familie: openzero-brains-8x8-m-<dato>[-PROVE].jsonl (eller 8x8-v2). */
+export function shelfFilename8x8(family: Family8x8, date: string, prove: boolean): string {
+  return `openzero-brains-${family}-${date}${prove ? '-PROVE' : ''}.jsonl`;
+}
