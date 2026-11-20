@@ -1,5 +1,105 @@
 // Hurtigrating: anslag av én rating for en bot ut fra partier mot referansebotter med etablert rating.
-// Ren logikk uten React. Endrer ingen rating i tabellene.
+// Ren logikk uten React. Endrer ingen rating i tabellene, med mindre brukeren lagrer den eksplisitt.
+
+import { withBotFormatRating } from './labTournamentBots';
+import type { LabTournamentBot } from './labTournamentBots';
+import type { GameBoardFormat } from './matchRunner';
+
+/** Minst så mange partier må være spilt før et hurtigrating-anslag kan lagres som rating. */
+export const QUICK_SAVE_MIN_GAMES = 60;
+/** Minst så mange ulike referanser må være brukt før et anslag kan lagres. */
+export const QUICK_SAVE_MIN_REFS = 3;
+/** Har botten allerede en rating med minst så mange partier, må lagring bekreftes. */
+export const QUICK_OVERWRITE_MIN_GAMES = 10;
+
+/**
+ * Kan anslaget lagres som rating for botten? Grunn-teksten forklarer hvorfor ikke (tom når ok).
+ * Rekkefølgen styrer hvilken grunn som vises først.
+ */
+export function canSaveQuickRating(input: {
+  games: number;
+  distinctRefs: number;
+  depthOk: boolean;
+  isLabBot: boolean;
+}): { ok: boolean; grunn: string } {
+  if (!input.isLabBot) {
+    return { ok: false, grunn: 'Barnebotter og bruker-botter har ingen målt rating, så den kan ikke lagres.' };
+  }
+  if (!input.depthOk) {
+    return { ok: false, grunn: 'Rating kan bare lagres for botens egen dybde.' };
+  }
+  if (input.games < QUICK_SAVE_MIN_GAMES) {
+    return {
+      ok: false,
+      grunn: `Spill minst ${QUICK_SAVE_MIN_GAMES} partier før du kan lagre (så langt: ${input.games}).`,
+    };
+  }
+  if (input.distinctRefs < QUICK_SAVE_MIN_REFS) {
+    return {
+      ok: false,
+      grunn: `Bruk minst ${QUICK_SAVE_MIN_REFS} ulike referanser før du kan lagre (så langt: ${input.distinctRefs}).`,
+    };
+  }
+  return { ok: true, grunn: '' };
+}
+
+/**
+ * Skriver anslaget inn på ÉN bot og ÉT brett via withBotFormatRating (ratingen avrundes).
+ * Andre botter og andre brett røres ikke. Finnes ikke botId, returneres samme liste (samme referanse).
+ */
+export function applyQuickRating(
+  bots: LabTournamentBot[],
+  botId: string,
+  board: GameBoardFormat,
+  rating: number,
+  games: number
+): LabTournamentBot[] {
+  if (!bots.some((b) => b.id === botId)) return bots;
+  const rounded = Math.round(rating);
+  return bots.map((b) => (b.id === botId ? withBotFormatRating(b, board, rounded, games) : b));
+}
+
+/** Varig referanseliste per brett: nøkkel i localStorage og form. */
+export const QUICK_REFS_STORAGE_KEY = 'openzero_quickrating_refs_v1';
+export const QUICK_REF_BOARDS: GameBoardFormat[] = ['5x5', '6x6', '8x8'];
+export type QuickRefLists = Record<GameBoardFormat, string[]>;
+
+export function emptyQuickRefLists(): QuickRefLists {
+  return { '5x5': [], '6x6': [], '8x8': [] };
+}
+
+/** Leser lagret tekst. Ugyldig eller manglende innhold gir tomme lister. */
+export function parseQuickRefLists(raw: string | null | undefined): QuickRefLists {
+  const out = emptyQuickRefLists();
+  if (!raw) return out;
+  try {
+    const obj: unknown = JSON.parse(raw);
+    if (!obj || typeof obj !== 'object') return out;
+    for (const board of QUICK_REF_BOARDS) {
+      const v = (obj as Record<string, unknown>)[board];
+      if (Array.isArray(v)) {
+        out[board] = Array.from(new Set(v.filter((x): x is string => typeof x === 'string')));
+      }
+    }
+  } catch {
+    // Ugyldig JSON: bruk tomme lister
+  }
+  return out;
+}
+
+/**
+ * Deler en lagret liste i de som fortsatt finnes og er etablerte (valgt) og de som ikke er det (faller ut).
+ */
+export function selectStoredRefs(
+  stored: string[],
+  refKeys: string[]
+): { selected: string[]; dropped: string[] } {
+  const current = new Set(refKeys);
+  return {
+    selected: stored.filter((k) => current.has(k)),
+    dropped: stored.filter((k) => !current.has(k)),
+  };
+}
 
 export interface QuickRefResult {
   rating: number; // referansens rating

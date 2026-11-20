@@ -38,12 +38,19 @@ import {
 import { displayBotName, displayBotTag } from '../neuralLab/botDisplayName';
 import { ESTABLISHED_RATING_MIN_GAMES } from '../neuralLab/brainInspection';
 import { QuickRatingPanel } from './QuickRatingPanel';
-import type { QuickRef } from './QuickRatingPanel';
+import type { QuickRef, QuickRatingSaveTarget } from './QuickRatingPanel';
 
 interface DuelViewProps {
   labBots: LabTournamentBot[];
   labBotsLoaded: boolean;
   userBots: BotProfile[];
+  /** Lagrer Hurtigrating-anslag som rating for én lab-bot på ett brett (koblet i App). */
+  onSaveBotRating?: (
+    botId: string,
+    board: GameBoardFormat,
+    rating: number,
+    games: number
+  ) => void | Promise<void>;
 }
 
 type DuelMode = 'bot-mot-bot' | 'meg-mot-bot';
@@ -257,7 +264,7 @@ const Pill: React.FC<{
   </button>
 );
 
-export const DuelView: React.FC<DuelViewProps> = ({ labBots, labBotsLoaded, userBots }) => {
+export const DuelView: React.FC<DuelViewProps> = ({ labBots, labBotsLoaded, userBots, onSaveBotRating }) => {
   const labSorted = useMemo(
     () => [...labBots].sort((x, y) => x.generationIndex - y.generationIndex),
     [labBots]
@@ -836,6 +843,16 @@ export const DuelView: React.FC<DuelViewProps> = ({ labBots, labBotsLoaded, user
 
   // Hurtigrating: Bot A mot valgte referanser (etablerte botter som kan spille brettet, uten A selv)
   const aNetQ = aP ? netByKey.get(aP.key) : undefined;
+  // Bot A som kan få lagret rating: bare lab-botter (barnebotter og bruker-botter har ingen målt rating)
+  const aLabBot = aP && !aP.isKids ? botByKey.get(aP.key) : undefined;
+  const aSaveTarget: QuickRatingSaveTarget | null = aLabBot
+    ? {
+        botId: aLabBot.id,
+        botDepth: getBotSearchDepth(aLabBot),
+        currentRating: getBotFormatRating(aLabBot, board),
+        currentGames: getBotFormatGames(aLabBot, board),
+      }
+    : null;
   const quickRefs: QuickRef[] = boardParticipants.flatMap((p) => {
     if (!aP || p.key === aP.key || !canBotPlayOnBoard(p, board)) return [];
     const r = establishedRatingOn(p, board, botByKey);
@@ -1286,9 +1303,12 @@ export const DuelView: React.FC<DuelViewProps> = ({ labBots, labBotsLoaded, user
           key={`${board}|${aP.key}|${aD}`}
           board={board}
           aName={`${aP.tag}-D${aD}`}
+          aDepth={aD}
+          aSave={aSaveTarget}
           refs={quickRefs}
           disabled={running}
           makeGameOpts={makeQuickGameOpts}
+          onSaveBotRating={onSaveBotRating}
         />
       )}
         </>

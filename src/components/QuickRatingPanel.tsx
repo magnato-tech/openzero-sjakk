@@ -3,8 +3,17 @@ import { Play, Square } from 'lucide-react';
 import { playOneGame } from '../neuralLab/matchRunner';
 import type { GameBoardFormat, PlayGameOptions } from '../neuralLab/matchRunner';
 import { ESTABLISHED_RATING_MIN_GAMES } from '../neuralLab/brainInspection';
-import { estimateRatingMle, ratingDiffFromScore } from '../neuralLab/quickRating';
-import type { QuickRatingEstimate } from '../neuralLab/quickRating';
+import {
+  QUICK_OVERWRITE_MIN_GAMES,
+  QUICK_REFS_STORAGE_KEY,
+  canSaveQuickRating,
+  emptyQuickRefLists,
+  estimateRatingMle,
+  parseQuickRefLists,
+  ratingDiffFromScore,
+  selectStoredRefs,
+} from '../neuralLab/quickRating';
+import type { QuickRatingEstimate, QuickRefLists } from '../neuralLab/quickRating';
 
 /** Referansebot med etablert rating på valgt brett. Nettet hentes i DuelView via key. */
 export interface QuickRef {
@@ -15,13 +24,30 @@ export interface QuickRef {
   searchDepth: number; // referansens egen søkedybde
 }
 
+/** Bot A som kan få lagret rating. Mangler helt for barnebotter og bruker-botter. */
+export interface QuickRatingSaveTarget {
+  botId: string; // id på lab-boten (uten 'lab:'-prefiks)
+  botDepth: number; // botens innebygde søkedybde
+  currentRating: number | null; // botens rating på brettet nå
+  currentGames: number; // ratingpartier bak den ratingen
+}
+
 export interface QuickRatingPanelProps {
   board: GameBoardFormat;
   aName: string; // f.eks. "5M21-D1"
+  aDepth: number; // A-dybden valgt i duellen
+  aSave: QuickRatingSaveTarget | null; // null = barnebot eller bruker-bot, kan ikke lagres
   refs: QuickRef[]; // etablerte botter som kan spille brettet, ekskl. Bot A
   disabled: boolean; // true mens en duell kjører
   /** Oppsett for ett parti: referanse, indeks i listen, partinummer (0-basert) for denne referansen. */
   makeGameOpts: (ref: QuickRef, refIndex: number, gameIndex: number) => PlayGameOptions;
+  /** Lagrer anslaget som rating for ÉN bot på ÉTT brett. Kan være async; feil vises i panelet. */
+  onSaveBotRating?: (
+    botId: string,
+    board: GameBoardFormat,
+    rating: number,
+    games: number
+  ) => void | Promise<void>;
 }
 
 const BATCH_MS = 40;
@@ -48,6 +74,25 @@ function signedElo(x: number): string {
   return (r > 0 ? '+' : '−') + Math.abs(r);
 }
 
+/** Leser alle referanselistene. Blokkert lagring gir tomme lister (panelet fungerer likevel). */
+function readQuickRefLists(): QuickRefLists {
+  try {
+    return parseQuickRefLists(window.localStorage.getItem(QUICK_REFS_STORAGE_KEY));
+  } catch {
+    return emptyQuickRefLists();
+  }
+}
+
+/** Skriver alle referanselistene. false hvis nettleseren ikke tillater lagring. */
+function writeQuickRefLists(lists: QuickRefLists): boolean {
+  try {
+    window.localStorage.setItem(QUICK_REFS_STORAGE_KEY, JSON.stringify(lists));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 interface Counts {
   n: number;
   pts: number;
@@ -56,11 +101,20 @@ interface Counts {
 export const QuickRatingPanel: React.FC<QuickRatingPanelProps> = ({
   board,
   aName,
+  aDepth,
+  aSave,
   refs,
   disabled,
   makeGameOpts,
+  onSaveBotRating,
 }) => {
-  const [picked, setPicked] = useState<Set<string>>(() => new Set());
+  // Lagret referanseliste for dette brettet (panelet remounts ved brettbytte, så den er alltid for riktig brett)
+  const [storedRefs, setStoredRefs] = useState<string[]>(() => readQuickRefLists()[board]);
+  const [listMsg, setListMsg] = useState<string | null>(null);
+  // Forhåndsvelger de lagrede referansene som fortsatt finnes og er etablerte
+  const [picked, setPicked] = useState<Set<string>>(
+    () => new Set(selectStoredRefs(storedRefs, refs.map((r) => r.key)).selected)
+  );
   const [gamesInput, setGamesInput] = useState<number>(DEFAULT_GAMES_PER_REF);
   const [running, setRunning] = useState<boolean>(false);
   const [stopped, setStopped] = useState<boolean>(false);
@@ -69,6 +123,11 @@ export const QuickRatingPanel: React.FC<QuickRatingPanelProps> = ({
   const [rows, setRows] = useState<Record<string, Counts>>({});
   const [progress, setProgress] = useState<{ done: number; total: number }>({ done: 0, total: 0 });
   const [estimate, setEstimate] = useState<QuickRatingEstimate | null>(null);
+  // Lagring av anslaget som rating
+  const [saveStatus, setSaveStatus] = useState<{ rating: number; games: number } | null>(null);
+  const [confirmOpen, setConfirmOpen] = useState<boolean>(false);
+  const [saving, setSaving] = useState<boolean>(false);
+  const [saveError, setSaveError] = useState<string | null>(null);
   const stopRef = useRef<boolean>(false);
 
   // Ved avmontering (f.eks. når Bot A eller brettet endres) stoppes en pågående løkke
@@ -82,6 +141,9 @@ export const QuickRatingPanel: React.FC<QuickRatingPanelProps> = ({
   const anyPicked = refs.some((r) => picked.has(r.key));
   const canStart = !running && !disabled && anyPicked;
 
+  const refKeys = refs.map((r) => r.key);
+  const { selected: loadableRefs, dropped: droppedRefs } = selectStoredRefs(storedRefs, refKeys);
+
   function toggle(key: string) {
     setPicked((prev) => {
       const next = new Set(prev);
@@ -89,6 +151,38 @@ export const QuickRatingPanel: React.FC<QuickRatingPanelProps> = ({
       else next.add(key);
       return next;
     });
+  }
+
+  function saveRefList() {
+    const keys = refs.filter((r) => picked.has(r.key)).map((r) => r.key);
+    const lists = readQuickRefLists();
+    lists[board] = keys;
+    const ok = writeQuickRefLists(lists);
+    setStoredRefs(keys);
+    setListMsg(
+      ok
+        ? `Lagret ${keys.length} ${keys.length === 1 ? 'bot' : 'botter'} som referanseliste for ${board}.`
+        : 'Listen er ikke lagret: nettleseren tillater ikke lagring her. Valget gjelder bare denne visningen.'
+    );
+  }
+
+  function applyStoredList() {
+    setPicked(new Set(loadableRefs));
+    setListMsg(
+      loadableRefs.length === 0
+        ? 'Ingen av botene i referanselisten er etablerte nå.'
+        : `Valgte ${loadableRefs.length} ${loadableRefs.length === 1 ? 'bot' : 'botter'} fra referanselisten.`
+    );
+  }
+
+  function clearStoredList() {
+    const lists = readQuickRefLists();
+    lists[board] = [];
+    const ok = writeQuickRefLists(lists);
+    setStoredRefs([]);
+    setListMsg(
+      ok ? `Referanselisten for ${board} er tømt.` : 'Listen er tømt her, men nettleseren tillot ikke lagring.'
+    );
   }
 
   function startRun() {
@@ -106,6 +200,9 @@ export const QuickRatingPanel: React.FC<QuickRatingPanelProps> = ({
     setProgress({ done: 0, total });
     setEstimate(null);
     setStopped(false);
+    setSaveStatus(null);
+    setSaveError(null);
+    setConfirmOpen(false);
     setRunning(true);
 
     let k = 0;
@@ -142,13 +239,50 @@ export const QuickRatingPanel: React.FC<QuickRatingPanelProps> = ({
   }
 
   const playedRefs = runRefs.filter((r) => (rows[r.key]?.n ?? 0) > 0).length;
+  const playedTotal = runRefs.reduce((s, r) => s + (rows[r.key]?.n ?? 0), 0);
+
+  // Lagring: bare for lab-botter, og bare når botens egen dybde er valgt
+  const target = onSaveBotRating ? aSave : null;
+  const saveCheck = canSaveQuickRating({
+    games: playedTotal,
+    distinctRefs: playedRefs,
+    depthOk: target !== null && aDepth === target.botDepth,
+    isLabBot: target !== null,
+  });
+  const ratingRounded = estimate ? Math.round(estimate.rating) : null;
+  const halfWidth = estimate ? Math.round((estimate.high - estimate.low) / 2) : null;
+
+  async function doSave() {
+    if (!target || !onSaveBotRating || ratingRounded === null) return;
+    setSaving(true);
+    setSaveError(null);
+    try {
+      await onSaveBotRating(target.botId, board, ratingRounded, playedTotal);
+      setSaveStatus({ rating: ratingRounded, games: playedTotal });
+      setConfirmOpen(false);
+    } catch (err) {
+      setSaveError(`Kunne ikke lagre: ${String(err)}`);
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  function onSaveClick() {
+    if (!target) return;
+    // Har botten allerede en rating med nok partier, må overskrivingen bekreftes
+    if (target.currentRating !== null && target.currentGames >= QUICK_OVERWRITE_MIN_GAMES) {
+      setConfirmOpen(true);
+    } else {
+      void doSave();
+    }
+  }
 
   return (
     <section className="rounded-2xl bg-slate-900 border border-slate-800 p-4 sm:p-5 space-y-5">
       <h2 className="text-sm font-bold text-white uppercase tracking-wider">Hurtigrating</h2>
       <p className="text-sm text-slate-400">
         Spill {aName} mot valgte referansebotter med etablert rating på {board} og få ett anslag for ratingen.
-        Anslaget endrer ikke rating i tabellene.
+        Anslaget endrer ikke rating før du lagrer det.
       </p>
 
       <div className="space-y-2">
@@ -177,6 +311,43 @@ export const QuickRatingPanel: React.FC<QuickRatingPanelProps> = ({
             Fjern alle
           </button>
         </div>
+
+        <div className="rounded-xl bg-slate-950/60 border border-slate-800 p-3 space-y-2">
+          <div className="text-xs text-slate-300">
+            {`Referanselisten for ${board}: ${storedRefs.length} ${storedRefs.length === 1 ? 'bot' : 'botter'} lagret`}
+            {storedRefs.length > 0 && ` (${loadableRefs.length} etablerte nå)`}
+            {droppedRefs.length > 0 &&
+              ` · ${droppedRefs.length} faller ut: mister etablert rating på ${board} eller finnes ikke lenger`}
+          </div>
+          <div className="flex flex-wrap gap-2">
+            <button
+              type="button"
+              disabled={running || disabled || picked.size === 0}
+              onClick={saveRefList}
+              className="px-2.5 py-1 rounded-lg text-xs font-semibold cursor-pointer text-sky-300 hover:text-sky-200 disabled:opacity-40 disabled:cursor-not-allowed"
+            >
+              Lagre som referanseliste
+            </button>
+            <button
+              type="button"
+              disabled={running || disabled || loadableRefs.length === 0}
+              onClick={applyStoredList}
+              className="px-2.5 py-1 rounded-lg text-xs font-semibold cursor-pointer text-sky-300 hover:text-sky-200 disabled:opacity-40 disabled:cursor-not-allowed"
+            >
+              Bruk referanselisten
+            </button>
+            <button
+              type="button"
+              disabled={running || disabled || storedRefs.length === 0}
+              onClick={clearStoredList}
+              className="px-2.5 py-1 rounded-lg text-xs font-semibold cursor-pointer text-rose-300 hover:text-rose-200 disabled:opacity-40 disabled:cursor-not-allowed"
+            >
+              Tøm listen
+            </button>
+          </div>
+          {listMsg && <p className="text-[11px] text-slate-500">{listMsg}</p>}
+        </div>
+
         {refs.length === 0 ? (
           <p className="text-sm text-slate-400">Ingen botter med etablert rating kan spille dette brettet.</p>
         ) : (
@@ -279,11 +450,66 @@ export const QuickRatingPanel: React.FC<QuickRatingPanelProps> = ({
                   : running
                     ? 'Løpende anslag, oppdateres etter hver batch. '
                     : ''}
-                Hurtigratingen er et anslag og endrer ikke rating i tabellene.
+                {`Første anslag, ±${halfWidth} (95 %). Monrad-turnering gir et jevnere tall. Anslaget endrer ikke rating før du lagrer det.`}
               </p>
             </div>
           ) : (
             <p className="text-sm text-slate-500">Ingen partier spilt ennå.</p>
+          )}
+
+          {estimate && !running && (
+            <div className="rounded-xl bg-slate-950/60 border border-slate-800 p-3 space-y-2">
+              <div className="text-xs text-slate-400 font-semibold">Lagre som rating</div>
+              {target === null ? (
+                <p className="text-sm text-slate-400">
+                  Rating kan ikke lagres for barnebotter eller bruker-botter, de har ingen målt rating.
+                </p>
+              ) : saveStatus ? (
+                <p className="text-sm font-semibold text-emerald-300">
+                  {`Lagret: ${saveStatus.rating} (${saveStatus.games} partier) som rating for ${aName} på ${board}.`}
+                </p>
+              ) : confirmOpen && target.currentRating !== null ? (
+                <div className="space-y-2">
+                  <p className="text-sm text-slate-200">
+                    {`Overskrive ${Math.round(target.currentRating)} (${target.currentGames} partier) med ${ratingRounded} (${playedTotal} partier)?`}
+                  </p>
+                  <div className="flex flex-wrap gap-2">
+                    <button
+                      type="button"
+                      disabled={saving}
+                      onClick={() => void doSave()}
+                      className="px-3 py-1.5 rounded-lg bg-amber-400 hover:bg-amber-300 text-slate-950 text-xs font-bold disabled:opacity-40 cursor-pointer"
+                    >
+                      Ja, overskriv
+                    </button>
+                    <button
+                      type="button"
+                      disabled={saving}
+                      onClick={() => setConfirmOpen(false)}
+                      className="px-3 py-1.5 rounded-lg bg-slate-800 border border-slate-700 text-slate-300 text-xs font-semibold disabled:opacity-40 cursor-pointer"
+                    >
+                      Avbryt
+                    </button>
+                  </div>
+                </div>
+              ) : (
+                <>
+                  <button
+                    type="button"
+                    disabled={!saveCheck.ok || saving}
+                    onClick={onSaveClick}
+                    className="px-3 py-1.5 rounded-lg bg-amber-400 hover:bg-amber-300 text-slate-950 text-xs font-bold disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer"
+                  >
+                    {`Lagre som rating for ${aName} (${board})`}
+                  </button>
+                  {!saveCheck.ok && <p className="text-[11px] text-slate-500">{saveCheck.grunn}</p>}
+                  <p className="text-[11px] text-slate-500">
+                    {`Lagrer ${ratingRounded} med ${playedTotal} partier. Det er et første anslag (±${halfWidth}), og bare denne botens rating på ${board} endres.`}
+                  </p>
+                </>
+              )}
+              {saveError && <p className="text-[11px] text-rose-300">{saveError}</p>}
+            </div>
           )}
 
           {runRefs.length > 0 && (

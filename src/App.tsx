@@ -60,6 +60,7 @@ import {
   LabTournamentBot,
   loadOrInitializeEightLabTournamentBots,
   loadTournamentBotsFromIDB,
+  saveTournamentBotsToIDB,
   normalizeBotFormatRatings,
   DEFAULT_TOURNAMENT_BOT_IDS,
   DEFAULT_16_TOURNAMENT_BOT_IDS,
@@ -67,6 +68,7 @@ import {
   saveSelectedTournamentBotIds,
   getBotBrainFormat,
 } from './neuralLab/labTournamentBots';
+import { applyQuickRating } from './neuralLab/quickRating';
 import {
   BotProfile,
   DEFAULT_BOT,
@@ -253,6 +255,20 @@ export default function App() {
   const activeBot = useMemo(() => {
     return bots.find((b) => b.id === activeBotId) || DEFAULT_BOT;
   }, [bots, activeBotId]);
+
+  // Hurtigrating-anslag som rating for ÉN lab-bot på ETT brett. Samme vei som andre rating-oppdateringer:
+  // skriv til IndexedDB først (feil kastes til panelet), deretter oppdater state.
+  const handleSaveQuickRating = async (
+    botId: string,
+    board: '5x5' | '6x6' | '8x8',
+    rating: number,
+    games: number
+  ) => {
+    const next = applyQuickRating(labTournamentBots, botId, board, rating, games);
+    if (next === labTournamentBots) throw new Error('Fant ikke boten i lab-listen');
+    await saveTournamentBotsToIDB(next);
+    setLabTournamentBots(next);
+  };
 
   const handleUpdateUserBots = (nextUserBots: BotProfile[]) => {
     const normalized = nextUserBots.map(normalizeAvaBot);
@@ -1157,7 +1173,12 @@ export default function App() {
 
         {/* VIEW 4F: Duell (to botter mot hverandre med fryste hjerner, endrer ingen rating) */}
         {currentView === 'duel' && (
-          <DuelView labBots={labTournamentBots} labBotsLoaded={labBotsLoaded} userBots={bots} />
+          <DuelView
+            labBots={labTournamentBots}
+            labBotsLoaded={labBotsLoaded}
+            userBots={bots}
+            onSaveBotRating={handleSaveQuickRating}
+          />
         )}
 
         {/* VIEW 4G: Dybde (hva én ekstra søkedybde er verdt, kun like trente D0/D>0-par) */}
