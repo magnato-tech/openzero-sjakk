@@ -17,6 +17,8 @@ import {
   createNetForBot,
   createNetForBotOnBoard,
   canBotPlayOnBoard,
+  getBotFormatRating,
+  getBotFormatGames,
 } from '../neuralLab/labTournamentBots';
 import { playOneGame, playGameSteps, defaultMaxPliesFor } from '../neuralLab/matchRunner';
 import type { GameBoardFormat, GameEndKind, PlayGameOptions, PlyInfo } from '../neuralLab/matchRunner';
@@ -62,6 +64,12 @@ interface GameRec {
   aScore: 0 | 0.5 | 1;
 }
 
+/** Målt rating for en deltaker: barnebotter er fast 100, ellers botens rating på brettet (minst 10 partier). */
+interface RefRating {
+  rating: number;
+  games: number | null; // null = fast referanse (barnebot)
+}
+
 interface RunConfig {
   aLabel: string;
   bLabel: string;
@@ -72,6 +80,9 @@ interface RunConfig {
   total: number;
   aInfo: DuelBotLabel;
   bInfo: DuelBotLabel;
+  /** Målt rating for A og B på dette brettet (null hvis boten ikke har målt rating for valgt dybde). */
+  aRef: RefRating | null;
+  bRef: RefRating | null;
   /** 'varied' = åpninger fra listen over alle ulike stillinger etter 4 halvtrekk (bare 5×5) */
   openings: 'same' | 'varied';
 }
@@ -413,6 +424,18 @@ export const DuelView: React.FC<DuelViewProps> = ({ labBots, labBotsLoaded, user
     return DUEL_SPEEDS.find((s) => s.id === speedRef.current)?.ms ?? 1200;
   }
 
+  /** Målt rating for en deltaker på valgt brett, eller null hvis den ikke finnes for valgt dybde. */
+  function refRatingFor(p: Participant, depth: number): RefRating | null {
+    if (p.isKids) return { rating: 100, games: null };
+    if (depth !== p.searchDepth) return null;
+    const bot = labSorted.find((b) => `lab:${b.id}` === p.key);
+    if (!bot) return null;
+    const rating = getBotFormatRating(bot, board);
+    const games = getBotFormatGames(bot, board);
+    if (rating === null || games < 10) return null;
+    return { rating, games };
+  }
+
   function startDuel() {
     if (!canStart || !aP || !bP) return;
     const aNet = netByKey.get(aP.key);
@@ -429,6 +452,8 @@ export const DuelView: React.FC<DuelViewProps> = ({ labBots, labBotsLoaded, user
       total,
       aInfo: botInfo(aP, aD),
       bInfo: botInfo(bP, bD),
+      aRef: refRatingFor(aP, aD),
+      bRef: refRatingFor(bP, bD),
       openings: variedOpenings ? 'varied' : 'same',
     };
     const tracker = new VarietyTracker();
@@ -1110,8 +1135,22 @@ export const DuelView: React.FC<DuelViewProps> = ({ labBots, labBotsLoaded, user
               ) : (
                 <p className="text-sm text-slate-500">Ingen partier spilt ennå.</p>
               )}
+              {estimate && (runConfig.bRef || runConfig.aRef) && (
+                <p className="text-sm text-amber-200">
+                  {runConfig.bRef
+                    ? `Estimert rating for ${runConfig.aLabel}-D${runConfig.aDepth}: ${Math.round(runConfig.bRef.rating + estimate.diff)} (95 %: ${Math.round(runConfig.bRef.rating + estimate.low)} til ${Math.round(runConfig.bRef.rating + estimate.high)}), ut fra ${runConfig.bLabel}-D${runConfig.bDepth} med rating ${Math.round(runConfig.bRef.rating)}${runConfig.bRef.games === null ? ' (fast)' : ` (${runConfig.bRef.games} partier)`}.`
+                    : runConfig.aRef
+                      ? `Estimert rating for ${runConfig.bLabel}-D${runConfig.bDepth}: ${Math.round(runConfig.aRef.rating - estimate.diff)} (95 %: ${Math.round(runConfig.aRef.rating - estimate.high)} til ${Math.round(runConfig.aRef.rating - estimate.low)}), ut fra ${runConfig.aLabel}-D${runConfig.aDepth} med rating ${Math.round(runConfig.aRef.rating)}${runConfig.aRef.games === null ? ' (fast)' : ` (${runConfig.aRef.games} partier)`}.`
+                      : ''}
+                </p>
+              )}
+              {estimate && !runConfig.bRef && !runConfig.aRef && (
+                <p className="text-[11px] text-slate-500">
+                  Ingen av botene har målt rating på dette brettet (minst 10 partier), så et tall kan ikke regnes ut. Velg en motstander med rating.
+                </p>
+              )}
               <p className="text-[11px] text-slate-500">
-                Ratingforskjellen er et anslag fra denne duellen og endrer ikke rating i tabellene.
+                Ratingforskjellen og estimatet er anslag fra denne duellen og endrer ikke rating i tabellene.
               </p>
             </div>
 
