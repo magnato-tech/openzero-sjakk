@@ -17,7 +17,6 @@ import {
 import { ChessBoardGrid } from './ChessBoardGrid';
 import {
   State5x5,
-  INPUT_DIM,
   createInitial5x5State,
   formatMove5x5,
 } from '../neuralLab/fiveByFiveEngine';
@@ -25,6 +24,9 @@ import { MlpValueNetwork } from '../neuralLab/mlpNetwork';
 import { SeededRandom } from '../neuralLab/prng';
 import { VarietyTracker, formatVarietyLines, type VarietySummary } from '../neuralLab/gameVariety';
 import { selectMoveForLabBot5x5WithDepth } from '../neuralLab/depthSearch5x5';
+import { FEATURE_SET_DIMS } from '../neuralLab/featureSets5x5';
+import { FEATURE_SET_6X6_DIMS } from '../neuralLab/featureSets6x6';
+import { FEATURE_SET_8X8_DIMS } from '../neuralLab/featureSets8x8';
 import {
   LabTournamentBot,
   DEFAULT_TOURNAMENT_BOT_IDS,
@@ -310,11 +312,14 @@ export const TournamentView: React.FC<TournamentViewProps> = ({
   const maxPlies = defaultMaxPliesFor(boardFormat);
 
   // Convert userBots («Mine botter») into ExtendedTournamentParticipant objects so they can participate alongside GenM bots
-  const fallbackM0Bot = useMemo(
-    () =>
-      [...labBots].sort((a, b) => a.generationIndex - b.generationIndex)[0] || labBots[0],
-    [labBots]
-  );
+  // Malen for brukerbotene er alltid en vanlig K-bot (5×5-hjerne, uten featureSet), aldri en 5MV2-bot
+  const fallbackM0Bot = useMemo(() => {
+    const sorted = [...labBots].sort((a, b) => a.generationIndex - b.generationIndex);
+    return (
+      sorted.find((b) => b.featureSet === undefined && getBotBrainFormat(b) === '5x5') ??
+      sorted.find((b) => b.featureSet === undefined)
+    );
+  }, [labBots]);
 
   const userBotParticipants = useMemo<ExtendedTournamentParticipant[]>(() => {
     if (!fallbackM0Bot) return [];
@@ -489,7 +494,8 @@ export const TournamentView: React.FC<TournamentViewProps> = ({
     liveMatchIdRef.current = null;
   };
   const rngRef = useRef<SeededRandom>(new SeededRandom(1337));
-  const tempInputRef = useRef<Float32Array>(new Float32Array(INPUT_DIM));
+  // Bufferen må romme største inntakssett (835 5MV2, 1198 6MV2, 2122 8MV2), fordi alle slike botter ligger i listen
+  const tempInputRef = useRef<Float32Array>(new Float32Array(Math.max(FEATURE_SET_DIMS.D, FEATURE_SET_6X6_DIMS.D, FEATURE_SET_8X8_DIMS.D, 842)));
   const seriesSeedOffsetRef = useRef<number>(0);
   // Settes true ved Stopp: serien avbrytes før neste parti og ingenting lagres
   const seriesCancelRef = useRef<boolean>(false);

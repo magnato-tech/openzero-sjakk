@@ -31,6 +31,7 @@ import {
   TOTAL_PARAMS,
 } from './mlpNetwork';
 import { SeededRandom } from './prng';
+import { encodeStateForNet6x6, FEATURE_SET_6X6_DIMS } from './featureSets6x6';
 
 export const INPUT_DIM_5X5_BRAIN = 335;
 export const INPUT_DIM_6X6 = 478; // 12*36 brikkeplan + 5 tellere + 36 gjentakelsesruter + 5 gjentakelsessummer
@@ -133,10 +134,13 @@ export function selectMoveNative6x6(
   score: number;
   allEvaluations: { uci: string; score: number; isTerminal: boolean }[];
 } {
-  if (net.inputDim !== INPUT_DIM_6X6) {
+  // 6MV2-nett (sett D, 1198 inntak) og vanlige 6M-nett (478 inntak). Andre størrelser avvises.
+  const isV2 = net.featureSet === 'D' && net.inputDim === FEATURE_SET_6X6_DIMS.D;
+  if (!isV2 && net.inputDim !== INPUT_DIM_6X6) {
     throw new Error('selectMoveNative6x6 krever en 6×6-hjerne (478 inntak)');
   }
-  if (tempInput.length < INPUT_DIM_6X6) {
+  const inDim = isV2 ? FEATURE_SET_6X6_DIMS.D : INPUT_DIM_6X6;
+  if (tempInput.length < inDim) {
     throw new Error('tempInput er for kort for 6×6-hjernen');
   }
 
@@ -160,7 +164,7 @@ export function selectMoveNative6x6(
     if (next.isTerminal) {
       rawScore = next.terminalWinner === state.turn ? 1.0 : 0.0;
     } else {
-      encodeState6x6ToTensor(next, tempInput, 0);
+      encodeStateForNet6x6(next, net, tempInput);
       rawScore = -net.forward(tempInput, 0, false);
     }
 

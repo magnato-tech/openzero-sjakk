@@ -14,16 +14,24 @@ import {
   type State6x6,
 } from './multiBoardTransferEngine';
 import { INPUT_DIM_6X6, selectMoveNative6x6 } from './sixBySixBrain';
+import { FEATURE_SET_6X6_DIMS } from './featureSets6x6';
 import {
   INPUT_DIM_8X8,
+  INPUT_DIM_8X8_V2,
+  isNativeNet8x8,
+  isNet8x8V2,
   positionKey8x8,
   selectMoveNative8x8WithDepth,
 } from './eightByEightBrain';
+import { encodeStateForNet8x8 } from './featureSets8x8';
 
 // Gjenbrukt buffer for 6×6-hjerner (478 inntak), så hver trekkvalg slipper ny allokering
-const native6x6Input = new Float32Array(INPUT_DIM_6X6);
-// Gjenbrukt buffer for 8×8-hjerner (842 inntak)
-const native8x8Input = new Float32Array(INPUT_DIM_8X8);
+const native6x6Input = new Float32Array(Math.max(INPUT_DIM_6X6, FEATURE_SET_6X6_DIMS.D));
+// 6MV2-nett (sett D, 1198 inntak) velges også av selectMoveNative6x6
+const isNet6x6V2 = (net: { inputDim: number; featureSet?: string }): boolean =>
+  net.featureSet === 'D' && net.inputDim === FEATURE_SET_6X6_DIMS.D;
+// Gjenbrukt buffer for 8×8-hjerner (842 inntak, 2122 for 8MV2)
+const native8x8Input = new Float32Array(Math.max(INPUT_DIM_8X8, INPUT_DIM_8X8_V2));
 
 export type GameBoardFormat = '5x5' | '6x6' | '8x8';
 
@@ -167,6 +175,9 @@ export interface PlyInfo {
  * identisk med det playOneGame alltid har gjort (playOneGame kjører denne generatoren til ende).
  */
 export function* playGameSteps(o: PlayGameOptions): Generator<PlyInfo, PlayGameResult> {
+  if (o.board !== '6x6' && (isNet6x6V2(o.whiteNet) || isNet6x6V2(o.blackNet))) {
+    throw new Error('En 6MV2-hjerne (1198 inntak) kan bare spille på 6×6');
+  }
   if (
     o.board !== '6x6' &&
     (o.whiteNet.inputDim === INPUT_DIM_6X6 || o.blackNet.inputDim === INPUT_DIM_6X6)
@@ -178,6 +189,9 @@ export function* playGameSteps(o: PlayGameOptions): Generator<PlyInfo, PlayGameR
     (o.whiteNet.inputDim === INPUT_DIM_8X8 || o.blackNet.inputDim === INPUT_DIM_8X8)
   ) {
     throw new Error('En 8×8-hjerne (842 inntak) kan bare spille på 8×8');
+  }
+  if (o.board !== '8x8' && (isNet8x8V2(o.whiteNet) || isNet8x8V2(o.blackNet))) {
+    throw new Error('En 8MV2-hjerne (2122 inntak) kan bare spille på 8×8');
   }
   const recordMoves = o.recordMoves !== false;
   const moves: TournamentMove5x5[] = [];
@@ -196,7 +210,7 @@ export function* playGameSteps(o: PlayGameOptions): Generator<PlyInfo, PlayGameR
     while (!state6.isTerminal && plies < o.maxPlies) {
       const moverTurn = state6.turn;
       const activeNet = moverTurn === 1 ? o.whiteNet : o.blackNet;
-      const sel = activeNet.inputDim === INPUT_DIM_6X6
+      const sel = activeNet.inputDim === INPUT_DIM_6X6 || isNet6x6V2(activeNet)
         ? selectMoveNative6x6(state6, activeNet, o.rng, native6x6Input, o.tieBreakNoise)
         : selectMoveWith5x5Transfer6x6(
             state6,
@@ -260,8 +274,8 @@ export function* playGameSteps(o: PlayGameOptions): Generator<PlyInfo, PlayGameR
       const activeNet = moverTurn === 1 ? o.whiteNet : o.blackNet;
       const activeDepth = moverTurn === 1 ? o.whiteDepth : o.blackDepth;
       let sel: Move8x8Selection;
-      if (activeNet.inputDim === INPUT_DIM_8X8) {
-        // 842-hjerner spiller med botens dybde (D0 eller D1)
+      if (isNativeNet8x8(activeNet)) {
+        // 842-hjerner og 8MV2 (2122) spiller med botens dybde (D0 eller D1)
         sel = selectMoveNative8x8WithDepth(
           activeDepth,
           chess,
@@ -269,7 +283,8 @@ export function* playGameSteps(o: PlayGameOptions): Generator<PlyInfo, PlayGameR
           o.rng,
           native8x8Input,
           o.tieBreakNoise,
-          repetitionCounts
+          repetitionCounts,
+          encodeStateForNet8x8
         );
       } else {
         sel = selectMoveWith5x5Transfer8x8WithDepth(

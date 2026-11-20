@@ -51,8 +51,6 @@ import {
   generateLegalMoves,
   applyMove5x5,
   formatMove5x5,
-  encodeStateToTensor,
-  INPUT_DIM,
 } from '../neuralLab/fiveByFiveEngine';
 import { MlpValueNetwork } from '../neuralLab/mlpNetwork';
 import { SeededRandom } from '../neuralLab/prng';
@@ -63,8 +61,8 @@ import {
   loadLatestValidCheckpointFromIDB,
   loadStopPointCheckpointFromIDB,
   getCheckpointMetadataFromIDB,
-  saveCompleteLabStateAndSyncFirestore,
-  syncLabMetadataToFirestore,
+  saveCompleteLabStateAndSyncFirestore as saveCompleteLabStateAndSyncFirestoreRaw,
+  syncLabMetadataToFirestore as syncLabMetadataToFirestoreRaw,
   fetchSavedBotGenerationsFromFirestore,
   downloadCheckpointFile,
   downloadEvaluationsCsv,
@@ -118,6 +116,71 @@ import {
   timeUpReason,
 } from '../neuralLab/trainingDuration';
 import { displayBotName, displayBotTag } from '../neuralLab/botDisplayName';
+import {
+  FEATURE_SET_DIMS,
+  FeatureSetId,
+  encodeStateForNet,
+  createNetForFeatureSet,
+} from '../neuralLab/featureSets5x5';
+import {
+  LAB_DESIGN_OPTIONS,
+  LabSetup,
+  botFeatureSet,
+  createLabForSetup,
+  isV2LabSetup,
+  labSetupFromCheckpoint,
+  labSetupLabel,
+  labStartModelRefId,
+  startBotFilter,
+} from '../neuralLab/labSetup';
+
+// 5MV2-laben lagres bare lokalt (IndexedDB). Firestore-synk gjelder fortsatt dagens 5M-lab uendret.
+async function saveCompleteLabStateAndSyncFirestore(
+  lab: FiveByFiveTrainingLab,
+  maxReplayEntries: number = 30000
+) {
+  if (lab.featureSet === 'K') {
+    return saveCompleteLabStateAndSyncFirestoreRaw(lab, maxReplayEntries);
+  }
+  const idbRes = await saveAtomicCheckpointToIDB(lab.serializeCheckpoint(maxReplayEntries));
+  lab.markSavedAt(idbRes.savedAt);
+  return {
+    savedAt: idbRes.savedAt,
+    hasPreviousBackup: idbRes.hasPreviousBackup,
+    firestoreSynced: false,
+    syncedGenerationsCount: 0,
+  };
+}
+
+async function syncLabMetadataToFirestore(lab: FiveByFiveTrainingLab) {
+  if (lab.featureSet === 'K') {
+    return syncLabMetadataToFirestoreRaw(lab);
+  }
+  return {
+    synced: false,
+    savedAtIso: lab.lastSavedAt || new Date().toISOString(),
+    syncedCount: 0,
+  };
+}
+
+// Botens inntakssett må passe labens: 5M-lab tar bare botter uten featureSet, 5MV2-lab bare samme sett
+function botFitsLabFeatureSet(bot: { featureSet?: FeatureSetId }, featureSet: FeatureSetId): boolean {
+  return botFeatureSet(bot) === featureSet;
+}
+
+// Slår sammen to botlister på id (den nye vinner). Fjerner ingen bot som bare finnes i den første.
+function mergeBotsById(existing: LabTournamentBot[], incoming: LabTournamentBot[]): LabTournamentBot[] {
+  const byId = new Map<string, LabTournamentBot>();
+  for (const b of existing) byId.set(b.id, b);
+  for (const b of incoming) byId.set(b.id, b);
+  return Array.from(byId.values());
+}
+
+// Verdi for en stilling fra nettet, med inntak som nettet selv har (5M: 335, 5MV2: settets størrelse)
+function valueForNetOnState(state: State5x5, net: MlpValueNetwork, buf: Float32Array): number {
+  encodeStateForNet(state, net, buf);
+  return net.forward(buf);
+}
 
 export interface NeuralTrainingLabViewProps {
   labTournamentBots?: LabTournamentBot[];
@@ -162,7 +225,7 @@ const GENERATION_SEGMENT_COLORS = [
 
 function getColorForRefId(refId: string): string {
   // «M119B» (serie B) får samme farge som M119. Tallet hentes med regex, ikke Number(), som gir NaN for «119B».
-  const match = /^M(\d+)/.exec(refId);
+  const match = /^(?:MV2-|M)(\d+)/.exec(refId);
   const num = match ? Number(match[1]) : 0;
   return GENERATION_SEGMENT_COLORS[num % GENERATION_SEGMENT_COLORS.length];
 }
@@ -420,6 +483,20 @@ export const NeuralTrainingLabView: React.FC<NeuralTrainingLabViewProps> = ({
     lab.setLearningOptions(trainerOptionsRef.current.learning);
     lab.setGenerationOptions(trainerOptionsRef.current.generation);
   };
+  // Bytter labben til oppsettet (5M eller 5MV2) som sjekkpunktet er lagret med, før restoreCheckpoint.
+  // Gjør ingenting når oppsettet allerede er det samme, så 5M-oppførselen er uendret.
+  const adoptLabForCheckpoint = (ckpt: SerializedLabCheckpoint) => {
+    const setup = labSetupFromCheckpoint(ckpt);
+    const cur = labRef.current;
+    if (cur.featureSet === setup.featureSet && cur.refIdPrefix === setup.refIdPrefix) return;
+    abControllerRef.current = null;
+    abActiveRef.current = false;
+    abSharedStartRef.current = null;
+    const fresh = createLabForSetup(ckpt.seed, cur.params, cur.stopConditions, setup);
+    labRef.current = fresh;
+    applyTrainerOptions(fresh);
+    setDesignDraft(setup.featureSet);
+  };
   useEffect(() => {
     applyTrainerOptions(labRef.current);
   }, [trainerOptions]); // eslint-disable-line react-hooks/exhaustive-deps
@@ -464,6 +541,9 @@ export const NeuralTrainingLabView: React.FC<NeuralTrainingLabViewProps> = ({
   });
   const [seedDraft, setSeedDraft] = useState<number>(42);
   const [confirmReset, setConfirmReset] = useState<boolean>(false);
+  // «Ny trening»-panelet: valgt design (inntakssett; K = dagens 5M) og om panelet er åpent
+  const [designDraft, setDesignDraft] = useState<FeatureSetId>('K');
+  const [newExperimentOpen, setNewExperimentOpen] = useState<boolean>(false);
 
   // Checkpoint status
   const [checkpointMeta, setCheckpointMeta] = useState<{
@@ -574,10 +654,18 @@ export const NeuralTrainingLabView: React.FC<NeuralTrainingLabViewProps> = ({
         const latest = await loadLatestValidCheckpointFromIDB();
         if (!mounted) return;
         if (onUpdateTournamentBots && initializedBots.length > 0) {
-          onUpdateTournamentBots(initializedBots);
+          // 5MV2-sjekkpunkt: eksisterende botter (også 5M) beholdes, og 5MV2-botene slås sammen på id
+          const v2Checkpoint =
+            latest.checkpoint !== null && isV2LabSetup(labSetupFromCheckpoint(latest.checkpoint));
+          onUpdateTournamentBots(
+            v2Checkpoint
+              ? mergeBotsById(labTournamentBotsRef.current, initializedBots)
+              : initializedBots
+          );
         }
         if (latest.checkpoint) {
           const ckpt = latest.checkpoint;
+          adoptLabForCheckpoint(ckpt);
           labRef.current.restoreCheckpoint(ckpt);
           applyTrainerOptions(labRef.current);
           setParamDraft({ ...labRef.current.params });
@@ -1159,9 +1247,15 @@ export const NeuralTrainingLabView: React.FC<NeuralTrainingLabViewProps> = ({
 
   const handleStartNewExperiment = async () => {
     setStatus('stopped');
-    const freshLab = new FiveByFiveTrainingLab(seedDraft, paramDraft, stopDraft);
+    const design =
+      LAB_DESIGN_OPTIONS.find((o) => o.setup.featureSet === designDraft) ?? LAB_DESIGN_OPTIONS[0];
+    const freshLab = createLabForSetup(seedDraft, paramDraft, stopDraft, design.setup);
     labRef.current = freshLab;
+    abControllerRef.current = null;
+    abActiveRef.current = false;
+    abSharedStartRef.current = null;
     applyTrainerOptions(freshLab);
+    setNewExperimentOpen(false);
     setConfirmReset(false);
     setInspectedGenId(null);
     setInspectedBlockId(null);
@@ -1180,7 +1274,7 @@ export const NeuralTrainingLabView: React.FC<NeuralTrainingLabViewProps> = ({
     }
     setUiTick((t) => t + 1);
     showTemporaryToast(
-      `Uttrykkelig nytt eksperiment (${freshLab.runId}) opprettet med nye tilfeldige vekter (seed=${seedDraft}): Startmodellen er frosset som 5M0.`
+      `Ny trening (${freshLab.runId}, ${labSetupLabel(design.setup)}) opprettet med nye tilfeldige vekter (seed=${seedDraft}): Startmodellen er frosset som ${displayBotTag(labStartModelRefId(design.setup))}.`
     );
   };
 
@@ -1226,6 +1320,7 @@ export const NeuralTrainingLabView: React.FC<NeuralTrainingLabViewProps> = ({
       showTemporaryToast('Fant ingen gyldig checkpoint i valgt spor.');
       return;
     }
+    adoptLabForCheckpoint(ckpt);
     labRef.current.restoreCheckpoint(ckpt);
     applyTrainerOptions(labRef.current);
     setParamDraft({ ...labRef.current.params });
@@ -1246,6 +1341,7 @@ export const NeuralTrainingLabView: React.FC<NeuralTrainingLabViewProps> = ({
       showTemporaryToast('Fant ingen lagret treningstilstand for dette stopp-punktet i IndexedDB.');
       return;
     }
+    adoptLabForCheckpoint(ckpt);
     labRef.current.restoreCheckpoint(ckpt);
     applyTrainerOptions(labRef.current);
     setParamDraft({ ...labRef.current.params });
@@ -1279,6 +1375,7 @@ export const NeuralTrainingLabView: React.FC<NeuralTrainingLabViewProps> = ({
           return;
         }
         setStatus('stopped');
+        adoptLabForCheckpoint(parsed);
         labRef.current.restoreCheckpoint(parsed);
         applyTrainerOptions(labRef.current);
         setParamDraft({ ...labRef.current.params });
@@ -1345,9 +1442,9 @@ export const NeuralTrainingLabView: React.FC<NeuralTrainingLabViewProps> = ({
 
       const genModel =
         lab.references.find((r) => r.refId === opponentId) || lab.references[0];
-      const net = new MlpValueNetwork(rng);
+      const net = createNetForFeatureSet(lab.featureSet, rng);
       net.restoreWeights(genModel.weights);
-      const temp = new Float32Array(INPUT_DIM);
+      const temp = new Float32Array(FEATURE_SET_DIMS.D);
       const sel = selectMoveForFrozenModel(state, genModel, net, rng, temp);
 
       const legal = generateLegalMoves(state);
@@ -1358,7 +1455,7 @@ export const NeuralTrainingLabView: React.FC<NeuralTrainingLabViewProps> = ({
             ? next.terminalWinner === state.turn
               ? 1.0
               : 0.0
-            : -net.forward(encodeStateToTensor(next, temp));
+            : -valueForNetOnState(next, net, temp);
           return {
             notation: formatMove5x5(m),
             score: sVal,
@@ -1467,6 +1564,7 @@ export const NeuralTrainingLabView: React.FC<NeuralTrainingLabViewProps> = ({
   const activeRef = lab.getActiveReference();
   const memStats = lab.getEstimatedMemoryUsageMB();
   const isRunning = status === 'running';
+  const labSetupNow: LabSetup = { featureSet: lab.featureSet, refIdPrefix: lab.refIdPrefix };
 
   // Bots sorted by calibrated tournament/profile rating (highest first) for selecting Candidate & Frozen Reference
   // 6×6- og 8×8-hjerner trenes ikke i 5×5-laben, så de tas ikke med som startbot, motstander eller kandidatkilde
@@ -1475,19 +1573,29 @@ export const NeuralTrainingLabView: React.FC<NeuralTrainingLabViewProps> = ({
     [labTournamentBots, lab, uiTick]
   );
 
-  const highestRatedLabBot = botsSortedByRatingDesc[0] || null;
+  // Botene som kan velges som utgangspunkt, kandidat og motstander: bare samme inntakssett som labben.
+  // Hele botlisten (botsSortedByRatingDesc) beholdes for tabell og synk, så andre sett ikke fjernes.
+  const labBotsSorted = useMemo(
+    () => startBotFilter(botsSortedByRatingDesc, lab.featureSet),
+    [botsSortedByRatingDesc, lab.featureSet]
+  );
+  const highestRatedLabBot = labBotsSorted[0] || null;
 
   // Konfigurasjon: D0-botter, nyeste (høyest generasjon) først. Standard utgangspunkt = nyeste.
   const d0BotsNewestFirst = useMemo(
     () =>
-      botsSortedByRatingDesc
+      labBotsSorted
         .filter((b) => getBotSearchDepth(b) === 0)
         .sort((a, b) => b.generationIndex - a.generationIndex),
-    [botsSortedByRatingDesc]
+    [labBotsSorted]
   );
   const newestD0Bot = d0BotsNewestFirst[0] || null;
-  const effectiveStartBotId = trainStartBotId || newestD0Bot?.id || '';
-  const effectiveOpponentBotId = trainOpponentBotId || effectiveStartBotId;
+  // Valgt bot som ikke finnes i labens liste (for eksempel fra det andre settet) faller tilbake til nyeste
+  const effectiveStartBotId =
+    (d0BotsNewestFirst.some((b) => b.id === trainStartBotId) ? trainStartBotId : newestD0Bot?.id) || '';
+  const effectiveOpponentBotId =
+    (d0BotsNewestFirst.some((b) => b.id === trainOpponentBotId) ? trainOpponentBotId : '') ||
+    effectiveStartBotId;
   const startBotObj = d0BotsNewestFirst.find((b) => b.id === effectiveStartBotId) || null;
   const opponentBotObj = d0BotsNewestFirst.find((b) => b.id === effectiveOpponentBotId) || null;
   // Oppsummeringslinjen (kort 9). Generasjon etter tid viser minutter, og læremodus står i klartekst (som i 6×6).
@@ -1549,10 +1657,8 @@ export const NeuralTrainingLabView: React.FC<NeuralTrainingLabViewProps> = ({
 
   const handleConfigureCandidateAndFrozenFromBots = useCallback(
     async (candBotId: string, oppBotId: string, opts?: { persist?: boolean }) => {
-      const candBot =
-        botsSortedByRatingDesc.find((b) => b.id === candBotId) || highestRatedLabBot;
-      const oppBot =
-        botsSortedByRatingDesc.find((b) => b.id === oppBotId) || candBot || highestRatedLabBot;
+      const candBot = labBotsSorted.find((b) => b.id === candBotId) || highestRatedLabBot;
+      const oppBot = labBotsSorted.find((b) => b.id === oppBotId) || candBot || highestRatedLabBot;
       if (!candBot || !oppBot) return;
 
       setStatus('stopped');
@@ -1578,12 +1684,12 @@ export const NeuralTrainingLabView: React.FC<NeuralTrainingLabViewProps> = ({
         `Satt opp for videre trening: Kandidat = ${displayBotTag(candBot.mTag)} (${candBot.initialLabElo} Elo) · Frossen motstander = ${displayBotTag(oppBot.mTag)} (${oppBot.initialLabElo} Elo). Klikk «Start» for å trene!`
       );
     },
-    [botsSortedByRatingDesc, highestRatedLabBot, showTemporaryToast]
+    [labBotsSorted, highestRatedLabBot, showTemporaryToast]
   );
 
   // Consume incoming pendingTrainingSetup from TournamentView or LabBotsManagerView
   useEffect(() => {
-    if (!pendingTrainingSetup || botsSortedByRatingDesc.length === 0) return;
+    if (!pendingTrainingSetup || labBotsSorted.length === 0) return;
     handleConfigureCandidateAndFrozenFromBots(
       pendingTrainingSetup.candidateBotId,
       pendingTrainingSetup.frozenOpponentBotId
@@ -1593,7 +1699,7 @@ export const NeuralTrainingLabView: React.FC<NeuralTrainingLabViewProps> = ({
     }
   }, [
     pendingTrainingSetup,
-    botsSortedByRatingDesc.length,
+    labBotsSorted.length,
     handleConfigureCandidateAndFrozenFromBots,
     onConsumePendingTrainingSetup,
   ]);
@@ -1723,7 +1829,7 @@ export const NeuralTrainingLabView: React.FC<NeuralTrainingLabViewProps> = ({
       }));
     }
     const legal = generateLegalMoves(displayedState);
-    const temp = new Float32Array(INPUT_DIM);
+    const temp = new Float32Array(FEATURE_SET_DIMS.D);
     return legal
       .map((m) => {
         const next = applyMove5x5(displayedState, m);
@@ -1731,7 +1837,7 @@ export const NeuralTrainingLabView: React.FC<NeuralTrainingLabViewProps> = ({
           ? next.terminalWinner === displayedState.turn
             ? 1.0
             : 0.0
-          : -candidate.onlineNet.forward(encodeStateToTensor(next, temp));
+          : -valueForNetOnState(next, candidate.onlineNet, temp);
         return {
           notation: formatMove5x5(m),
           score: s,
@@ -1931,12 +2037,90 @@ export const NeuralTrainingLabView: React.FC<NeuralTrainingLabViewProps> = ({
           <span className="px-2.5 py-1 rounded-lg bg-slate-900 border border-white/10 text-amber-300">
             Mål: <strong>&ge; {Math.round(lab.params.promotionWinRateThreshold * 100)} % seier</strong>
           </span>
+          {isV2LabSetup(labSetupNow) && (
+            <span className="px-2.5 py-1 rounded-lg bg-fuchsia-500/15 border border-fuchsia-400/40 text-fuchsia-200 font-bold">
+              Design: {labSetupLabel(labSetupNow)}, startmodell {displayBotTag(labStartModelRefId(labSetupNow))}
+            </span>
+          )}
+          <button
+            type="button"
+            onClick={() => setNewExperimentOpen((v) => !v)}
+            disabled={isRunning}
+            className="px-2.5 py-1 rounded-lg bg-slate-900 border border-white/15 text-slate-200 hover:text-white font-bold disabled:opacity-50 cursor-pointer"
+          >
+            Ny trening…
+          </button>
         </div>
       </div>
 
       {/* =====================================================================
           HOVEDFANE 1: AKTIV TRENING (3-STEGS MONDAY.COM ARBEIDSFLYT)
          ===================================================================== */}
+      {/* «Ny trening»-panel: design (inntakssett) og frø. Starter en ny trening i denne labben. */}
+      {newExperimentOpen && (
+        <div className="bg-slate-900/95 border border-fuchsia-400/40 rounded-2xl p-4 sm:p-5 shadow-xl space-y-3 text-xs">
+          <div className="pb-2 border-b border-white/10">
+            <h2 className="text-base font-bold text-white">Ny trening</h2>
+            <p className="text-slate-400 mt-0.5">
+              Velg design og frø, og start en ny trening fra nye tilfeldige vekter.
+            </p>
+          </div>
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+            <label className="space-y-1.5">
+              <span className="font-bold text-white">Design</span>
+              <select
+                value={designDraft}
+                onChange={(e) => setDesignDraft(e.target.value as FeatureSetId)}
+                className="w-full bg-slate-950 border border-white/15 rounded-lg px-2.5 py-1.5 text-white"
+              >
+                {LAB_DESIGN_OPTIONS.map((o) => (
+                  <option key={o.setup.featureSet} value={o.setup.featureSet}>
+                    {o.label}
+                  </option>
+                ))}
+              </select>
+              <p className="text-[11px] text-slate-400">
+                {LAB_DESIGN_OPTIONS.find((o) => o.setup.featureSet === designDraft)?.forklaring ?? ''}
+              </p>
+            </label>
+            <label className="space-y-1.5">
+              <span className="font-bold text-white">Frø</span>
+              <input
+                type="number"
+                value={seedDraft}
+                onChange={(e) => {
+                  const v = Math.floor(Number(e.target.value));
+                  if (Number.isFinite(v)) setSeedDraft(v);
+                }}
+                className="w-full bg-slate-950 border border-white/15 rounded-lg px-2.5 py-1.5 font-mono text-white"
+              />
+            </label>
+          </div>
+          {designDraft !== 'K' && (
+            <div className="bg-amber-500/15 border border-amber-400/40 text-amber-100 rounded-xl px-3 py-2 leading-relaxed">
+              Dette erstatter labens nåværende treningstilstand. Lagrede botter beholdes, og du kan alltid starte ny trening fra en lagret bot.
+            </div>
+          )}
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={() => handleStartNewExperiment()}
+              disabled={isRunning}
+              className="px-3.5 py-2 rounded-xl bg-fuchsia-400 hover:bg-fuchsia-300 text-slate-950 font-bold disabled:opacity-50 cursor-pointer"
+            >
+              Start ny trening
+            </button>
+            <button
+              type="button"
+              onClick={() => setNewExperimentOpen(false)}
+              className="px-3.5 py-2 rounded-xl bg-slate-900 border border-white/15 text-slate-200 hover:text-white font-bold cursor-pointer"
+            >
+              Avbryt
+            </button>
+          </div>
+        </div>
+      )}
+
       {labMainWorkspaceTab === 'active_workflow' && (
         <div className="space-y-5">
           {/* KONFIGURASJON: ALT SOM STILLES INN FØR TRENINGEN STARTES */}
@@ -3301,6 +3485,7 @@ export const NeuralTrainingLabView: React.FC<NeuralTrainingLabViewProps> = ({
                                       onClick={() =>
                                         handleConfigureCandidateAndFrozenFromBots(bot.id, bot.id)
                                       }
+                                      disabled={!botFitsLabFeatureSet(bot, lab.featureSet)}
                                       className={`px-2.5 py-1 rounded-lg text-[11px] font-bold cursor-pointer ${
                                         isTopRated
                                           ? 'bg-emerald-400 hover:bg-emerald-300 text-slate-950 shadow'

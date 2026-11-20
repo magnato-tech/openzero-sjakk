@@ -8,10 +8,14 @@ import {
   applyMove5x5,
   encodeStateToTensor,
 } from './fiveByFiveEngine';
-import { MlpValueNetwork, AdamOptimizer, SerializedMlpWeights } from './mlpNetwork';
+import { MlpValueNetwork, AdamOptimizer, SerializedMlpWeights, SizedMlpValueNetwork } from './mlpNetwork';
 import { SeededRandom } from './prng';
+import { createNetForFeatureSet, encodeStateForNet, FeatureSetId } from './featureSets5x5';
+import { createNetForFeatureSet6x6, FeatureSet6x6Id } from './featureSets6x6';
+import { expandWeights5MV2To6MV2, PARAMS_6MV2_D } from './expandV2To6x6';
+import { expandWeights6MV2To8MV2, PARAMS_8MV2_D } from './expandV6To8';
 import { createSixBySixNet } from './sixBySixBrain';
-import { createEightByEightNet } from './eightByEightBrain';
+import { createEightByEightNet, INPUT_DIM_8X8_V2 } from './eightByEightBrain';
 import { buildEightFromSixStartWeights } from './eightFromSix';
 import {
   FiveByFiveTrainingLab,
@@ -61,6 +65,8 @@ export interface LabTournamentBot {
   colorHex: string;
   createdAtIso: string;
   brainFormat?: '5x5' | '6x6' | '8x8'; // Hvilket brett hjernen er laget for. Mangler = '5x5'
+  /** Inntakssett A–D for 5MV2-botter (OpenZero v0.3), og D for 6MV2 (6×6, 1198 inntak) og 8MV2 (8×8, 2122 inntak). Mangler = vanlig bot. */
+  featureSet?: FeatureSetId | FeatureSet6x6Id;
   sixBySixSourceTag?: string; // mTag til 5×5-botten 6×6-rekken ble utvidet fra (f.eks. 'M26')
   sixBySixParentId?: string; // id til 5×5-botten en 6M-startbot ble utvidet fra
   eightByEightSourceTag?: string; // mTag til botten 8×8-rekken ble utvidet fra (f.eks. '6M8', eldre: 5×5-bot)
@@ -101,10 +107,16 @@ export function isRatingApplicable(bot: Pick<LabTournamentBot, 'brainFormat'>, f
 export function getBotFormatRating(bot: LabTournamentBot, fmt: RatingBoardFormat): number | null {
   if (!isRatingApplicable(bot, fmt)) return null;
   if (fmt === '5x5') {
-    // D1-versjon uten turneringspartier: initialLabElo er bare startverdien, ikke en måling.
-    if (getBotSearchDepth(bot) > 0 && getBotFormatGames(bot, '5x5') === 0) return null;
+    // D1-versjon og 5MV2 uten turneringspartier: initialLabElo er bare startverdien, ikke en måling.
+    if ((getBotSearchDepth(bot) > 0 || bot.featureSet !== undefined) && getBotFormatGames(bot, '5x5') === 0) {
+      return null;
+    }
     return typeof bot.initialLabElo === 'number' ? bot.initialLabElo : null;
   }
+  // 6MV2 uten turneringspartier på 6×6 er ikke målt ennå (startverdien er bare en startverdi).
+  if (fmt === '6x6' && bot.featureSet !== undefined && getBotFormatGames(bot, '6x6') === 0) return null;
+  // 8MV2 uten turneringspartier på 8×8 er ikke målt ennå (startverdien er bare en startverdi).
+  if (fmt === '8x8' && bot.featureSet !== undefined && getBotFormatGames(bot, '8x8') === 0) return null;
   const v = bot.ratingByFormat?.[fmt];
   return typeof v === 'number' ? v : null;
 }
@@ -181,18 +193,21 @@ export function getBotBrainFormat(bot: Pick<LabTournamentBot, 'brainFormat'>): '
   return '5x5';
 }
 
-/** Hjernetagger: 5M = 5×5, 6M = 6×6, 8M = 8×8. */
-export type BrainTag = '5M' | '6M' | '8M';
+/** Hjernetagger: 5M = 5×5, 6M = 6×6, 8M = 8×8. 5MV2, 6MV2 og 8MV2 = botter med inntakssett (5×5, 6×6 resp. 8×8). */
+export type BrainTag = '5M' | '6M' | '8M' | '5MV2' | '6MV2' | '8MV2';
 /** Dybdetagger: D0 = bare eget trekk, D1 = ett svar fremover. */
 export type DepthTag = 'D0' | 'D1';
 
 /** Regner ut taggene for en bot fra det den allerede har. Lagres ikke på botene. */
-export function getBotTags(bot: Pick<LabTournamentBot, 'brainFormat' | 'searchDepth'>): {
+export function getBotTags(bot: Pick<LabTournamentBot, 'brainFormat' | 'searchDepth' | 'featureSet'>): {
   brain: BrainTag;
   depth: DepthTag;
 } {
   const fmt = getBotBrainFormat(bot);
-  const brain: BrainTag = fmt === '6x6' ? '6M' : fmt === '8x8' ? '8M' : '5M';
+  const brain: BrainTag =
+    bot.featureSet !== undefined
+      ? fmt === '6x6' ? '6MV2' : fmt === '8x8' ? '8MV2' : '5MV2'
+      : fmt === '6x6' ? '6M' : fmt === '8x8' ? '8M' : '5M';
   const depth: DepthTag = getBotSearchDepth(bot) >= 1 ? 'D1' : 'D0';
   return { brain, depth };
 }
@@ -207,13 +222,58 @@ export function isEightByEightBrainBot(bot: Pick<LabTournamentBot, 'brainFormat'
   return bot.brainFormat === '8x8';
 }
 
+/**
+ * Tomt 8MV2-nett (8×8, inntakssett D, 2122 inntak). Samme som createNetForFeatureSet8x8('D') i featureSets8x8.ts,
+ * men laget her, fordi featureSets8x8.ts ikke skal importeres herfra (sirkulær import, se eightByEightBrain.ts).
+ */
+function createNetFor8MV2(): SizedMlpValueNetwork {
+  const net = new SizedMlpValueNetwork(INPUT_DIM_8X8_V2);
+  net.featureSet = 'D';
+  return net;
+}
+
 /** Lager nettverket som hører til botens hjernetype og laster inn botens vekter. */
-export function createNetForBot(bot: Pick<LabTournamentBot, 'brainFormat' | 'weights'>): MlpValueNetwork {
+export function createNetForBot(bot: Pick<LabTournamentBot, 'brainFormat' | 'weights' | 'featureSet'>): MlpValueNetwork {
+  if (isEightByEightBrainBot(bot) && bot.featureSet !== undefined) {
+    // 8MV2: nettet har 2122 inntak (sett D). Lengdesjekk før restore, som for 6MV2.
+    if (bot.featureSet !== 'D') {
+      throw new Error(`8MV2-bot med inntakssett ${bot.featureSet} støttes ikke`);
+    }
+    if (bot.weights.params.length !== PARAMS_8MV2_D) {
+      throw new Error(`8MV2-bot har ${bot.weights.params.length} vekter, men nettet krever ${PARAMS_8MV2_D}`);
+    }
+    const net8v2 = createNetFor8MV2();
+    net8v2.restoreWeights(bot.weights);
+    return net8v2;
+  }
+  if (isSixBySixBrainBot(bot) && bot.featureSet !== undefined) {
+    // 6MV2: nettet har 1198 inntak (sett D). Lengdesjekk før restore, som for 5MV2.
+    if (bot.featureSet !== 'D') {
+      throw new Error(`6MV2-bot med inntakssett ${bot.featureSet} støttes ikke`);
+    }
+    if (bot.weights.params.length !== PARAMS_6MV2_D) {
+      throw new Error(`6MV2-bot har ${bot.weights.params.length} vekter, men nettet krever ${PARAMS_6MV2_D}`);
+    }
+    const net6v2 = createNetForFeatureSet6x6('D');
+    net6v2.restoreWeights(bot.weights);
+    return net6v2;
+  }
   if (isSixBySixBrainBot(bot)) {
     return createSixBySixNet(bot.weights);
   }
   if (isEightByEightBrainBot(bot)) {
     return createEightByEightNet(bot.weights);
+  }
+  if (bot.featureSet !== undefined) {
+    // 5MV2: nettet har inntakssettets størrelse. restore ignorerer feil lengde stille, så vi sjekker selv.
+    const netV2 = createNetForFeatureSet(bot.featureSet);
+    if (bot.weights.params.length !== netV2.params.length) {
+      throw new Error(
+        `5MV2-bot med inntakssett ${bot.featureSet} har ${bot.weights.params.length} vekter, men nettet krever ${netV2.params.length}`
+      );
+    }
+    netV2.restoreWeights(bot.weights);
+    return netV2;
   }
   const net5 = new MlpValueNetwork();
   net5.restoreWeights(bot.weights);
@@ -230,11 +290,17 @@ export type PlayableBoardFormat = '5x5' | '6x6' | '8x8';
  * Dybden er botens egen hvis den ikke er gitt.
  */
 export function canBotPlayOnBoard(
-  bot: Pick<LabTournamentBot, 'brainFormat' | 'searchDepth'>,
+  bot: Pick<LabTournamentBot, 'brainFormat' | 'searchDepth' | 'featureSet'>,
   board: PlayableBoardFormat,
   depth?: number
 ): boolean {
   const d = depth ?? getBotSearchDepth(bot);
+  if (bot.featureSet !== undefined) {
+    // 6MV2 spiller bare 6×6 og bare D0. 8MV2 spiller bare 8×8 (D0 og D1, som 8M). 5MV2 spiller bare 5×5 (D0 og D1).
+    if (getBotBrainFormat(bot) === '6x6') return board === '6x6' && d === 0;
+    if (getBotBrainFormat(bot) === '8x8') return board === '8x8';
+    return board === '5x5';
+  }
   const brain = getBotBrainFormat(bot);
   if (brain === '5x5') return board !== '6x6' || d === 0;
   if (brain === '6x6') return board === '6x6' ? d === 0 : board === '8x8';
@@ -258,13 +324,22 @@ function findSixBy6ReferenceBot(allBots: LabTournamentBot[] | undefined): LabTou
  * Den utvidede 6M-hjernen mellomlagres per bot.id og vektsum, og 6M0 er med i nøkkelen.
  */
 export function createNetForBotOnBoard(
-  bot: Pick<LabTournamentBot, 'id' | 'brainFormat' | 'weights' | 'weightsChecksum'>,
+  bot: Pick<LabTournamentBot, 'id' | 'brainFormat' | 'weights' | 'weightsChecksum' | 'featureSet'>,
   board: PlayableBoardFormat,
   allBots?: LabTournamentBot[]
 ): MlpValueNetwork {
   const brain = getBotBrainFormat(bot);
-  if (brain === '5x5') return createNetForBot(bot);
+  if (brain === '5x5') {
+    if (bot.featureSet !== undefined && board !== '5x5') {
+      throw new Error(`5MV2-bot (${bot.id}) kan bare spille på 5×5, ikke ${board}`);
+    }
+    return createNetForBot(bot);
+  }
   if (brain === '6x6') {
+    if (bot.featureSet !== undefined) {
+      if (board !== '6x6') throw new Error(`6MV2-bot (${bot.id}) kan bare spille på 6×6, ikke ${board}`);
+      return createNetForBot(bot);
+    }
     if (board === '6x6') return createNetForBot(bot);
     if (board === '8x8') {
       const ref = findSixBy6ReferenceBot(allBots);
@@ -277,6 +352,10 @@ export function createNetForBotOnBoard(
       return net;
     }
     throw new Error(`6M-hjerne (${bot.id}) kan ikke spille på ${board}`);
+  }
+  if (bot.featureSet !== undefined) {
+    if (board !== '8x8') throw new Error(`8MV2-bot (${bot.id}) kan bare spille på 8×8, ikke ${board}`);
+    return createNetForBot(bot);
   }
   if (board === '8x8') return createNetForBot(bot);
   throw new Error(`8M-hjerne (${bot.id}) kan bare spille på 8×8, ikke ${board}`);
@@ -326,6 +405,59 @@ export function buildSixBySixStartBot(
     createdAtIso: new Date().toISOString(),
     weights: weights6,
     brainFormat: '6x6',
+    sixBySixSourceTag: source.mTag,
+    sixBySixParentId: source.id,
+  };
+}
+
+/** Neste ledige indeks for 6MV2-botter: høyeste nummer i 6MV2-merkene + 1, eller 0 hvis ingen finnes. */
+export function getNextSixBySixV2Index(bots: LabTournamentBot[]): number {
+  let highest = -1;
+  for (const b of bots) {
+    const m = /^6MV2-(\d+)/.exec(b.mTag);
+    if (m) highest = Math.max(highest, Number(m[1]));
+  }
+  return highest + 1;
+}
+
+/**
+ * Lager en 6MV2-startbot fra en 5MV2-bot med inntakssett D (1198 inntak på 6×6). Vektene utvides med
+ * expandWeights5MV2To6MV2. Ratingen starter som ikke målt, slik som for andre nye botter.
+ */
+export function buildSixBySixV2StartBot(source: LabTournamentBot, index: number): LabTournamentBot {
+  if (source.featureSet !== 'D' || getBotBrainFormat(source) !== '5x5') {
+    throw new Error(`6MV2-startbot må lages fra en 5MV2-bot med inntakssett D, ikke ${source.mTag}`);
+  }
+  const weights6 = expandWeights5MV2To6MV2(source.weights);
+  const net6 = createNetForFeatureSet6x6('D');
+  net6.restoreWeights(weights6);
+  return {
+    id: `lab_6MV2-${index}`,
+    mTag: `6MV2-${index}`,
+    generationIndex: index,
+    name: `6MV2-${index} (fra ${source.mTag})`,
+    modelVersionId: `sixbysix_v2_start_fra_${source.mTag}`,
+    source: 'lab_frozen_ref',
+    trainingGames: source.trainingGames,
+    decidedGames: source.decidedGames,
+    optimizerSteps: source.optimizerSteps,
+    trainingMs: source.trainingMs,
+    qualifyingWinRate: null,
+    defeatedRefId: null,
+    holdOutProbeScore: 0,
+    weightNormL2: net6.getWeightNormL2(),
+    weightsChecksum: net6.getWeightsChecksum(),
+    initialLabElo: UNMEASURED_START_RATING,
+    tournamentGamesPlayed: 0,
+    ratingByFormat: {},
+    gamesByFormat: {},
+    ratingUpdatedAtByFormat: {},
+    searchDepth: 0,
+    colorHex: getColorForGeneration(index),
+    createdAtIso: new Date().toISOString(),
+    weights: weights6,
+    brainFormat: '6x6',
+    featureSet: 'D',
     sixBySixSourceTag: source.mTag,
     sixBySixParentId: source.id,
   };
@@ -404,6 +536,64 @@ function buildEightByEightStartBotFromWeights(
     createdAtIso: new Date().toISOString(),
     weights: weights8,
     brainFormat: '8x8',
+    eightByEightSourceTag: source.mTag,
+    eightByEightParentId: source.id,
+  };
+}
+
+/** Neste ledige indeks for 8MV2-botter: høyeste nummer i 8MV2-merkene + 1, eller 0 hvis ingen finnes. */
+export function getNextEightByEightV2Index(bots: LabTournamentBot[]): number {
+  let highest = -1;
+  for (const b of bots) {
+    const m = /^8MV2-(\d+)/.exec(b.mTag);
+    if (m) highest = Math.max(highest, Number(m[1]));
+  }
+  return highest + 1;
+}
+
+/**
+ * Lager en 8MV2-startbot (8×8, inntakssett D, 2122 inntak) fra en 6MV2-bot (1198 inntak på 6×6).
+ * Vektene utvides med expandWeights6MV2To8MV2; `ref` er valgfri referanse for fylling av undertrente ruter
+ * (uten ref fylles ingen ruter). Ratingen starter som ikke målt, som for 6MV2-0.
+ */
+export function buildEightByEightV2StartBot(
+  source: LabTournamentBot,
+  index: number,
+  ref?: SerializedMlpWeights | null
+): LabTournamentBot {
+  if (source.featureSet !== 'D' || getBotBrainFormat(source) !== '6x6') {
+    throw new Error(`8MV2-startbot må lages fra en 6MV2-bot med inntakssett D, ikke ${source.mTag}`);
+  }
+  const weights8 = expandWeights6MV2To8MV2(source.weights, ref);
+  const net8 = createNetFor8MV2();
+  net8.restoreWeights(weights8);
+  return {
+    id: `lab_8MV2-${index}`,
+    mTag: `8MV2-${index}`,
+    generationIndex: index,
+    name: `8MV2-${index} (fra ${source.mTag})`,
+    modelVersionId: `eightbyeight_v2_start_fra_${source.mTag}`,
+    source: 'lab_frozen_ref',
+    trainingGames: source.trainingGames,
+    decidedGames: source.decidedGames,
+    optimizerSteps: source.optimizerSteps,
+    trainingMs: source.trainingMs,
+    qualifyingWinRate: null,
+    defeatedRefId: null,
+    holdOutProbeScore: 0,
+    weightNormL2: net8.getWeightNormL2(),
+    weightsChecksum: net8.getWeightsChecksum(),
+    initialLabElo: UNMEASURED_START_RATING,
+    tournamentGamesPlayed: 0,
+    ratingByFormat: {},
+    gamesByFormat: {},
+    ratingUpdatedAtByFormat: {},
+    searchDepth: 0,
+    colorHex: getColorForGeneration(index),
+    createdAtIso: new Date().toISOString(),
+    weights: weights8,
+    brainFormat: '8x8',
+    featureSet: 'D',
     eightByEightSourceTag: source.mTag,
     eightByEightParentId: source.id,
   };
@@ -644,6 +834,11 @@ function hasWeightsParams(bot: { weights?: SerializedMlpWeights }): boolean {
   return Array.isArray(bot.weights?.params);
 }
 
+/** True for lagrede 5MV2-, 6MV2- og 8MV2-botter (har inntakssett). Brukes for å holde dem utenfor 5M-grensene. */
+function erV2Bot(bot: { featureSet?: unknown }): boolean {
+  return bot?.featureSet !== undefined;
+}
+
 /** Kopi av botten uten vekter, merket som lagret i f32-format. */
 function toStoredTournamentBot(bot: LabTournamentBot): StoredTournamentBot {
   const { weights: _weights, weightsStorage: _storage, ...rest } = bot;
@@ -796,7 +991,10 @@ async function readTournamentBotsList(): Promise<{ bots: LabTournamentBot[] | nu
   try {
     idb = await openLabDB();
     const [rawList] = await runLabReadTx(idb, [TOURNAMENT_BOTS_KEY]);
-    if (!Array.isArray(rawList) || rawList.length < 23) return { bots: null, legacy: false };
+    // Lister med 5MV2-botter (featureSet) slipper gjennom lengdesjekken; vanlige lister krever 23 som før.
+    if (!Array.isArray(rawList) || (rawList.length < 23 && !rawList.some(erV2Bot))) {
+      return { bots: null, legacy: false };
+    }
     const list = rawList as StoredTournamentBot[];
     if (!(list[0].weights || list[0].weightsStorage === 'f32')) return { bots: null, legacy: false };
     const legacy = list.some((b) => hasWeightsParams(b) && b.weightsStorage !== 'f32');
@@ -857,7 +1055,7 @@ export async function updateTournamentBotsMetadata(
       let next: LabTournamentBot[] = [];
       req.onsuccess = () => {
         const raw = req.result as unknown;
-        if (!Array.isArray(raw) || raw.length < 23) {
+        if (!Array.isArray(raw) || (raw.length < 23 && !raw.some(erV2Bot))) {
           tx.abort();
           reject(new Error('Fant ingen botliste å publisere til'));
           return;
@@ -1011,19 +1209,40 @@ function generateTrainingStatesPool5x5(count: number, seed: number): {
  */
 export function frozenRefToTournamentBot(
   ref: FrozenGenerationModel,
-  estimatedElo?: number
+  estimatedElo?: number,
+  featureSet?: FeatureSetId,
+  brainFormat?: '8x8'
 ): LabTournamentBot {
-  const net = new MlpValueNetwork();
+  // 8MV2 (featureSet D og brainFormat 8x8): 2122-nett. Lengdesjekk før restore. Probe-testen er 5×5 og passer ikke, så score er 0.
+  const is8V2 = brainFormat === '8x8' && featureSet !== undefined;
+  if (is8V2) {
+    if (featureSet !== 'D') throw new Error(`8MV2-ref med inntakssett ${featureSet} støttes ikke`);
+    if (ref.weights.params.length !== PARAMS_8MV2_D) {
+      throw new Error(`8MV2-ref ${ref.refId} har ${ref.weights.params.length} vekter, men nettet krever ${PARAMS_8MV2_D}`);
+    }
+  }
+  // 5MV2 (featureSet gitt): nettet har inntakssettets størrelse, og ratingen starter som ikke målt.
+  const net = is8V2
+    ? createNetFor8MV2()
+    : featureSet !== undefined
+      ? createNetForFeatureSet(featureSet)
+      : new MlpValueNetwork();
   net.restoreWeights(ref.weights);
-  const probeScore = evaluateHoldOutProbeSuite(net);
+  const probeScore = is8V2 ? 0 : evaluateHoldOutProbeSuite(net);
   const weightNorm = net.getWeightNormL2();
 
   const baseElo =
-    typeof estimatedElo === 'number'
-      ? estimatedElo
-      : Math.max(100, Math.min(300, Math.round(100 + (ref.generationNumber / 22) * 200)));
+    featureSet !== undefined
+      ? UNMEASURED_START_RATING
+      : typeof estimatedElo === 'number'
+        ? estimatedElo
+        : Math.max(100, Math.min(300, Math.round(100 + (ref.generationNumber / 22) * 200)));
 
   return {
+    ...(featureSet !== undefined
+      ? { featureSet, tournamentGamesPlayed: 0, ratingByFormat: {}, gamesByFormat: {} }
+      : {}),
+    ...(is8V2 ? { brainFormat: '8x8' as const } : {}),
     id: `lab_${ref.refId}`,
     mTag: ref.refId,
     generationIndex: ref.generationNumber,
@@ -1060,12 +1279,23 @@ export function frozenRefToTournamentBot(
  * inn i listen av tilgjengelige turneringsbotter på 100–300-skalaen.
  */
 export function extractBotsFromLabCheckpoint(
-  ckpt: SerializedLabCheckpoint
+  ckpt: SerializedLabCheckpoint,
+  options?: { brainFormat?: '8x8' }
 ): LabTournamentBot[] {
   const extracted: LabTournamentBot[] = [];
   const maxGen = Math.max(22, ckpt.references.length - 1);
+  // 5MV2-sjekkpunkt: featureSet er satt, og skaleringen 100–300 hoppes over. Vanlig sjekkpunkt er uendret.
+  // options.brainFormat '8x8' (8MV2): featureSet D bygges som 2122-nett på 8×8. Uten options er det 5MV2.
+  const featureSet = ckpt.featureSet;
+  const brainFormat = options?.brainFormat;
+  const is8V2 = brainFormat === '8x8' && featureSet !== undefined;
+  const prefix = ckpt.refIdPrefix ?? 'M';
 
   for (const ref of ckpt.references) {
+    if (featureSet !== undefined) {
+      extracted.push(frozenRefToTournamentBot(ref, undefined, featureSet, brainFormat));
+      continue;
+    }
     const scaledRating = Math.max(
       100,
       Math.min(300, Math.round(100 + (ref.generationNumber / maxGen) * 200))
@@ -1075,19 +1305,25 @@ export function extractBotsFromLabCheckpoint(
 
   // Legg også til den aktive lærende kandidaten dersom den har trent minst 1 steg
   if (ckpt.candidate && ckpt.candidate.optimizerSteps > 0) {
-    const candNet = new MlpValueNetwork();
+    const candNet = is8V2
+      ? createNetFor8MV2()
+      : featureSet !== undefined
+        ? createNetForFeatureSet(featureSet)
+        : new MlpValueNetwork();
     candNet.restoreWeights(ckpt.candidate.onlineWeights);
-    const probeScore = evaluateHoldOutProbeSuite(candNet);
+    const probeScore = is8V2 ? 0 : evaluateHoldOutProbeSuite(candNet);
     const nextGenNum = ckpt.references.length;
     const cb = ckpt.candidate.currentBlock;
     const ongoingWinRate =
       cb && cb.decidedGames > 0 ? cb.wins / cb.decidedGames : null;
 
     extracted.push({
-      id: `lab_kandidat`,
-      mTag: `M${nextGenNum}-Kand`,
+      id: is8V2 ? `lab_kandidat_8V2` : featureSet !== undefined ? `lab_kandidat_V2` : `lab_kandidat`,
+      mTag: `${prefix}${nextGenNum}-Kand`,
       generationIndex: nextGenNum,
-      name: `M${nextGenNum}-Kandidat (mot ${ckpt.candidate.activeOpponentRefId} · Steg ${ckpt.candidate.optimizerSteps})`,
+      name: `${prefix}${nextGenNum}-Kandidat (mot ${ckpt.candidate.activeOpponentRefId} · Steg ${ckpt.candidate.optimizerSteps})`,
+      ...(featureSet !== undefined ? { featureSet } : {}),
+      ...(is8V2 ? { brainFormat: '8x8' as const } : {}),
       modelVersionId: `kandidat_mot_${ckpt.candidate.activeOpponentRefId}_step${ckpt.candidate.optimizerSteps}`,
       source: 'lab_candidate',
       trainingGames: ckpt.totalTrainingGames,
@@ -1099,7 +1335,7 @@ export function extractBotsFromLabCheckpoint(
       holdOutProbeScore: probeScore,
       weightNormL2: candNet.getWeightNormL2(),
       weightsChecksum: candNet.getWeightsChecksum(),
-      initialLabElo: 300,
+      initialLabElo: featureSet !== undefined ? UNMEASURED_START_RATING : 300,
       colorHex: getColorForGeneration(nextGenNum),
       createdAtIso: ckpt.savedAt || new Date().toISOString(),
       weights: ckpt.candidate.onlineWeights,
@@ -1378,13 +1614,17 @@ export async function loadOrInitializeEightLabTournamentBots(): Promise<LabTourn
       for (const saved of savedBots) {
         if (
           !ckptIds.has(saved.id) &&
-          (saved.isTournamentTrainedVariant || saved.variantNumber || getBotSearchDepth(saved) > 0 || isSixBySixBrainBot(saved) || isEightByEightBrainBot(saved))
+          (saved.isTournamentTrainedVariant || saved.variantNumber || getBotSearchDepth(saved) > 0 || isSixBySixBrainBot(saved) || isEightByEightBrainBot(saved) || erV2Bot(saved))
         ) {
           fromCkpt.push(saved);
         }
       }
-      // 6×6-hjernebotter sorteres etter alle 5×5-hjernebotter, 8×8-hjernebotter etter 6×6, så etter generasjon
+      // 6×6-hjernebotter sorteres etter alle 5×5-hjernebotter, 8×8-hjernebotter etter 6×6, 5MV2, så 6MV2 og 8MV2 sist, så etter generasjon
       const brainGroup = (b: LabTournamentBot): number => {
+        if (erV2Bot(b)) {
+          const f = getBotBrainFormat(b);
+          return f === '8x8' ? 5 : f === '6x6' ? 4 : 3;
+        }
         const f = getBotBrainFormat(b);
         return f === '8x8' ? 2 : f === '6x6' ? 1 : 0;
       };
@@ -1401,7 +1641,8 @@ export async function loadOrInitializeEightLabTournamentBots(): Promise<LabTourn
     return normalized;
   }
 
-  if (savedBots && savedBots.length > TARGET_DEFAULT_MAX_GENERATION) {
+  // 5MV2-botter teller ikke med i grensen for vanlige 5M-botter.
+  if (savedBots && savedBots.filter((b) => !erV2Bot(b)).length > TARGET_DEFAULT_MAX_GENERATION) {
     const normalized = savedBots.map(normalizeBotFormatRatings);
     // Gammel liste (vekter inni) konverteres til slankt format ved første lasting
     if (savedInLegacyFormat) saveTournamentBotsInBackground(normalized);
@@ -1415,8 +1656,11 @@ export async function loadOrInitializeEightLabTournamentBots(): Promise<LabTourn
     seed: 42,
     existingCheckpoint: checkpoint,
   });
-  persistTournamentBotsIfChanged(bots, savedBots, savedInLegacyFormat);
-  return bots;
+  // Lagrede 5MV2-botter skal ikke forsvinne når 5M-listen gjenopprettes på nytt.
+  const keptV2 = (savedBots ?? []).filter(erV2Bot);
+  const result = keptV2.length > 0 ? [...bots, ...keptV2] : bots;
+  persistTournamentBotsIfChanged(result, savedBots, savedInLegacyFormat);
+  return result;
 }
 
 /**
@@ -1648,7 +1892,7 @@ export function selectMoveForLabBot5x5(
     if (next.isTerminal) {
       rawScore = next.terminalWinner === state.turn ? 1.0 : 0.0;
     } else {
-      encodeStateToTensor(next, tempInput);
+      encodeStateForNet(next, net, tempInput);
       rawScore = -net.forward(tempInput, 0, false);
     }
 

@@ -59,7 +59,7 @@ const FORMAT_LABEL: Record<RatingBoardFormat, string> = {
   '8x8': '8×8',
 };
 
-const BRAIN_TAGS: BrainTag[] = ['5M', '6M', '8M'];
+const BRAIN_TAGS: BrainTag[] = ['5M', '5MV2', '6M', '6MV2', '8M', '8MV2'];
 const DEPTH_TAGS: DepthTag[] = ['D0', 'D1'];
 
 /** Valgte filtertagger. Samme gruppe = «eller», ulike grupper = «og», tom gruppe = ingen filtrering. */
@@ -138,7 +138,7 @@ export const LabBotsManagerView: React.FC<LabBotsManagerViewProps> = ({
 
   // Antall botter per tagg i hele listen (ikke bare de som vises)
   const tagCounts = React.useMemo(() => {
-    const counts: Record<BrainTag | DepthTag, number> = { '5M': 0, '6M': 0, '8M': 0, D0: 0, D1: 0 };
+    const counts: Record<BrainTag | DepthTag, number> = { '5M': 0, '5MV2': 0, '6M': 0, '6MV2': 0, '8M': 0, '8MV2': 0, D0: 0, D1: 0 };
     for (const bot of labBots) {
       const tags = getBotTags(bot);
       counts[tags.brain] += 1;

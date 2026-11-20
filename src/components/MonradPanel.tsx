@@ -33,12 +33,16 @@ const BOARDS: { id: MonradBoard; label: string }[] = [
   { id: '8x8', label: '8×8' },
 ];
 
-type Category = '5M' | '6M' | '8M' | 'T2';
-const CATEGORIES: Category[] = ['5M', '6M', '8M', 'T2'];
+type Category = '5M' | '5MV2' | '6M' | '6MV2' | '8M' | '8MV2' | 'T2';
+const CATEGORIES: Category[] = ['5M', '5MV2', '6M', '6MV2', '8M', '8MV2', 'T2'];
 
 function categoryOf(bot: LabTournamentBot): Category[] {
   const out: Category[] = [];
-  if (bot.brainFormat === '6x6') out.push('6M');
+  // 5MV2, 6MV2 og 8MV2 (featureSet satt) er egne kategorier, ikke 5M, 6M eller 8M
+  if (bot.featureSet !== undefined) {
+    out.push(bot.brainFormat === '6x6' ? '6MV2' : bot.brainFormat === '8x8' ? '8MV2' : '5MV2');
+  }
+  else if (bot.brainFormat === '6x6') out.push('6M');
   else if (bot.brainFormat === '8x8') out.push('8M');
   else out.push('5M');
   if (/^6M\d+T2$/.test(bot.mTag)) out.push('T2');
@@ -190,7 +194,7 @@ export const MonradPanel: React.FC<MonradPanelProps> = ({ labBots, userBots = []
   // Barnebottene: nullvekter gir «matt i ett hvis mulig, ellers tilfeldig». Samme oppskrift som i Turnering.
   const kidBots = useMemo<MonradBotInput[]>(() => {
     const m0 = [...labBots]
-      .filter((b) => (b.brainFormat ?? '5x5') === '5x5')
+      .filter((b) => (b.brainFormat ?? '5x5') === '5x5' && b.featureSet === undefined)
       .sort((a, b) => a.generationIndex - b.generationIndex)[0];
     if (!m0) return [];
     const zero = createZeroWeightsLike(m0.weights);
@@ -324,7 +328,7 @@ export const MonradPanel: React.FC<MonradPanelProps> = ({ labBots, userBots = []
   );
   const kidIds = kidBots.map((b) => b.id);
 
-  const categoryCounts: Record<Category, number> = { '5M': 0, '6M': 0, '8M': 0, T2: 0 };
+  const categoryCounts: Record<Category, number> = { '5M': 0, '5MV2': 0, '6M': 0, '6MV2': 0, '8M': 0, '8MV2': 0, T2: 0 };
   for (const b of eligible) for (const c of categoryOf(b)) categoryCounts[c]++;
 
   /** Eligible etter kategori (ingen valgt = alle). */

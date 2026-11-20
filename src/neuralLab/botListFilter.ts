@@ -5,10 +5,10 @@ import { prefix5M } from './botDisplayName';
 
 export type BotBoard = '5x5' | '6x6' | '8x8';
 export type BotBrainFormat = '5x5' | '6x6' | '8x8';
-export type BrainFilterTag = '5M' | '6M' | '8M' | 'Mine' | 'T2';
+export type BrainFilterTag = '5M' | '5MV2' | '6M' | '6MV2' | '8M' | '8MV2' | 'Mine' | 'T2';
 export type DepthFilter = 0 | 1;
 
-export const BRAIN_FILTER_TAGS: BrainFilterTag[] = ['5M', '6M', '8M', 'Mine', 'T2'];
+export const BRAIN_FILTER_TAGS: BrainFilterTag[] = ['5M', '5MV2', '6M', '6MV2', '8M', '8MV2', 'Mine', 'T2'];
 
 /** Minimum av feltene en bot-rad må ha for å kunne filtreres og sorteres. */
 export interface BotListRow {
@@ -17,6 +17,7 @@ export interface BotListRow {
   isKids: boolean;
   brainFormat: BotBrainFormat;
   searchDepth: number;
+  featureSet?: string; // satt for 5MV2-, 6MV2- og 8MV2-botter (inntakssett A–D)
 }
 
 const NATURAL_LOCALE = 'nb';
@@ -52,9 +53,13 @@ export function isTest2Row(p: Pick<BotListRow, 'label'>): boolean {
 
 /** Hjernetagg for filteret: barnebotter er «Mine», ellers brettet hjernen er laget for. T2 er et eget tillegg. */
 export function brainTagOf(
-  p: Pick<BotListRow, 'isKids' | 'brainFormat'>
+  p: Pick<BotListRow, 'isKids' | 'brainFormat' | 'featureSet'>
 ): Exclude<BrainFilterTag, 'T2'> {
   if (p.isKids) return 'Mine';
+  if (p.featureSet !== undefined) {
+    if (p.brainFormat === '6x6') return '6MV2';
+    return p.brainFormat === '8x8' ? '8MV2' : '5MV2';
+  }
   if (p.brainFormat === '6x6') return '6M';
   if (p.brainFormat === '8x8') return '8M';
   return '5M';
@@ -64,8 +69,9 @@ export function brainTagOf(
  * D1 finnes for 5×5-hjerner (ikke barnebotter) på 5×5 og 8×8, og for 6M- og 8M-hjerner bare på 8×8.
  * Barnebotter er alltid D0. Samme regel som canBotPlayOnBoard i labTournamentBots.ts.
  */
-export function canPlayD1(p: Pick<BotListRow, 'isKids' | 'brainFormat'>, board?: BotBoard): boolean {
+export function canPlayD1(p: Pick<BotListRow, 'isKids' | 'brainFormat' | 'featureSet'>, board?: BotBoard): boolean {
   if (p.isKids) return false;
+  if (p.brainFormat === '6x6' && p.featureSet !== undefined) return false; // 6MV2 spiller bare D0
   if (p.brainFormat === '5x5') return board !== '6x6';
   return board === '8x8';
 }
@@ -99,7 +105,7 @@ export function filterByBrain<T extends BotListRow>(list: T[], selected: Set<str
 }
 
 export function countByBrain(list: BotListRow[]): Record<BrainFilterTag, number> {
-  const counts: Record<BrainFilterTag, number> = { '5M': 0, '6M': 0, '8M': 0, Mine: 0, T2: 0 };
+  const counts: Record<BrainFilterTag, number> = { '5M': 0, '5MV2': 0, '6M': 0, '6MV2': 0, '8M': 0, '8MV2': 0, Mine: 0, T2: 0 };
   for (const p of list) {
     counts[brainTagOf(p)]++;
     if (isTest2Row(p)) counts.T2++;

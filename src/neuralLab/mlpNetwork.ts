@@ -90,6 +90,8 @@ export class MlpValueNetwork {
   protected readonly h1Buf: Float32Array;
   protected readonly h2Buf: Float32Array;
   public forwardCallCount: number = 0;
+  /** Inntakssett (OpenZero v0.3): 'A'–'D' når nettet er laget for det settet. Udefinert for K (dagens nett). */
+  public featureSet?: string;
 
   constructor(rng?: SeededRandom, inputDim: number = STATE_INPUT_DIM) {
     if (inputDim !== STATE_INPUT_DIM && new.target === MlpValueNetwork) {
@@ -214,6 +216,7 @@ export class MlpValueNetwork {
   public clone(): MlpValueNetwork {
     const c = new MlpValueNetwork();
     c.copyFrom(this);
+    if (this.featureSet !== undefined) c.featureSet = this.featureSet;
     return c;
   }
 
@@ -635,6 +638,7 @@ export class SizedMlpValueNetwork extends MlpValueNetwork {
   public override clone(): SizedMlpValueNetwork {
     const c = new SizedMlpValueNetwork(this.inputDim);
     c.copyFrom(this);
+    if (this.featureSet !== undefined) c.featureSet = this.featureSet;
     return c;
   }
 

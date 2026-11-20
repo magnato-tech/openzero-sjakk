@@ -3,8 +3,8 @@ import {
   Move5x5,
   generateLegalMoves,
   applyMove5x5,
-  encodeStateToTensor,
 } from './fiveByFiveEngine';
+import { encodeStateForNet } from './featureSets5x5';
 import { MlpValueNetwork } from './mlpNetwork';
 import { SeededRandom } from './prng';
 import { selectMoveForLabBot5x5 } from './labTournamentBots';
@@ -76,7 +76,7 @@ export function selectMoveForLabBot5x5Depth1(
                   ? 0.0
                   : -1.0;
           } else {
-            encodeStateToTensor(after, tempInput);
+            encodeStateForNet(after, net, tempInput);
             // `after` er i trekk for oss igjen, så verdien er allerede fra vårt perspektiv.
             value = net.forward(tempInput, 0, false);
           }

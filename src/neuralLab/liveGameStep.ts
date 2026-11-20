@@ -2,14 +2,22 @@ import { Chess } from 'chess.js';
 import { MlpValueNetwork } from './mlpNetwork';
 import { SeededRandom } from './prng';
 import { INPUT_DIM_6X6, selectMoveNative6x6 } from './sixBySixBrain';
-import { INPUT_DIM_8X8, positionKey8x8, selectMoveNative8x8WithDepth } from './eightByEightBrain';
+import {
+  INPUT_DIM_8X8,
+  INPUT_DIM_8X8_V2,
+  isNativeNet8x8,
+  positionKey8x8,
+  selectMoveNative8x8WithDepth,
+} from './eightByEightBrain';
+import { encodeStateForNet8x8 } from './featureSets8x8';
+import { FEATURE_SET_6X6_DIMS } from './featureSets6x6';
 import { selectMoveWith5x5Transfer8x8WithDepth, Move8x8Selection } from './depthSearch8x8';
 import { State6x6, selectMoveWith5x5Transfer6x6 } from './multiBoardTransferEngine';
 import type { TournamentMove5x5 } from './matchRunner';
 
-// Gjenbrukt buffer for 6×6- og 8×8-hjerner, samme som i matchRunner.ts
-const native6x6Input = new Float32Array(INPUT_DIM_6X6);
-const native8x8Input = new Float32Array(INPUT_DIM_8X8);
+// Gjenbrukt buffer for 6×6- og 8×8-hjerner, samme som i matchRunner.ts (6MV2 1198, 8MV2 2122)
+const native6x6Input = new Float32Array(Math.max(INPUT_DIM_6X6, FEATURE_SET_6X6_DIMS.D));
+const native8x8Input = new Float32Array(Math.max(INPUT_DIM_8X8, INPUT_DIM_8X8_V2));
 
 /** Ett halvtrekk i «Se partiene». Speiler grenene for 6×6 og 8×8 i playOneGame (matchRunner.ts). */
 export interface LiveStepOptions {
@@ -43,7 +51,7 @@ export function liveStep6x6(
   const moverTurn = state.turn;
   const activeNet = moverTurn === 1 ? o.whiteNet : o.blackNet;
   const sel =
-    activeNet.inputDim === INPUT_DIM_6X6
+    activeNet.inputDim === INPUT_DIM_6X6 || (activeNet.featureSet === 'D' && activeNet.inputDim === FEATURE_SET_6X6_DIMS.D)
       ? selectMoveNative6x6(state, activeNet, o.rng, native6x6Input, o.tieBreakNoise)
       : selectMoveWith5x5Transfer6x6(state, activeNet, o.rng, o.tempInput, o.tieBreakNoise);
   const nextState = sel.nextState;
@@ -84,7 +92,7 @@ export function liveStep8x8(
   const activeNet = moverTurn === 1 ? o.whiteNet : o.blackNet;
   const activeDepth = moverTurn === 1 ? o.whiteDepth : o.blackDepth;
   let sel: Move8x8Selection;
-  if (activeNet.inputDim === INPUT_DIM_8X8) {
+  if (isNativeNet8x8(activeNet)) {
     sel = selectMoveNative8x8WithDepth(
       activeDepth,
       chess,
@@ -92,7 +100,8 @@ export function liveStep8x8(
       o.rng,
       native8x8Input,
       o.tieBreakNoise,
-      repetitionCounts
+      repetitionCounts,
+      encodeStateForNet8x8
     );
   } else {
     sel = selectMoveWith5x5Transfer8x8WithDepth(

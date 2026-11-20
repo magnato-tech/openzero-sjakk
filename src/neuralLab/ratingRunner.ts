@@ -23,7 +23,9 @@ import {
   updateTournamentBotsMetadata,
 } from './labTournamentBots';
 import { defaultMaxPliesFor, playOneGame } from './matchRunner';
-import { INPUT_DIM } from './fiveByFiveEngine';
+import { FEATURE_SET_DIMS } from './featureSets5x5';
+import { FEATURE_SET_6X6_DIMS } from './featureSets6x6';
+import { INPUT_DIM_8X8_V2 } from './eightByEightBrain';
 import type { MlpValueNetwork } from './mlpNetwork';
 import { SeededRandom } from './prng';
 import { pickSample, type SelectionMode, SELECTION_MODES } from './ratingSelection';
@@ -528,7 +530,10 @@ export class RatingRunner {
   private readonly playGame: PlayGameFn;
   private readonly now: () => number;
   private readonly seed: number;
-  private readonly tempInput = new Float32Array(INPUT_DIM);
+  // Bufferen må romme største inntakssett (835 5MV2, 1198 6MV2, 2122 8MV2), fordi disse botene er med i løpet
+  private readonly tempInput = new Float32Array(
+    Math.max(FEATURE_SET_DIMS.D, FEATURE_SET_6X6_DIMS.D, INPUT_DIM_8X8_V2, 842)
+  );
   private readonly subscribers = new Set<() => void>();
   private readonly netCache = new Map<string, MlpValueNetwork>();
 
@@ -1481,7 +1486,10 @@ export class RatingRunner {
     const seen = new Set<string>();
 
     // Barnebotter: som i Turnering, med nullvekter fra M0 (samme nett som «Mine botter»)
-    const reference = [...labBots].sort((a, b) => a.generationIndex - b.generationIndex)[0];
+    // Malen er alltid en vanlig 5×5-K-bot (ikke 5MV2), så nullvektene passer det vanlige nettet
+    const reference = [...labBots]
+      .sort((a, b) => a.generationIndex - b.generationIndex)
+      .find((b) => b.featureSet === undefined && getBotBrainFormat(b) === '5x5');
     if (reference) {
       const zeroWeights = createZeroWeightsLike(reference.weights);
       for (const ub of userBots) {

@@ -30,6 +30,7 @@ import {
   getBotBrainFormat,
   isEightByEightBrainBot,
   getNextEightByEightIndex,
+  getNextEightByEightV2Index,
   buildEightByEightStartBot,
   saveTournamentBotsToIDB,
 } from '../neuralLab/labTournamentBots';
@@ -162,6 +163,14 @@ function formatIsoTimestamp(iso: string | null): string {
   }
 }
 
+// Design for treningen (valg i konfigurasjonen, ikke lagret): dagens 8M med 842 inntak, eller 8MV2 med inntakssett D
+type LabDesign = 'dagens' | 'v2';
+
+// Neste ledige indeks for designet (8M-rekken eller 8MV2-rekken)
+function nextIndexForDesign(bots: LabTournamentBot[], design: LabDesign): number {
+  return design === 'v2' ? getNextEightByEightV2Index(bots) : getNextEightByEightIndex(bots);
+}
+
 export const EightByEightTrainingLabView: React.FC<EightByEightTrainingLabViewProps> = ({
   labTournamentBots,
   onUpdateTournamentBots,
@@ -184,6 +193,8 @@ export const EightByEightTrainingLabView: React.FC<EightByEightTrainingLabViewPr
   const [status, setStatus] = useState<'stopped' | 'running'>('stopped');
   const [uiTick, setUiTick] = useState<number>(0);
   const [gamesPerBatchFrame, setGamesPerBatchFrame] = useState<number>(4);
+  // Design (dagens 8M eller 8MV2). Tilstand i komponenten, ikke lagret. Standard: dagens.
+  const [design, setDesign] = useState<LabDesign>('dagens');
   // Brukerens valg i konfigurasjonen (tom streng = standardvalg)
   const [trainStartChoice, setTrainStartChoice] = useState<string>('');
   const [trainOpponentChoice, setTrainOpponentChoice] = useState<string>('');
@@ -234,22 +245,30 @@ export const EightByEightTrainingLabView: React.FC<EightByEightTrainingLabViewPr
     }, 6500);
   }, []);
 
-  // 6M-botter (D0). Kan utvides til 8×8. 5×5-botter tilbys ikke som kilde.
+  // 6M-botter (D0). Kan utvides til 8×8. 5×5-botter tilbys ikke som kilde. I 8MV2-designet tilbys ingen 6M-kilder.
   const sixStartOptions = useMemo(
     () =>
       labTournamentBots.filter(
-        (b) => getBotBrainFormat(b) === '6x6' && getBotSearchDepth(b) === 0
+        (b) =>
+          design === 'dagens' &&
+          getBotBrainFormat(b) === '6x6' &&
+          getBotSearchDepth(b) === 0 &&
+          b.featureSet === undefined
       ),
-    [labTournamentBots]
+    [labTournamentBots, design]
   );
 
-  // 8×8-botter, nyeste først
+  // 8×8-botter, nyeste først. Dagens: bare botter uten inntakssett. 8MV2: bare 8×8-botter med inntakssett D.
   const eightBotsNewest = useMemo(
     () =>
       labTournamentBots
-        .filter((b) => isEightByEightBrainBot(b))
+        .filter(
+          (b) =>
+            isEightByEightBrainBot(b) &&
+            (design === 'v2' ? b.featureSet === 'D' : b.featureSet === undefined)
+        )
         .sort((a, b) => b.generationIndex - a.generationIndex),
-    [labTournamentBots]
+    [labTournamentBots, design]
   );
 
   // De fem sterkeste utgangspunktene. 6M-botter rangeres på 6×6-rating, 8M-botter på 8×8-rating.
@@ -360,11 +379,14 @@ export const EightByEightTrainingLabView: React.FC<EightByEightTrainingLabViewPr
         // Fortsett rekken: trener videre fra valgt 8×8-bot mot valgt motstander
         runStart = startBotObj;
         runOpponent = opponentBotObj ?? startBotObj;
-        nextIndex = getNextEightByEightIndex(botsRef.current);
+        nextIndex = nextIndexForDesign(botsRef.current, design);
       }
 
       const startedAtMs = Date.now();
-      const lab = new EightByEightTrainingLab(Date.now() & 0xffff, { ...paramDraft });
+      const lab =
+        design === 'v2'
+          ? new EightByEightTrainingLab(Date.now() & 0xffff, { ...paramDraft }, 'D', '8MV2-')
+          : new EightByEightTrainingLab(Date.now() & 0xffff, { ...paramDraft });
       lab.setup(runStart, runOpponent, nextIndex);
       labRef.current = lab;
       runStartBotRef.current = runStart;
@@ -455,7 +477,8 @@ export const EightByEightTrainingLabView: React.FC<EightByEightTrainingLabViewPr
             promoted,
             runStart,
             defeated,
-            runStart.trainingGames + lab.totalTrainingGames
+            runStart.trainingGames + lab.totalTrainingGames,
+            lab.featureSet
           );
           const cur = botsRef.current;
           const next = cur.some((b) => b.id === newBot.id)
@@ -464,7 +487,8 @@ export const EightByEightTrainingLabView: React.FC<EightByEightTrainingLabViewPr
           botsRef.current = next;
           void saveTournamentBotsToIDB(next);
           onUpdateRef.current(next);
-          nextTagRef.current = getNextEightByEightIndex(next);
+          nextTagRef.current =
+            lab.featureSet !== undefined ? getNextEightByEightV2Index(next) : getNextEightByEightIndex(next);
           // Treningen fortsetter fra den nye botten: vis det i konfigurasjonen (som i 6×6-laben)
           setTrainStartChoice(newBot.id);
           setTrainOpponentChoice(newBot.id);
@@ -592,7 +616,12 @@ export const EightByEightTrainingLabView: React.FC<EightByEightTrainingLabViewPr
   const liveWinRate = liveDecided > 0 ? blk.wins / liveDecided : 0;
   const blockProgressPct = Math.min(100, (liveDecided / Math.max(1, neededDecided)) * 100);
   const latestBlock = lab && lab.blockLog.length > 0 ? lab.blockLog[lab.blockLog.length - 1] : null;
-  const nextTagIndex = nextTagRef.current ?? getNextEightByEightIndex(labTournamentBots);
+  const nextTagPrefix = design === 'v2' ? '8MV2-' : '8M';
+  // Under en trening: indeksen fra treneren. Ellers neste ledige for valgt design.
+  const nextTagIndex =
+    isRunning && nextTagRef.current !== null
+      ? nextTagRef.current
+      : nextIndexForDesign(labTournamentBots, design);
   const drawsRepeatPct = blk.draws > 0 ? (blk.draws3x / blk.draws) * 100 : 0;
 
   const snap = lab ? lab.latestLiveSnapshot : null;
@@ -621,8 +650,9 @@ export const EightByEightTrainingLabView: React.FC<EightByEightTrainingLabViewPr
   )} % av ${paramDraft.decidedGamesPerBlock} avgjorte partier · sikkerhetsstopp etter ${safetyStopGames.toLocaleString(
     'nb-NO'
   )} partier uten ny bot`;
+  const noStartText = design === 'v2' ? 'Ingen 8MV2-bot finnes ennå.' : 'Fant ingen bot å trene fra.';
   const summaryText = !startBotObj
-    ? 'Fant ingen bot å trene fra.'
+    ? noStartText
     : startIsSix
     ? `Ny 8×8-rekke utvidet fra ${displayBotTag(startBotObj.mTag)} · D0 · ${summaryGoalText} · ${summaryRuleText}`
     : `Trener videre fra ${displayBotTag(startBotObj.mTag)} mot ${opponentBotObj?.mTag ?? '—'} · D0 · ${summaryGoalText} · ${summaryRuleText}`;
@@ -683,7 +713,9 @@ export const EightByEightTrainingLabView: React.FC<EightByEightTrainingLabViewPr
       </div>
 
       <p className="text-xs text-slate-400 px-1">
-        Trener 8×8-hjerner (842 inntak) som starter som en utvidet kopi av en 6M-bot (6×6). 6M-bottene og ratingene deres røres ikke.
+        {design === 'v2'
+          ? 'Trener 8MV2-hjerner (2122 inntak, med sjakkfakta) videre fra en 8MV2-bot. Botter og ratinger for andre design røres ikke.'
+          : 'Trener 8×8-hjerner (842 inntak) som starter som en utvidet kopi av en 6M-bot (6×6). 6M-bottene og ratingene deres røres ikke.'}
       </p>
 
       {/* KONFIGURASJON: ALT SOM STILLES INN FØR TRENINGEN STARTES */}
@@ -696,6 +728,28 @@ export const EightByEightTrainingLabView: React.FC<EightByEightTrainingLabViewPr
             </p>
           </div>
 
+          <div className="bg-slate-950/85 border border-white/10 rounded-xl p-3 space-y-2 text-xs">
+            <span className="font-bold text-white block">Design</span>
+            <select
+              value={design}
+              disabled={isLocked}
+              onChange={(e) => {
+                setDesign(e.target.value as LabDesign);
+                setTrainStartChoice('');
+                setTrainOpponentChoice('');
+              }}
+              className="w-full md:w-auto bg-slate-900 border border-white/15 rounded-lg px-2.5 py-1.5 font-mono text-xs text-white disabled:opacity-50"
+            >
+              <option value="dagens">Dagens (8M)</option>
+              <option value="v2">8MV2 sett D</option>
+            </select>
+            <p className="text-[11px] text-slate-400 leading-relaxed">
+              {design === 'v2'
+                ? '8MV2: 8×8 med sjakkfakta som ekstra inntak (angrep, brikkefrihet, geometri og dominansklasser). Fortsetter fra en 8MV2-bot.'
+                : 'Dagens 8×8-trening med 842 inntak. Starter fra en 6M-bot eller fortsetter fra en 8M-bot.'}
+            </p>
+          </div>
+
           <div className="grid grid-cols-1 md:grid-cols-2 gap-3 text-xs">
             {/* 1. Utgangspunkt */}
             <div className="bg-slate-950/85 border border-white/10 rounded-xl p-3 space-y-2">
@@ -704,7 +758,9 @@ export const EightByEightTrainingLabView: React.FC<EightByEightTrainingLabViewPr
                 <span className="font-bold text-white">Utgangspunkt</span>
               </div>
               <p className="text-[11px] text-slate-400">
-                Ny rekke: en 6M-bot utvides til 8×8. Fortsett rekke: en 8M-bot trenes videre.
+                {design === 'v2'
+                  ? 'Fortsett rekke: en 8MV2-bot trenes videre.'
+                  : 'Ny rekke: en 6M-bot utvides til 8×8. Fortsett rekke: en 8M-bot trenes videre.'}
               </p>
               <select
                 value={startBotObj?.id ?? ''}
@@ -713,7 +769,9 @@ export const EightByEightTrainingLabView: React.FC<EightByEightTrainingLabViewPr
                 className="w-full bg-slate-900 border border-white/15 rounded-lg px-2.5 py-1.5 font-mono text-xs text-white disabled:opacity-50"
               >
                 {startOptionList.length === 0 && (
-                  <option value="">Ingen 6M-bot å utvide til 8×8</option>
+                  <option value="">
+                    {design === 'v2' ? 'Ingen 8MV2-bot finnes ennå' : 'Ingen 6M-bot å utvide til 8×8'}
+                  </option>
                 )}
                 {startOptionList.map((b) => {
                   const is6 = getBotBrainFormat(b) === '6x6';
@@ -1027,9 +1085,7 @@ export const EightByEightTrainingLabView: React.FC<EightByEightTrainingLabViewPr
             )}
           </div>
 
-          {!startBotObj && (
-            <p className="text-[11px] text-amber-300">Fant ingen bot å trene fra.</p>
-          )}
+          {!startBotObj && <p className="text-[11px] text-amber-300">{noStartText}</p>}
 
           <div className="rounded-lg border border-amber-400/30 bg-amber-500/10 p-2.5 text-[11px] text-amber-200 leading-relaxed">
             8×8-trening er tregere enn 6×6-trening, og et parti tar typisk noen sekunder. Treningstilstanden (Adam og erfaringsbuffer)
@@ -1283,7 +1339,7 @@ export const EightByEightTrainingLabView: React.FC<EightByEightTrainingLabViewPr
                   <div className="bg-slate-900/90 border border-white/5 rounded-xl p-2.5">
                     <span className="text-[10px] text-slate-400 block">{`Neste versjon ved ≥ ${thresholdPct} %`}</span>
                     <span className="font-bold text-emerald-300 mt-0.5 block">
-                      {`Fryses som 8M${nextTagIndex}`}
+                      {`Fryses som ${nextTagPrefix}${nextTagIndex}`}
                     </span>
                   </div>
                   <div className="bg-slate-900/90 border border-white/5 rounded-xl p-2.5">

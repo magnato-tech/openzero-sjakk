@@ -37,7 +37,9 @@ import { getOpenings6x6 } from './openings6x6';
 import { openingByIndex8x8 } from './openings8x8';
 import type { State6x6 } from './multiBoardTransferEngine';
 import { INPUT_DIM_6X6 } from './sixBySixBrain';
-import { INPUT_DIM_8X8 } from './eightByEightBrain';
+import { FEATURE_SET_DIMS } from './featureSets5x5';
+import { FEATURE_SET_6X6_DIMS } from './featureSets6x6';
+import { INPUT_DIM_8X8, INPUT_DIM_8X8_V2 } from './eightByEightBrain';
 import type { MlpValueNetwork } from './mlpNetwork';
 import { SeededRandom } from './prng';
 import {
@@ -394,8 +396,17 @@ export class MonradRunner {
 
   /** Netter bygget fra botlisten, per bot-id. Bygges ved første bruk i denne økten. */
   private nets = new Map<string, MlpValueNetwork>();
-  /** Dekker største inntak (842 for 8×8-hjerner), så ingen trenger ny buffer. */
-  private tempInput = new Float32Array(Math.max(STATE_INPUT_DIM, INPUT_DIM_6X6, INPUT_DIM_8X8));
+  /** Dekker største inntak (842 for 8×8-hjerner, 1198 for 6MV2, 2122 for 8MV2), så ingen trenger ny buffer. */
+  private tempInput = new Float32Array(
+    Math.max(
+      STATE_INPUT_DIM,
+      INPUT_DIM_6X6,
+      INPUT_DIM_8X8,
+      FEATURE_SET_DIMS.D,
+      FEATURE_SET_6X6_DIMS.D,
+      INPUT_DIM_8X8_V2
+    )
+  );
   private eloCache: { run: MonradRunPersisted; count: number; result: EloResult | null } | null = null;
 
   constructor(board: MonradBoard = '5x5') {

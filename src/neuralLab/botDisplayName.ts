@@ -9,7 +9,8 @@
  * allerede prefiksede 5M-navn.
  */
 export function prefix5M(text: string): string {
-  return text.replace(/(?<![0-9A-Za-z])M(?=\d)/g, '5M');
+  // «MV2-3» (5MV2-botter, inntakssett A–D) får samme 5-prefiks: «5MV2-3».
+  return text.replace(/(?<![0-9A-Za-z])M(?=\d|V2-\d)/g, '5M');
 }
 
 /** Visningsnavn for en bot (navnefelt eller etikett). */

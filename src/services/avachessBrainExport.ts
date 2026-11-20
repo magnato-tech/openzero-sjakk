@@ -4,6 +4,7 @@ import {
   getBotFormatGames,
   getBotBrainFormat,
   getBotSearchDepth,
+  getBotTags,
 } from '../neuralLab/labTournamentBots';
 import { TOTAL_PARAMS } from '../neuralLab/mlpNetwork';
 import {
@@ -47,6 +48,11 @@ export function planShelf(bots: LabTournamentBot[], options: ShelfPlanOptions): 
   const bySlot = new Map<number, ShelfCandidate[]>();
 
   for (const bot of bots) {
+    // 5MV2-, 6MV2- og 8MV2-botter (featureSet) har annet inntak og vektformat: de er ikke med i eksporten ennå
+    if (bot.featureSet !== undefined) {
+      excluded.push({ bot, reason: `${getBotTags(bot).brain}-botter eksporteres i nytt format senere` });
+      continue;
+    }
     const brain = getBotBrainFormat(bot);
     if (brain !== '5x5') {
       excluded.push({

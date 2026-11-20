@@ -32,10 +32,53 @@ import {
 } from './sixBySixBrain';
 
 export const INPUT_DIM_8X8 = 842; // 12*64 brikkeplan + 5 tellere + 64 gjentakelsesruter + 5 gjentakelsessummer
+/**
+ * Inntak for 8MV2-nett (inntakssett D): 842 + 1280 faktainntak. Samme tall som FEATURE_SET_8X8_DIMS.D i
+ * featureSets8x8.ts. Kopiert hit og ikke importert, fordi featureSets8x8.ts importerer denne filen (sirkulær
+ * import gjorde at chessFacts8x8 ble lest for tidlig). Kalleren gir koderen (encodeStateForNet8x8) selv.
+ */
+export const INPUT_DIM_8X8_V2 = 2122;
 export const META_OFFSET_8X8 = 768; // 5 verdier
 export const REP_SQ_OFFSET_8X8 = 773; // 64 verdier
 export const REP_SUMMARY_OFFSET_8X8 = 837; // 5 verdier
 export const TOTAL_PARAMS_8X8 = 842 * 128 + 128 + 128 * 128 + 128 + 128 + 1; // 124545
+
+/** Koder en stilling for et 8MV2-nett (2122 inntak), som encodeStateForNet8x8 i featureSets8x8.ts. */
+export type EncodeNet8x8 = (
+  chess: Chess,
+  net: MlpValueNetwork,
+  out: Float32Array,
+  repetitionMap: Map<string, number>
+) => void;
+
+/** True for 8MV2-nett: 8×8 med inntakssett D (2122 inntak). */
+export function isNet8x8V2(net: MlpValueNetwork): boolean {
+  return net.featureSet === 'D' && net.inputDim === INPUT_DIM_8X8_V2;
+}
+
+/** True for nett som spilles med de native 8×8-velgerne: 842-hjerner og 8MV2-nett (2122 inntak). */
+export function isNativeNet8x8(net: MlpValueNetwork): boolean {
+  return net.inputDim === INPUT_DIM_8X8 || isNet8x8V2(net);
+}
+
+/**
+ * Koder stillingen for nettet: 842 for dagens 8×8-hjerner, og encodeV2 for 8MV2. Uten encodeV2 kastes en feil
+ * for 8MV2-nett, så kalleren må gi koderen (matchRunner, liveGameStep og HumanVsBotView gjør det).
+ */
+function encodeNetInput8x8(
+  chess: Chess,
+  net: MlpValueNetwork,
+  out: Float32Array,
+  repetitionCounts: Map<string, number>,
+  encodeV2?: EncodeNet8x8
+): void {
+  if (isNet8x8V2(net)) {
+    if (!encodeV2) throw new Error('8MV2-nett (2122 inntak) krever koderen for inntakssett D');
+    encodeV2(chess, net, out, repetitionCounts);
+  } else {
+    encodeState8x8ToTensor(chess, repetitionCounts, out, 0);
+  }
+}
 
 /**
  * Om kodingen skal prøve alle lovlige trekk for å merke gjentakelsesruter (773..836) og summene 837/838.
@@ -152,12 +195,15 @@ export function selectMoveNative8x8(
   rng: SeededRandom,
   tempInput: Float32Array,
   tieBreakNoise: number = 0.0,
-  repetitionCounts: Map<string, number>
+  repetitionCounts: Map<string, number>,
+  encodeV2?: EncodeNet8x8
 ): SelectResult8x8 {
-  if (net.inputDim !== INPUT_DIM_8X8) {
+  // 842-nett (dagens 8×8-hjerne) og 8MV2-nett (2122 inntak, sett D). Andre størrelser avvises.
+  const v2 = isNet8x8V2(net);
+  if (!v2 && net.inputDim !== INPUT_DIM_8X8) {
     throw new Error('selectMoveNative8x8 krever en 8×8-hjerne (842 inntak)');
   }
-  if (tempInput.length < INPUT_DIM_8X8) {
+  if (tempInput.length < (v2 ? INPUT_DIM_8X8_V2 : INPUT_DIM_8X8)) {
     throw new Error('tempInput er for kort for 8×8-hjernen');
   }
 
@@ -192,7 +238,7 @@ export function selectMoveNative8x8(
       isTerm = true;
       rawScore = chess.isCheckmate() ? 1.0 : 0.0;
     } else {
-      encodeState8x8ToTensor(chess, repetitionCounts, tempInput, 0);
+      encodeNetInput8x8(chess, net, tempInput, repetitionCounts, encodeV2);
       rawScore = -net.forward(tempInput, 0, false);
     }
 
@@ -291,7 +337,8 @@ function worstReplyValueNative8x8(
   chess: Chess,
   net: MlpValueNetwork,
   tempInput: Float32Array,
-  repetitionCounts: Map<string, number>
+  repetitionCounts: Map<string, number>,
+  encodeV2?: EncodeNet8x8
 ): number {
   const replies = chess.moves({ verbose: true });
   if (replies.length === 0) {
@@ -309,7 +356,7 @@ function worstReplyValueNative8x8(
     } else if (chess.isGameOver()) {
       value = 0.0;
     } else {
-      encodeState8x8ToTensor(chess, repetitionCounts, tempInput, 0);
+      encodeNetInput8x8(chess, net, tempInput, repetitionCounts, encodeV2);
       value = net.forward(tempInput, 0, false);
     }
 
@@ -341,12 +388,14 @@ export function selectMoveNative8x8Depth1(
   rng: SeededRandom,
   tempInput: Float32Array,
   tieBreakNoise: number,
-  repetitionCounts: Map<string, number>
+  repetitionCounts: Map<string, number>,
+  encodeV2?: EncodeNet8x8
 ): SelectResult8x8 {
-  if (net.inputDim !== INPUT_DIM_8X8) {
+  const v2 = isNet8x8V2(net);
+  if (!v2 && net.inputDim !== INPUT_DIM_8X8) {
     throw new Error('selectMoveNative8x8Depth1 krever en 8×8-hjerne (842 inntak)');
   }
-  if (tempInput.length < INPUT_DIM_8X8) {
+  if (tempInput.length < (v2 ? INPUT_DIM_8X8_V2 : INPUT_DIM_8X8)) {
     throw new Error('tempInput er for kort for 8×8-hjernen');
   }
 
@@ -386,7 +435,7 @@ export function selectMoveNative8x8Depth1(
         rawScore = 0.0;
       }
     } else {
-      rawScore = worstReplyValueNative8x8(chess, net, tempInput, repetitionCounts);
+      rawScore = worstReplyValueNative8x8(chess, net, tempInput, repetitionCounts, encodeV2);
     }
 
     chess.undo();
@@ -488,12 +537,13 @@ export function selectMoveNative8x8WithDepth(
   rng: SeededRandom,
   tempInput: Float32Array,
   tieBreakNoise: number,
-  repetitionCounts: Map<string, number>
+  repetitionCounts: Map<string, number>,
+  encodeV2?: EncodeNet8x8
 ): SelectResult8x8 {
   if (depth <= 0) {
-    return selectMoveNative8x8(chess, net, rng, tempInput, tieBreakNoise, repetitionCounts);
+    return selectMoveNative8x8(chess, net, rng, tempInput, tieBreakNoise, repetitionCounts, encodeV2);
   }
-  return selectMoveNative8x8Depth1(chess, net, rng, tempInput, tieBreakNoise, repetitionCounts);
+  return selectMoveNative8x8Depth1(chess, net, rng, tempInput, tieBreakNoise, repetitionCounts, encodeV2);
 }
 
 export type FileMap8x8 = 'edge' | 'mirror';

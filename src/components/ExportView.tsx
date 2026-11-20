@@ -568,6 +568,9 @@ export const ExportView: React.FC<ExportViewProps> = ({ labBots }) => {
 
       {/* Lister */}
       <section className="flex flex-col gap-3">
+        {labBots.some((b) => b.featureSet !== undefined) && (
+          <p className="text-xs text-slate-500">5MV2-, 6MV2- og 8MV2-botter eksporteres i nytt format senere.</p>
+        )}
         <details className="rounded-xl border border-slate-800/80 bg-slate-950/40 text-sm text-slate-300">
           <summary className="cursor-pointer px-4 py-2.5 text-xs font-semibold text-slate-400">
             Ikke med ({plan.excluded.length})

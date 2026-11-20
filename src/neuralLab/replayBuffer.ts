@@ -95,7 +95,9 @@ export class CompactReplayBuffer {
     outRewards: Float32Array,
     outTerminals: Uint8Array,
     outTeacherTargets?: Float32Array,
-    outHasTeacher?: Uint8Array
+    outHasTeacher?: Uint8Array,
+    encoder?: (packed: Uint8Array, out: Float32Array) => void,
+    dim: number = INPUT_DIM
   ): number {
     const actualBatch = Math.min(batchSize, this.size);
     for (let i = 0; i < actualBatch; i++) {
@@ -106,14 +108,19 @@ export class CompactReplayBuffer {
       const packedSNext = this.statesSNext.subarray(byteOffset, byteOffset + 64);
 
       if (!outBatchS[i]) {
-        outBatchS[i] = new Float32Array(INPUT_DIM);
+        outBatchS[i] = new Float32Array(dim);
       }
       if (!outBatchSNext[i]) {
-        outBatchSNext[i] = new Float32Array(INPUT_DIM);
+        outBatchSNext[i] = new Float32Array(dim);
       }
 
-      unpackState64ToTensor(packedS, outBatchS[i]);
-      unpackState64ToTensor(packedSNext, outBatchSNext[i]);
+      if (encoder) {
+        encoder(packedS, outBatchS[i]);
+        encoder(packedSNext, outBatchSNext[i]);
+      } else {
+        unpackState64ToTensor(packedS, outBatchS[i]);
+        unpackState64ToTensor(packedSNext, outBatchSNext[i]);
+      }
       outRewards[i] = this.rewards[idx];
       outTerminals[i] = this.terminals[idx];
       if (outTeacherTargets && outHasTeacher) {

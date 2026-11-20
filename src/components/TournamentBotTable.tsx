@@ -26,7 +26,7 @@ type StatusFilter = 'selected' | 'unselected';
 type SortKey = 'selected' | 'bot' | 'rating' | 'games' | 'steps';
 type SortDir = 'asc' | 'desc';
 
-const TABLE_BRAIN_TAGS: TableBrainTag[] = ['5M', '6M', '8M', 'Mine'];
+const TABLE_BRAIN_TAGS: TableBrainTag[] = ['5M', '5MV2', '6M', '6MV2', '8M', '8MV2', 'Mine'];
 const DEPTH_TAGS: DepthTag[] = ['D0', 'D1'];
 const STATUS_FILTERS: StatusFilter[] = ['selected', 'unselected'];
 
@@ -192,7 +192,7 @@ export const TournamentBotTable: React.FC<TournamentBotTableProps> = ({
   );
 
   const brainCounts = useMemo(() => {
-    const counts: Record<TableBrainTag, number> = { '5M': 0, '6M': 0, '8M': 0, Mine: 0 };
+    const counts: Record<TableBrainTag, number> = { '5M': 0, '5MV2': 0, '6M': 0, '6MV2': 0, '8M': 0, '8MV2': 0, Mine: 0 };
     for (const b of playableBots) counts[brainTagOf(b)] += 1;
     return counts;
   }, [playableBots]);
@@ -276,7 +276,7 @@ export const TournamentBotTable: React.FC<TournamentBotTableProps> = ({
   const filterActive = filter.brain.length > 0 || filter.depth.length > 0 || filter.status.length > 0 || filter.t2 || search.trim() !== '';
 
   // Oversikt over utvalget (alltid synlig, uavhengig av filter)
-  const selectedBrainCounts: Record<TableBrainTag, number> = { '5M': 0, '6M': 0, '8M': 0, Mine: 0 };
+  const selectedBrainCounts: Record<TableBrainTag, number> = { '5M': 0, '5MV2': 0, '6M': 0, '6MV2': 0, '8M': 0, '8MV2': 0, Mine: 0 };
   const selectedDepthCounts: Record<DepthTag, number> = { D0: 0, D1: 0 };
   let unmeasuredSelected = 0;
   const selectedRatings: number[] = [];

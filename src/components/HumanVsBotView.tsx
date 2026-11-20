@@ -5,7 +5,6 @@ import { Play } from 'lucide-react';
 import { MlpValueNetwork } from '../neuralLab/mlpNetwork';
 import { SeededRandom } from '../neuralLab/prng';
 import {
-  INPUT_DIM,
   createInitial5x5State,
   generateLegalMoves,
   applyMove5x5,
@@ -13,9 +12,17 @@ import {
   findKingSquare,
 } from '../neuralLab/fiveByFiveEngine';
 import type { FiveByFiveState, Move5x5, PlayerColor } from '../neuralLab/fiveByFiveEngine';
-import { selectMoveForLabBot5x5WithDepth } from '../neuralLab/depthSearch5x5';
+import { selectMoveForLabBotPly5x5 } from '../neuralLab/plySearch5x5';
+import { FEATURE_SET_DIMS } from '../neuralLab/featureSets5x5';
+import { FEATURE_SET_6X6_DIMS } from '../neuralLab/featureSets6x6';
 import { selectMoveWith5x5Transfer8x8WithDepth } from '../neuralLab/depthSearch8x8';
-import { INPUT_DIM_8X8, positionKey8x8, selectMoveNative8x8WithDepth } from '../neuralLab/eightByEightBrain';
+import {
+  INPUT_DIM_8X8,
+  isNativeNet8x8,
+  positionKey8x8,
+  selectMoveNative8x8WithDepth,
+} from '../neuralLab/eightByEightBrain';
+import { encodeStateForNet8x8, FEATURE_SET_8X8_DIMS } from '../neuralLab/featureSets8x8';
 import { canBotPlayOnBoard } from '../neuralLab/labTournamentBots';
 import { defaultMaxPliesFor, formatTerminationReason } from '../neuralLab/matchRunner';
 import { Chessboard } from './Chessboard';
@@ -52,7 +59,9 @@ interface GameConfig {
   fmt: Fmt;
   botKey: string;
   botLabel: string;
-  botDepth: number;
+  botDepth: number; // 8×8: 0 = D0, 1 = D1
+  ply: number; // 5×5: antall halvtrekk boten ser frem (1–8). 8×8: 1 eller 2, som botDepth + 1
+  timeLimitSec: number; // 5×5: tenketid maks i sekunder
   humanSide: Side;
   showEval: boolean;
 }
@@ -72,12 +81,27 @@ interface GameRuntime {
   last5: { from: number; to: number } | null;
   last8: { from: string; to: string } | null;
   botEvals: BotEval[];
+  botNote: string | null; // 5×5: hvilken dybde boten rakk på sist trekk
   result: GameResult | null;
 }
 
 const BOT_DELAY_MS = 500;
+// 5×5 starter søket kort etter at «Boten tenker …» er vist, så nettleseren rekker å tegne.
+const BOT_DELAY_5X5_MS = 30;
 const TIE_BREAK_NOISE = 0.015;
 const TOP_N = 5;
+const PLY_MIN = 1;
+const PLY_MAX = 8;
+const THINK_MIN_SEC = 1;
+const THINK_MAX_SEC = 120;
+
+/** Heltall fra et tekstfelt, klemt til [min, max]. Tomt eller ugyldig felt gir fallback. */
+function clampInt(text: string, min: number, max: number, fallback: number): number {
+  if (text.trim() === '') return fallback;
+  const n = Math.round(Number(text));
+  if (!Number.isFinite(n)) return fallback;
+  return Math.min(max, Math.max(min, n));
+}
 
 const PROMO_LABEL: Record<number, string> = {
   5: 'Dronning',
@@ -175,7 +199,9 @@ export const HumanVsBotView: React.FC<HumanVsBotViewProps> = ({ participants, ne
   // Oppsett
   const [fmt, setFmt] = useState<Fmt>('5x5');
   const [botPick, setBotPick] = useState<string | null>(null);
-  const [depthPick, setDepthPick] = useState<0 | 1>(0);
+  const [depthPick, setDepthPick] = useState<0 | 1>(0); // 8×8: D0/D1-knappene
+  const [plyText, setPlyText] = useState<string>('1'); // 5×5: Ply (1–8)
+  const [thinkText, setThinkText] = useState<string>('10'); // 5×5: Tenketid maks i sekunder (1–120)
   const [colorPick, setColorPick] = useState<ColorPick>('w');
   const [showEval, setShowEval] = useState<boolean>(false);
   const [brainSel, setBrainSel] = useState<Set<string>>(() => new Set());
@@ -190,30 +216,39 @@ export const HumanVsBotView: React.FC<HumanVsBotViewProps> = ({ participants, ne
   // Mutbar tilstand som ikke skal gi ny rendring selv
   const chessRef = useRef<Chess>(new Chess());
   const rngRef = useRef<SeededRandom>(new SeededRandom(1));
-  const tempRef = useRef<Float32Array>(new Float32Array(INPUT_DIM));
-  // Inntak for 8×8-hjerner (842) og repetisjonsmappen for partiet (som i matchRunner)
-  const temp8Ref = useRef<Float32Array>(new Float32Array(INPUT_DIM_8X8));
+  // Bufferen må romme største inntakssett (835), fordi 5MV2-botter kan spille her (bare 5×5)
+  const tempRef = useRef<Float32Array>(new Float32Array(Math.max(FEATURE_SET_DIMS.D, FEATURE_SET_6X6_DIMS.D, FEATURE_SET_8X8_DIMS.D, 842)));
+  // Inntak for 8×8-hjerner (842, 2122 for 8MV2) og repetisjonsmappen for partiet (som i matchRunner)
+  const temp8Ref = useRef<Float32Array>(new Float32Array(Math.max(INPUT_DIM_8X8, FEATURE_SET_8X8_DIMS.D)));
   const repRef = useRef<Map<string, number>>(new Map());
 
   // 5×5-brett: bare 5×5-hjerner. 8×8-brett: 5×5-hjerner, og 6M- og 8M-hjerner med D0 og D1 (842-nettet).
   // Regler i canBotPlayOnBoard (labTournamentBots.ts).
   const boardList: Participant[] = participants.filter((p) => canBotPlayOnBoard(p, fmt));
+  const is5 = fmt === '5x5';
+  // 5×5: Ply erstatter D1, så listen viser bare D0-rader (searchDepth 0). 8×8: D-filteret som før.
+  const listDepth: 0 | 1 = is5 ? 0 : depthPick;
   const depthCounts = countByDepth(boardList, fmt);
   // Listen: D-filter, hjernefilter og alfabetisk sortering
-  const available: Participant[] = visibleBots(boardList, depthPick, brainSel, fmt);
+  const available: Participant[] = visibleBots(boardList, listDepth, brainSel, fmt);
   const bot: Participant | undefined =
     available.find((p) => p.key === botPick) ??
     (botPick ? available.find((p) => p.key === botPick.replace(/__D\d+$/, '')) : undefined) ??
     available[0];
 
   const running = !!game && !game.result;
-  // D1 for 5×5-hjerner på begge brett, og for 6M- og 8M-hjerner på 8×8 (ikke barnebotter)
+  const plyValue = clampInt(plyText, PLY_MIN, PLY_MAX, 1);
+  const thinkSec = clampInt(thinkText, THINK_MIN_SEC, THINK_MAX_SEC, 10);
+  // 8×8: D1 for 6M- og 8M-hjerner på 8×8 og 5×5-hjerner (ikke barnebotter)
   const d1Allowed = !!bot && canPlayD1(bot, fmt);
-  const depthFilter = effectiveDepth(boardList, depthPick, fmt);
+  const depthFilter = is5 ? 0 : effectiveDepth(boardList, depthPick, fmt);
   const effDepth: 0 | 1 = d1Allowed && depthFilter === 1 ? 1 : 0;
+  // Ply som brukes i partiet: barnebotter spiller alltid 1 ply
+  const effPly = is5 ? (bot?.isKids ? 1 : plyValue) : effDepth + 1;
 
   let depthNote: string | null = null;
-  if (bot?.isKids) depthNote = 'Barnebotter er alltid D0.';
+  if (is5 && bot?.isKids) depthNote = 'Barnebotter spiller alltid 1 ply.';
+  if (!is5 && bot?.isKids) depthNote = 'Barnebotter er alltid D0.';
 
   // Bottens trekk: kjøres etter en kort pause når det er bottens tur
   useEffect(() => {
@@ -224,15 +259,20 @@ export const HumanVsBotView: React.FC<HumanVsBotViewProps> = ({ participants, ne
     const timer = window.setTimeout(() => {
       if (game.config.fmt === '5x5') {
         if (!game.s5) return;
-        const sel = selectMoveForLabBot5x5WithDepth(
-          game.config.botDepth,
+        // Ply-søk med tenketidsgrense (sekunder gjøres om til millisekunder)
+        const sel = selectMoveForLabBotPly5x5(
           game.s5,
           net,
           rngRef.current,
           tempRef.current,
-          TIE_BREAK_NOISE
+          game.config.ply,
+          TIE_BREAK_NOISE,
+          game.config.timeLimitSec * 1000
         );
         const plies = game.moves.length + 1;
+        const botNote = sel.timedOut
+          ? `Tenketiden gikk ut etter ${sel.depthReached} ply`
+          : `Boten så ${sel.depthReached} ply`;
         setGame({
           ...game,
           s5: sel.nextState,
@@ -240,6 +280,7 @@ export const HumanVsBotView: React.FC<HumanVsBotViewProps> = ({ participants, ne
           moves: [...game.moves, sel.move.uci],
           last5: { from: sel.move.from, to: sel.move.to },
           botEvals: topEvals(sel.allEvaluations),
+          botNote,
           result: endInfo5(sel.nextState, plies, game.config.humanSide),
         });
       } else {
@@ -247,7 +288,7 @@ export const HumanVsBotView: React.FC<HumanVsBotViewProps> = ({ participants, ne
         // Velgeren bruker og oppdaterer chess-instansen (samme som turneringen).
         // 8×8-hjerner (842 inntak) spiller med botens dybde og repetisjonsmappe, som i matchRunner
         const sel =
-          net.inputDim === INPUT_DIM_8X8
+          isNativeNet8x8(net)
             ? selectMoveNative8x8WithDepth(
                 game.config.botDepth,
                 c,
@@ -255,7 +296,8 @@ export const HumanVsBotView: React.FC<HumanVsBotViewProps> = ({ participants, ne
                 rngRef.current,
                 temp8Ref.current,
                 TIE_BREAK_NOISE,
-                repRef.current
+                repRef.current,
+                encodeStateForNet8x8
               )
             : selectMoveWith5x5Transfer8x8WithDepth(
                 game.config.botDepth,
@@ -274,10 +316,11 @@ export const HumanVsBotView: React.FC<HumanVsBotViewProps> = ({ participants, ne
           moves: [...game.moves, sel.san],
           last8: { from: sel.uci.slice(0, 2), to: sel.uci.slice(2, 4) },
           botEvals: topEvals(sel.allEvaluations),
+          botNote: null,
           result: endInfo8(c, plies, game.config.humanSide),
         });
       }
-    }, BOT_DELAY_MS);
+    }, game.config.fmt === '5x5' ? BOT_DELAY_5X5_MS : BOT_DELAY_MS);
 
     return () => window.clearTimeout(timer);
   }, [game, netByKey]);
@@ -320,7 +363,7 @@ export const HumanVsBotView: React.FC<HumanVsBotViewProps> = ({ participants, ne
 
   // Filtrene: hvis valgt bot faller ut av listen, byttes den til første bot i den filtrerte listen
   function applyListFilter(depth: 0 | 1, brain: Set<string>) {
-    const next = visibleBots(boardList, depth, brain, fmt);
+    const next = visibleBots(boardList, is5 ? 0 : depth, brain, fmt);
     if (!bot || !next.some((p) => p.key === bot.key)) setBotPick(next[0]?.key ?? null);
   }
 
@@ -334,13 +377,13 @@ export const HumanVsBotView: React.FC<HumanVsBotViewProps> = ({ participants, ne
     if (next.has(tag)) next.delete(tag);
     else next.add(tag);
     setBrainSel(next);
-    applyListFilter(depthPick, next);
+    applyListFilter(listDepth, next);
   }
 
   function clearBrain() {
     const next = new Set<string>();
     setBrainSel(next);
-    applyListFilter(depthPick, next);
+    applyListFilter(listDepth, next);
   }
 
   // Handlinger
@@ -353,6 +396,8 @@ export const HumanVsBotView: React.FC<HumanVsBotViewProps> = ({ participants, ne
       botKey: bot.key,
       botLabel: bot.tag,
       botDepth: effDepth,
+      ply: effPly,
+      timeLimitSec: thinkSec,
       humanSide: side,
       showEval,
     };
@@ -381,6 +426,7 @@ export const HumanVsBotView: React.FC<HumanVsBotViewProps> = ({ participants, ne
       last5: null,
       last8: null,
       botEvals: [],
+      botNote: null,
       result: null,
     });
   }
@@ -648,23 +694,65 @@ export const HumanVsBotView: React.FC<HumanVsBotViewProps> = ({ participants, ne
             )}
           </div>
 
-          <div className="space-y-2">
-            <div className="text-xs text-slate-400 font-semibold">Dybde</div>
-            <div className="flex flex-wrap gap-2">
-              <Chip active={depthFilter === 0} disabled={running} onClick={() => chooseDepth(0)}>
-                {`D0 (${depthCounts.D0})`}
-              </Chip>
-              <Chip
-                active={depthFilter === 1}
-                disabled={running || depthCounts.D1 === 0}
-                title={depthCounts.D1 === 0 ? 'Ingen botter på dette brettet kan spille D1' : undefined}
-                onClick={() => chooseDepth(1)}
-              >
-                {`D1 (${depthCounts.D1})`}
-              </Chip>
+          {is5 ? (
+            <div className="space-y-2">
+              <label htmlFor="hvb-ply" className="block text-xs text-slate-400 font-semibold">
+                Ply
+              </label>
+              <input
+                id="hvb-ply"
+                type="number"
+                inputMode="numeric"
+                min={PLY_MIN}
+                max={PLY_MAX}
+                step={1}
+                value={plyText}
+                disabled={running}
+                onChange={(e) => setPlyText(e.target.value)}
+                onBlur={() => setPlyText(String(plyValue))}
+                className="w-24 bg-slate-900 border border-slate-700 rounded-lg px-2 py-1.5 text-sm text-slate-100 disabled:opacity-50"
+              />
+              <p className="text-[11px] text-slate-500">
+                Antall halvtrekk boten ser frem. 1 = bare eget trekk, 2 = også ett svar fra deg, 3 = også ditt nest trekk osv. Høyere ply gir sterkere spill, men boten bruker lengre tid.
+              </p>
+              {depthNote && <p className="text-[11px] text-slate-500">{depthNote}</p>}
+              <label htmlFor="hvb-think" className="block text-xs text-slate-400 font-semibold">
+                Tenketid maks (sekunder)
+              </label>
+              <input
+                id="hvb-think"
+                type="number"
+                inputMode="numeric"
+                min={THINK_MIN_SEC}
+                max={THINK_MAX_SEC}
+                step={1}
+                value={thinkText}
+                disabled={running}
+                onChange={(e) => setThinkText(e.target.value)}
+                onBlur={() => setThinkText(String(thinkSec))}
+                className="w-24 bg-slate-900 border border-slate-700 rounded-lg px-2 py-1.5 text-sm text-slate-100 disabled:opacity-50"
+              />
             </div>
-            {depthNote && <p className="text-[11px] text-slate-500">{depthNote}</p>}
-          </div>
+          ) : (
+            <div className="space-y-2">
+              <div className="text-xs text-slate-400 font-semibold">Ply (1 = D0, 2 = D1)</div>
+              <div className="flex flex-wrap gap-2">
+                <Chip active={depthFilter === 0} disabled={running} onClick={() => chooseDepth(0)}>
+                  {`D0 (${depthCounts.D0})`}
+                </Chip>
+                <Chip
+                  active={depthFilter === 1}
+                  disabled={running || depthCounts.D1 === 0}
+                  title={depthCounts.D1 === 0 ? 'Ingen botter på dette brettet kan spille D1' : undefined}
+                  onClick={() => chooseDepth(1)}
+                >
+                  {`D1 (${depthCounts.D1})`}
+                </Chip>
+              </div>
+              <p className="text-[11px] text-slate-500">8×8 støtter foreløpig bare 1 og 2 ply.</p>
+              {depthNote && <p className="text-[11px] text-slate-500">{depthNote}</p>}
+            </div>
+          )}
         </div>
 
         <div className="space-y-2">
@@ -718,7 +806,7 @@ export const HumanVsBotView: React.FC<HumanVsBotViewProps> = ({ participants, ne
           <aside className="space-y-4 min-w-0">
             <div className="space-y-1">
               <div className="text-sm font-semibold text-white">
-                {`Du spiller ${game.config.humanSide === 'w' ? 'hvit' : 'svart'} mot ${game.config.botLabel}-D${game.config.botDepth} · ${boardLabel(game.config.fmt)}`}
+                {`Du spiller ${game.config.humanSide === 'w' ? 'hvit' : 'svart'} mot ${game.config.botLabel}${game.config.fmt === '5x5' ? ` · ${game.config.ply} ply` : `-D${game.config.botDepth}`} · ${boardLabel(game.config.fmt)}`}
               </div>
               <div className={`text-base font-bold ${isHumanTurn ? 'text-amber-300' : 'text-slate-300'}`}>
                 {turnText}
@@ -726,6 +814,9 @@ export const HumanVsBotView: React.FC<HumanVsBotViewProps> = ({ participants, ne
               <div className="text-xs font-mono text-slate-400">
                 {`Halvtrekk: ${plyCount} / ${cap}`}
               </div>
+              {game.config.fmt === '5x5' && game.botNote && (
+                <div className="text-xs text-slate-400">{game.botNote}</div>
+              )}
             </div>
 
             {game.result && (

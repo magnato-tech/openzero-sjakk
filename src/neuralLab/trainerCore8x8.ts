@@ -15,10 +15,92 @@ import {
   UNMEASURED_START_RATING,
 } from './labTournamentBots';
 import { TrainingHyperparameters, DEFAULT_HYPERPARAMETERS } from './trainerCore';
-import { SparseReplayBuffer8x8 } from './replayBuffer8x8';
+import {
+  SparseReplayBuffer8x8,
+  BoardFactEncoder8x8,
+  BoardRecord8x8,
+  newBoardRecord8x8,
+} from './replayBuffer8x8';
+import {
+  FeatureSet8x8Id,
+  FEATURE_SET_8X8_DIMS,
+  createNetForFeatureSet8x8,
+  createOptimizerForFeatureSet8x8,
+  encodeStateForNet8x8,
+  encodeWithFeatures8x8,
+} from './featureSets8x8';
+import { fenFromBoard8x8 } from './chessFacts8x8';
 
 /** Maks antall halvtrekk i ett parti før det avsluttes som remis (max_length). */
 export const MAX_PLIES_8X8 = 200;
+
+/** Felles tom repetisjonstabell for fakta-koding (fakta bruker ikke gjentakelser). */
+const NO_REPETITIONS_8X8: Map<string, number> = new Map();
+
+/**
+ * Bygger 8×8-nettet for en vektliste. Uten inntakssett: dagens 842-nett (uendret). Med sett: nett med
+ * inntakssettets størrelse og vektlengde-sjekk (feil kaster norsk Error).
+ */
+function buildEightNet(
+  weights: SerializedMlpWeights,
+  featureSet: FeatureSet8x8Id | undefined
+): SizedMlpValueNetwork {
+  if (featureSet === undefined) return createEightByEightNet(weights);
+  const net = createNetForFeatureSet8x8(featureSet);
+  if (weights.params.length !== net.params.length) {
+    throw new Error(
+      `8MV2-vekter må ha ${net.params.length} verdier (inntakssett ${featureSet}), fikk ${weights.params.length}`
+    );
+  }
+  net.restoreWeights(weights);
+  return net;
+}
+
+/** Skriver brett, tur, rokaderettigheter og en passant-felt for stillingen i `chess` til `rec`. */
+export function fillBoardRecord(chess: Chess, rec: BoardRecord8x8): void {
+  const { board } = extractInt8Board8x8FromChess(chess);
+  rec.board.set(board);
+  rec.turn = chess.turn() === 'w' ? 1 : -1;
+  const parts = chess.fen().split(' ');
+  const rights = parts[2];
+  rec.castle =
+    (rights.includes('K') ? 1 : 0) |
+    (rights.includes('Q') ? 2 : 0) |
+    (rights.includes('k') ? 4 : 0) |
+    (rights.includes('q') ? 8 : 0);
+  rec.ep = parts[3] === '-' ? -1 : algebraicToSquare8x8(parts[3]);
+}
+
+/**
+ * FEN for en lagret stilling, med rokade og en passant slik de var i den ekte stillingen. Halvtrekk og
+ * trekknummer settes til 0 1, som i fenFromBoard8x8. Fakta påvirkes ikke av dem for ikke-terminale stillinger.
+ */
+function factFen(board: Int8Array, turn: number, castle: number, ep: number): string {
+  const placement = fenFromBoard8x8(board, turn === 1 ? 1 : -1).split(' ')[0];
+  const rights =
+    (castle & 1 ? 'K' : '') + (castle & 2 ? 'Q' : '') + (castle & 4 ? 'k' : '') + (castle & 8 ? 'q' : '');
+  const epText = ep < 0 ? '-' : `${'abcdefgh'[ep % 8]}${Math.floor(ep / 8) + 1}`;
+  return `${placement} ${turn === 1 ? 'w' : 'b'} ${rights || '-'} ${epText} 0 1`;
+}
+
+/**
+ * Fyller faktadelen (indeks 842 og oppover) av `out` for en lagret stilling i 8MV2-erfaringsminnet.
+ * `scratch` er en buffer på full inntakslengde som kalleren eier. Gir samme faktadel som
+ * encodeWithFeatures8x8 på den ekte stillingen (uten gjentakelsessjekk, som fakta ikke bruker).
+ */
+export function encodeFacts8x8FromRecord(
+  board: Int8Array,
+  turn: number,
+  castle: number,
+  ep: number,
+  featureSet: FeatureSet8x8Id,
+  scratch: Float32Array,
+  out: Float32Array
+): void {
+  const chess = new Chess(factFen(board, turn, castle, ep));
+  encodeWithFeatures8x8(chess, featureSet, scratch, NO_REPETITIONS_8X8);
+  out.set(scratch.subarray(INPUT_DIM_8X8, FEATURE_SET_8X8_DIMS[featureSet]), INPUT_DIM_8X8);
+}
 
 /** Frossen referansegenerasjon (8M0, 8M1, ...) som kandidaten har målt seg mot. */
 export interface EightRef {
@@ -129,6 +211,13 @@ export class EightByEightTrainingLab {
   public lastLoss: number = 0;
   public candidateInheritedGames: number = 0; // treningspartier arvet fra startboten (for epsilon og total)
 
+  /** Inntakssett for nettet (8MV2 = 'D'). Udefinert = dagens 8M med 842 inntak. */
+  public readonly featureSet: FeatureSet8x8Id | undefined;
+  /** Prefiks på nye referanse-id-er (8M eller 8MV2-). */
+  public readonly refIdPrefix: string;
+  /** Inntaksstørrelsen for nettet og buffere (842 eller 2122). */
+  private readonly inputDim: number;
+
   private onlineNet!: SizedMlpValueNetwork;
   private targetNet!: SizedMlpValueNetwork;
   private optimizer!: SizedAdamOptimizer;
@@ -139,12 +228,18 @@ export class EightByEightTrainingLab {
   private currentEpsilon: number = 0;
   private isSetUp: boolean = false;
 
-  // Forhåndsallokerte buffere for hot loop
-  private tempInput: Float32Array = new Float32Array(INPUT_DIM_8X8);
+  // Forhåndsallokerte buffere for hot loop (størrelse etter inntakssettet)
+  private tempInput: Float32Array;
   // Tre tensorbuffere som roteres per halvtrekk: forrige stilling, nåværende og neste
-  private bufPrev: Float32Array = new Float32Array(INPUT_DIM_8X8);
-  private bufCur: Float32Array = new Float32Array(INPUT_DIM_8X8);
-  private bufNext: Float32Array = new Float32Array(INPUT_DIM_8X8);
+  private bufPrev: Float32Array;
+  private bufCur: Float32Array;
+  private bufNext: Float32Array;
+  // Brett og stilling for de tre samme posisjonene (bare brukt med inntakssett)
+  private recPrev: BoardRecord8x8 = newBoardRecord8x8();
+  private recCur: BoardRecord8x8 = newBoardRecord8x8();
+  private recNext: BoardRecord8x8 = newBoardRecord8x8();
+  // Fakta-koding fra brett (8MV2): buffer for hele inntaket
+  private factScratch: Float32Array;
   private scoreBuf: Float64Array = new Float64Array(256);
   private batchS: Float32Array[] = [];
   private batchSNext: Float32Array[] = [];
@@ -152,16 +247,39 @@ export class EightByEightTrainingLab {
   private batchTerminals: Uint8Array = new Uint8Array(0);
   private batchTargets: Float32Array = new Float32Array(0);
 
-  constructor(seed: number, params?: Partial<TrainingHyperparameters>) {
+  /**
+   * featureSet: inntakssett for nettet (8MV2 = 'D', 2122 inntak). Udefinert gir dagens 8M-trening (842 inntak).
+   * refIdPrefix: prefikset på nye referanser (standard '8M', gir 8M0, 8M1 ...; 8MV2 bruker '8MV2-').
+   */
+  constructor(
+    seed: number,
+    params?: Partial<TrainingHyperparameters>,
+    featureSet: FeatureSet8x8Id | undefined = undefined,
+    refIdPrefix: string = '8M'
+  ) {
     this.params = {
       ...DEFAULT_HYPERPARAMETERS,
       minReplayBeforeTrain: 256,
       replayCapacity: 40000,
       ...(params ?? {}),
     };
+    this.featureSet = featureSet;
+    this.refIdPrefix = refIdPrefix;
+    this.inputDim = featureSet !== undefined ? FEATURE_SET_8X8_DIMS[featureSet] : INPUT_DIM_8X8;
+    this.tempInput = new Float32Array(this.inputDim);
+    this.bufPrev = new Float32Array(this.inputDim);
+    this.bufCur = new Float32Array(this.inputDim);
+    this.bufNext = new Float32Array(this.inputDim);
+    this.factScratch = new Float32Array(featureSet !== undefined ? this.inputDim : 0);
     this.rng = new SeededRandom(seed);
     this.currentBlock = newBlockAccumulator('');
   }
+
+  /** Koder fyller faktadelen (842..2121) av erfaringsminnet fra brett, tur, rokade og en passant. */
+  private readonly encodeFactsFromRecord: BoardFactEncoder8x8 = (board, turn, castle, ep, out) => {
+    if (this.featureSet === undefined) return;
+    encodeFacts8x8FromRecord(board, turn, castle, ep, this.featureSet, this.factScratch, out);
+  };
 
   public getActiveRef(): EightRef {
     return this.references[this.activeRefIndex];
@@ -180,11 +298,24 @@ export class EightByEightTrainingLab {
     if (!isEightByEightBrainBot(startBot) || !isEightByEightBrainBot(opponentBot)) {
       throw new Error('Trenerlaben 8×8 krever 8×8-hjerner (brainFormat 8x8) for både start- og motpartsbot');
     }
+    if (this.featureSet !== undefined) {
+      for (const bot of [startBot, opponentBot]) {
+        if (bot.featureSet !== this.featureSet) {
+          throw new Error(
+            `8MV2-trening krever botter med inntakssett ${this.featureSet}, men ${bot.mTag} har ${bot.featureSet ?? 'ingen'}`
+          );
+        }
+      }
+    }
 
-    this.onlineNet = createEightByEightNet(startBot.weights);
+    this.onlineNet = buildEightNet(startBot.weights, this.featureSet);
     this.targetNet = this.onlineNet.clone();
-    this.optimizer = new SizedAdamOptimizer(INPUT_DIM_8X8);
-    this.replay = new SparseReplayBuffer8x8(this.params.replayCapacity);
+    this.optimizer =
+      this.featureSet !== undefined
+        ? createOptimizerForFeatureSet8x8(this.featureSet)
+        : new SizedAdamOptimizer(INPUT_DIM_8X8);
+    // Erfaringsminnet lagrer brettet bare for 8MV2, så faktadelen kan regnes ved uttak
+    this.replay = new SparseReplayBuffer8x8(this.params.replayCapacity, this.featureSet !== undefined);
 
     this.candidateGamesPlayed = startBot.trainingGames;
     this.candidateInheritedGames = startBot.trainingGames;
@@ -231,8 +362,8 @@ export class EightByEightTrainingLab {
     this.batchS = [];
     this.batchSNext = [];
     for (let i = 0; i < bs; i++) {
-      this.batchS.push(new Float32Array(INPUT_DIM_8X8));
-      this.batchSNext.push(new Float32Array(INPUT_DIM_8X8));
+      this.batchS.push(new Float32Array(this.inputDim));
+      this.batchSNext.push(new Float32Array(this.inputDim));
     }
     this.batchRewards = new Float32Array(bs);
     this.batchTerminals = new Uint8Array(bs);
@@ -271,7 +402,11 @@ export class EightByEightTrainingLab {
     let prev = this.bufPrev;
     let cur = this.bufCur;
     let next = this.bufNext;
+    let prevRec = this.recPrev;
+    let curRec = this.recCur;
+    let nextRec = this.recNext;
     encodeState8x8ToTensor(chess, rep, cur, 0);
+    if (this.featureSet !== undefined) fillBoardRecord(chess, curRec);
     rep.set(positionKey8x8(chess), 1);
 
     let hasPrev = false;
@@ -298,6 +433,7 @@ export class EightByEightTrainingLab {
 
       // Ny stilling kodes FØR nøkkelen legges i mappen, akkurat som i søket
       encodeState8x8ToTensor(chess, rep, next, 0);
+      if (this.featureSet !== undefined) fillBoardRecord(chess, nextRec);
       const key = positionKey8x8(chess);
       rep.set(key, (rep.get(key) || 0) + 1);
 
@@ -309,11 +445,11 @@ export class EightByEightTrainingLab {
       }
 
       const terminalReward = isTerminal && terminalWinner === mover ? 1.0 : 0.0;
-      this.replay.push(cur, next, terminalReward, isTerminal);
+      this.replay.push(cur, next, terminalReward, isTerminal, curRec, nextRec);
 
       if (isTerminal && terminalWinner === mover && hasPrev) {
         // Taperens siste trekk får straffen -1 (fra taperens side): fra stillingen før taperens trekk
-        this.replay.push(prev, cur, -1.0, true);
+        this.replay.push(prev, cur, -1.0, true, prevRec, curRec);
       }
 
       hasPrev = true;
@@ -331,6 +467,10 @@ export class EightByEightTrainingLab {
       prev = cur;
       cur = next;
       next = freed;
+      const freedRec = prevRec;
+      prevRec = curRec;
+      curRec = nextRec;
+      nextRec = freedRec;
     }
 
     const gameMs = Math.max(0.1, performance.now() - t0);
@@ -421,7 +561,7 @@ export class EightByEightTrainingLab {
   }
 
   private refreshOpponentNet(): void {
-    this.cachedOpponentNet = createEightByEightNet(this.getActiveRef().weights);
+    this.cachedOpponentNet = buildEightNet(this.getActiveRef().weights, this.featureSet);
   }
 
   /** Utfall etter et trekk som har gjort stillingen terminal. Vinneren er den som trakk (matt). */
@@ -472,7 +612,7 @@ export class EightByEightTrainingLab {
       if (chess.isGameOver()) {
         score = chess.isCheckmate() ? 1.0 : 0.0;
       } else {
-        encodeState8x8ToTensor(chess, rep, this.tempInput, 0);
+        encodeStateForNet8x8(chess, net, this.tempInput, rep);
         score = -net.forward(this.tempInput, 0, false);
       }
       chess.undo();
@@ -504,13 +644,16 @@ export class EightByEightTrainingLab {
   /** Ett TD(0)-steg: minibatch, Huber-tap via Adam, og Polyak-oppdatering av målnettet. */
   private runTdStep(): void {
     const p = this.params;
+    const factEncoder = this.featureSet !== undefined ? this.encodeFactsFromRecord : undefined;
     const actual = this.replay.sampleBatch(
       p.batchSize,
       this.rng,
       this.batchS,
       this.batchSNext,
       this.batchRewards,
-      this.batchTerminals
+      this.batchTerminals,
+      factEncoder,
+      factEncoder
     );
 
     for (let i = 0; i < actual; i++) {
@@ -550,7 +693,7 @@ export class EightByEightTrainingLab {
 
     this.blockCounter++;
 
-    const newRefId = isPromoted ? `8M${this.nextIndex}` : null;
+    const newRefId = isPromoted ? `${this.refIdPrefix}${this.nextIndex}` : null;
     const row: EightBlockRow = {
       blockNumber: this.blockCounter,
       referenceId: blk.refId,
@@ -613,9 +756,11 @@ export function eightRefToBot(
   ref: EightRef,
   startBot: LabTournamentBot,
   defeatedBot: LabTournamentBot | null,
-  cumulativeTrainingGames: number
+  cumulativeTrainingGames: number,
+  featureSet: FeatureSet8x8Id | undefined = undefined
 ): LabTournamentBot {
   const bot: LabTournamentBot = {
+    ...(featureSet !== undefined ? { featureSet } : {}),
     id: `lab_${ref.refId}`,
     mTag: ref.refId,
     generationIndex: ref.generationNumber,
@@ -629,7 +774,7 @@ export function eightRefToBot(
     qualifyingWinRate: ref.winRate,
     defeatedRefId: ref.defeatedRefId,
     holdOutProbeScore: 0,
-    weightNormL2: createEightByEightNet(ref.weights).getWeightNormL2(),
+    weightNormL2: buildEightNet(ref.weights, featureSet).getWeightNormL2(),
     weightsChecksum: ref.weightsChecksum,
     initialLabElo: UNMEASURED_START_RATING,
     tournamentGamesPlayed: 0,

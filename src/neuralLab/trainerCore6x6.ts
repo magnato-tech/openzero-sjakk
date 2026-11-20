@@ -1,6 +1,6 @@
 import { SerializedMlpWeights, SizedAdamOptimizer, SizedMlpValueNetwork } from './mlpNetwork';
 import { SeededRandom } from './prng';
-import { createSixBySixNet, encodeState6x6ToTensor, INPUT_DIM_6X6 } from './sixBySixBrain';
+import { createSixBySixNet, INPUT_DIM_6X6 } from './sixBySixBrain';
 import {
   State6x6,
   Move6x6,
@@ -15,7 +15,7 @@ import {
   UNMEASURED_START_RATING,
 } from './labTournamentBots';
 import { TrainingHyperparameters, DEFAULT_HYPERPARAMETERS } from './trainerCore';
-import { SparseReplayBuffer6x6 } from './replayBuffer6x6';
+import { SparseReplayBuffer6x6, BoardFactEncoder } from './replayBuffer6x6';
 import {
   LearningOptions,
   GenerationOptions,
@@ -25,9 +25,40 @@ import {
   normalizeGenerationOptions,
 } from './teacherOptions';
 import { teacherTargetD1_6x6 } from './teacherTarget6x6';
+import { teacherTargetD1_6x6V2 } from './teacherTarget6x6V2';
+import {
+  FeatureSet6x6Id,
+  FEATURE_SET_6X6_DIMS,
+  createNetForFeatureSet6x6,
+  createOptimizerForFeatureSet6x6,
+  encodeStateForNet6x6,
+  encodeWithFeatures6x6,
+} from './featureSets6x6';
 
 /** Maks antall halvtrekk i ett parti før det avsluttes som remis (max_length). */
 const MAX_PLIES_6X6 = 150;
+
+/** Felles tom repetisjonstabell for minimale stillinger som bare brukes til fakta (ingen gjentakelser). */
+const NO_REPETITIONS: Map<string, number> = new Map();
+
+/**
+ * Bygger 6×6-nettet for en vektliste. Uten inntakssett: dagens 478-nett (uendret). Med sett: nett med
+ * inntakssettets størrelse og vektlengde-sjekk (feil kaster norsk Error).
+ */
+function buildSixBySixNet(
+  weights: SerializedMlpWeights,
+  featureSet: FeatureSet6x6Id | undefined
+): SizedMlpValueNetwork {
+  if (featureSet === undefined) return createSixBySixNet(weights);
+  const net = createNetForFeatureSet6x6(featureSet);
+  if (weights.params.length !== net.params.length) {
+    throw new Error(
+      `6MV2-vekter må ha ${net.params.length} verdier (inntakssett ${featureSet}), fikk ${weights.params.length}`
+    );
+  }
+  net.restoreWeights(weights);
+  return net;
+}
 
 /** Frossen referansegenerasjon (6M0, 6M1, ...) som kandidaten har målt seg mot. */
 export interface SixRef {
@@ -119,6 +150,12 @@ function newBlockAccumulator(refId: string): SixBlockAccumulator {
  */
 export class SixBySixTrainingLab {
   public params: TrainingHyperparameters;
+  /** Inntakssett for nettet (6MV2 = 'D'). Udefinert = dagens 6M med 478 inntak. */
+  public readonly featureSet: FeatureSet6x6Id | undefined;
+  /** Prefiks på nye referanse-id-er (6M eller 6MV2-). */
+  public readonly refIdPrefix: string;
+  /** Inntaksstørrelsen for nettet og buffere (478 eller 1198). */
+  private readonly inputDim: number;
   public readonly rng: SeededRandom;
   public totalTrainingGames: number = 0;
   public elapsedTrainingMs: number = 0;
@@ -148,7 +185,7 @@ export class SixBySixTrainingLab {
   private generationGamesAtStart: number = 0;
   // Egen PRNG for lærerens trekk av overganger, så treningens egen strøm er uendret.
   private teacherRng: SeededRandom;
-  private tempTeacherInput: Float32Array = new Float32Array(INPUT_DIM_6X6);
+  private tempTeacherInput: Float32Array;
 
   private onlineNet!: SizedMlpValueNetwork;
   private targetNet!: SizedMlpValueNetwork;
@@ -160,9 +197,11 @@ export class SixBySixTrainingLab {
   private currentEpsilon: number = 0;
   private isSetUp: boolean = false;
 
-  // Forhåndsallokerte buffere for hot loop
-  private tempInput: Float32Array = new Float32Array(INPUT_DIM_6X6);
+  // Forhåndsallokerte buffere for hot loop (størrelse etter inntakssettet)
+  private tempInput: Float32Array;
   private scoreBuf: Float64Array = new Float64Array(256);
+  // Fakta-koding fra brett og tur (6MV2): minimal stilling og buffer for hele 1198-inntaket
+  private factScratch: Float32Array = new Float32Array(0);
   private batchS: Float32Array[] = [];
   private batchSNext: Float32Array[] = [];
   private batchRewards: Float32Array = new Float32Array(0);
@@ -171,17 +210,53 @@ export class SixBySixTrainingLab {
   private batchTeacherTargets: Float32Array = new Float32Array(0);
   private batchHasTeacher: Uint8Array = new Uint8Array(0);
 
-  constructor(seed: number, params?: Partial<TrainingHyperparameters>) {
+  /**
+   * featureSet: inntakssett for nettet (6MV2 = 'D', 1198 inntak). Udefinert gir dagens 6M-trening (478 inntak).
+   * refIdPrefix: prefikset på nye referanser (standard '6M', gir 6M0, 6M1 ...; 6MV2 bruker '6MV2-').
+   */
+  constructor(
+    seed: number,
+    params?: Partial<TrainingHyperparameters>,
+    featureSet: FeatureSet6x6Id | undefined = undefined,
+    refIdPrefix: string = '6M'
+  ) {
     this.params = {
       ...DEFAULT_HYPERPARAMETERS,
       minReplayBeforeTrain: 256,
       replayCapacity: 60000,
       ...(params ?? {}),
     };
+    this.featureSet = featureSet;
+    this.refIdPrefix = refIdPrefix;
+    this.inputDim = featureSet !== undefined ? FEATURE_SET_6X6_DIMS[featureSet] : INPUT_DIM_6X6;
+    this.tempInput = new Float32Array(this.inputDim);
+    this.tempTeacherInput = new Float32Array(this.inputDim);
     this.rng = new SeededRandom(seed);
     this.teacherRng = new SeededRandom((seed ^ 0x7e57c0de) >>> 0);
     this.currentBlock = newBlockAccumulator('');
   }
+
+  /** Brett- og turkoder for erfaringsminnet (6MV2): fyller faktadelen 478..1197 av inntaket. */
+  private readonly encodeFactsFromBoard: BoardFactEncoder = (board, turn, out) => {
+    if (this.featureSet === undefined) return;
+    if (this.factScratch.length !== this.inputDim) {
+      this.factScratch = new Float32Array(this.inputDim);
+    }
+    // Fakta regnes bare av brett og tur. Feltene som ellers hører til stillingen settes til nøytrale verdier.
+    const st: State6x6 = {
+      board,
+      turn: turn as State6x6['turn'],
+      halfmoveClock: 0,
+      plyCount: 0,
+      positionKey: '',
+      repetitionCounts: NO_REPETITIONS,
+      isTerminal: false,
+      terminationReason: 'ongoing',
+      terminalWinner: null,
+    };
+    encodeWithFeatures6x6(st, this.featureSet, this.factScratch);
+    out.set(this.factScratch.subarray(INPUT_DIM_6X6, this.inputDim), INPUT_DIM_6X6);
+  };
 
   public getActiveRef(): SixRef {
     return this.references[this.activeRefIndex];
@@ -246,10 +321,24 @@ export class SixBySixTrainingLab {
       throw new Error('Trenerlaben 6×6 krever 6×6-hjerner (brainFormat 6x6) for både start- og motpartsbot');
     }
 
-    this.onlineNet = createSixBySixNet(startBot.weights);
+    if (this.featureSet !== undefined) {
+      for (const bot of [startBot, opponentBot]) {
+        if (bot.featureSet !== this.featureSet) {
+          throw new Error(
+            `6MV2-trening krever botter med inntakssett ${this.featureSet}, men ${bot.mTag} har ${bot.featureSet ?? 'ingen'}`
+          );
+        }
+      }
+    }
+
+    this.onlineNet = buildSixBySixNet(startBot.weights, this.featureSet);
     this.targetNet = this.onlineNet.clone();
-    this.optimizer = new SizedAdamOptimizer(INPUT_DIM_6X6);
-    this.replay = new SparseReplayBuffer6x6(this.params.replayCapacity);
+    this.optimizer =
+      this.featureSet !== undefined
+        ? createOptimizerForFeatureSet6x6(this.featureSet)
+        : new SizedAdamOptimizer(INPUT_DIM_6X6);
+    // Erfaringsminnet lagrer brettet bare for 6MV2, så faktadelen kan regnes ved uttak
+    this.replay = new SparseReplayBuffer6x6(this.params.replayCapacity, this.featureSet !== undefined);
 
     this.candidateGamesPlayed = startBot.trainingGames;
     this.candidateInheritedGames = startBot.trainingGames;
@@ -298,8 +387,8 @@ export class SixBySixTrainingLab {
     this.batchS = [];
     this.batchSNext = [];
     for (let i = 0; i < bs; i++) {
-      this.batchS.push(new Float32Array(INPUT_DIM_6X6));
-      this.batchSNext.push(new Float32Array(INPUT_DIM_6X6));
+      this.batchS.push(new Float32Array(this.inputDim));
+      this.batchSNext.push(new Float32Array(this.inputDim));
     }
     this.batchRewards = new Float32Array(bs);
     this.batchTerminals = new Uint8Array(bs);
@@ -373,7 +462,10 @@ export class SixBySixTrainingLab {
         !nextState.isTerminal &&
         this.teacherRng.nextFloat() < learning.teacherFraction
       ) {
-        teacherValue = teacherTargetD1_6x6(state, this.getOpponentNet(), this.tempTeacherInput);
+        teacherValue =
+          this.featureSet !== undefined
+            ? teacherTargetD1_6x6V2(state, this.getOpponentNet(), this.tempTeacherInput)
+            : teacherTargetD1_6x6(state, this.getOpponentNet(), this.tempTeacherInput);
       }
       this.replay.push(state, nextState, terminalReward, nextState.isTerminal, teacherValue);
 
@@ -484,7 +576,7 @@ export class SixBySixTrainingLab {
   }
 
   private refreshOpponentNet(): void {
-    this.cachedOpponentNet = createSixBySixNet(this.getActiveRef().weights);
+    this.cachedOpponentNet = buildSixBySixNet(this.getActiveRef().weights, this.featureSet);
   }
 
   /**
@@ -523,7 +615,7 @@ export class SixBySixTrainingLab {
       if (next.isTerminal) {
         score = next.terminalWinner === state.turn ? 1.0 : 0.0;
       } else {
-        encodeState6x6ToTensor(next, this.tempInput, 0);
+        encodeStateForNet6x6(next, net, this.tempInput);
         score = -net.forward(this.tempInput);
       }
       scores[i] = score;
@@ -557,6 +649,7 @@ export class SixBySixTrainingLab {
    */
   private runTdStep(teacherWeight: number = 0): void {
     const p = this.params;
+    const factEncoder = this.featureSet !== undefined ? this.encodeFactsFromBoard : undefined;
     const actual = this.replay.sampleBatch(
       p.batchSize,
       this.rng,
@@ -565,7 +658,9 @@ export class SixBySixTrainingLab {
       this.batchRewards,
       this.batchTerminals,
       this.batchTeacherTargets,
-      this.batchHasTeacher
+      this.batchHasTeacher,
+      factEncoder,
+      factEncoder
     );
 
     for (let i = 0; i < actual; i++) {
@@ -619,7 +714,7 @@ export class SixBySixTrainingLab {
 
     this.blockCounter++;
 
-    const newRefId = meetsPromotion ? `6M${this.nextIndex}` : null;
+    const newRefId = meetsPromotion ? `${this.refIdPrefix}${this.nextIndex}` : null;
     const row: SixBlockRow = {
       blockNumber: this.blockCounter,
       referenceId: blk.refId,
@@ -724,9 +819,11 @@ export function sixRefToBot(
   ref: SixRef,
   startBot: LabTournamentBot,
   defeatedBot: LabTournamentBot | null,
-  cumulativeTrainingGames: number
+  cumulativeTrainingGames: number,
+  featureSet: FeatureSet6x6Id | undefined = undefined
 ): LabTournamentBot {
   const bot: LabTournamentBot = {
+    ...(featureSet !== undefined ? { featureSet } : {}),
     id: `lab_${ref.refId}`,
     mTag: ref.refId,
     generationIndex: ref.generationNumber,
@@ -740,7 +837,7 @@ export function sixRefToBot(
     qualifyingWinRate: ref.winRate,
     defeatedRefId: ref.defeatedRefId,
     holdOutProbeScore: 0,
-    weightNormL2: createSixBySixNet(ref.weights).getWeightNormL2(),
+    weightNormL2: buildSixBySixNet(ref.weights, featureSet).getWeightNormL2(),
     weightsChecksum: ref.weightsChecksum,
     initialLabElo: UNMEASURED_START_RATING,
     tournamentGamesPlayed: 0,

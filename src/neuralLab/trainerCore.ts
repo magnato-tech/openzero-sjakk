@@ -1,11 +1,9 @@
 import {
   State5x5,
   Move5x5,
-  INPUT_DIM,
   createInitial5x5State,
   generateLegalMoves,
   applyMove5x5,
-  encodeStateToTensor,
   formatMove5x5,
   createHoldOutProbeSuite,
 } from './fiveByFiveEngine';
@@ -19,6 +17,14 @@ import { CompactReplayBuffer, SerializedReplayBuffer } from './replayBuffer';
 import { SeededRandom, SerializedPRNGState } from './prng';
 import { selectMoveForLabBot5x5Depth1 } from './depthSearch5x5';
 import {
+  createNetForFeatureSet,
+  createOptimizerForFeatureSet,
+  encodeFromPackedForSet,
+  encodeStateForNet,
+  FEATURE_SET_DIMS,
+  FeatureSetId,
+} from './featureSets5x5';
+import {
   LearningOptions,
   GenerationOptions,
   DEFAULT_LEARNING_OPTIONS,
@@ -31,6 +37,9 @@ export type { LearningOptions, GenerationOptions } from './teacherOptions';
 export { DEFAULT_LEARNING_OPTIONS, DEFAULT_GENERATION_OPTIONS } from './teacherOptions';
 
 export type CandidateId = 'kandidat';
+
+/** Bufferstørrelse for alle inntakssett (835 for D). Nettene leser bare sine første inputDim verdier. */
+const TRAINER_BUF_DIM = FEATURE_SET_DIMS.D;
 
 export interface TrainingHyperparameters {
   learningRate: number;               // Default: 0.0003
@@ -738,7 +747,7 @@ export class NeuralCandidateAgent {
   public completedBlocksInCurrentRef: number = 0;
   public generationLineageCount: number = 0;
   public epsilon: number;
-  public activeOpponentRefId: string = 'M0';
+  public activeOpponentRefId: string;
 
   public lastLoss: number = 0;
   public lastTdError: number = 0;
@@ -767,15 +776,30 @@ export class NeuralCandidateAgent {
   private batchTargets: Float32Array;
   private batchTeacherTargets: Float32Array;
   private batchHasTeacher: Uint8Array;
-  private tempEvalInput: Float32Array = new Float32Array(INPUT_DIM);
+  private tempEvalInput: Float32Array = new Float32Array(TRAINER_BUF_DIM);
+  // Inntakssett (OpenZero v0.3). K sender ingen koder/dimensjon til replay-bufferen: uendret sti.
+  public readonly featureSet: FeatureSetId;
+  private readonly sampleEncoder?: (packed: Uint8Array, out: Float32Array) => void;
+  private readonly sampleDim?: number;
 
-  constructor(rng: SeededRandom, params: TrainingHyperparameters) {
-    this.onlineNet = new MlpValueNetwork(rng);
+  constructor(
+    rng: SeededRandom,
+    params: TrainingHyperparameters,
+    featureSet: FeatureSetId = 'K',
+    refIdPrefix: string = 'M'
+  ) {
+    this.featureSet = featureSet;
+    this.activeOpponentRefId = `${refIdPrefix}0`;
+    if (featureSet !== 'K') {
+      this.sampleEncoder = (packed, out) => encodeFromPackedForSet(packed, featureSet, out);
+      this.sampleDim = FEATURE_SET_DIMS[featureSet];
+    }
+    this.onlineNet = createNetForFeatureSet(featureSet, rng);
     this.targetNet = this.onlineNet.clone();
-    this.optimizer = new AdamOptimizer();
+    this.optimizer = createOptimizerForFeatureSet(featureSet);
     this.replayBuffer = new CompactReplayBuffer(params.replayCapacity);
     this.epsilon = params.epsilonStart;
-    this.currentBlock = createEmptyBlockAccumulator('M0', 0, 0, 0, 0, 0);
+    this.currentBlock = createEmptyBlockAccumulator(`${refIdPrefix}0`, 0, 0, 0, 0, 0);
 
     this.batchRewards = new Float32Array(params.batchSize);
     this.batchTerminals = new Uint8Array(params.batchSize);
@@ -903,7 +927,7 @@ export class NeuralCandidateAgent {
       if (nextState.isTerminal) {
         score = nextState.terminalWinner === state.turn ? 1.0 : 0.0;
       } else {
-        encodeStateToTensor(nextState, this.tempEvalInput);
+        encodeStateForNet(nextState, this.onlineNet, this.tempEvalInput);
         const vNext = this.onlineNet.forward(this.tempEvalInput);
         score = -vNext;
       }
@@ -1010,7 +1034,9 @@ export class NeuralCandidateAgent {
       this.batchRewards,
       this.batchTerminals,
       this.batchTeacherTargets,
-      this.batchHasTeacher
+      this.batchHasTeacher,
+      this.sampleEncoder,
+      this.sampleDim
     );
 
     for (let i = 0; i < actualBatch; i++) {
@@ -1090,7 +1116,7 @@ export function selectMoveForFrozenModel(
     if (next.isTerminal) {
       sVal = next.terminalWinner === state.turn ? 1.0 : 0.0;
     } else {
-      encodeStateToTensor(next, tempInput);
+      encodeStateForNet(next, cachedRefNet, tempInput);
       sVal = -cachedRefNet.forward(tempInput);
     }
     if (sVal > bestRefScore) bestRefScore = sVal;
@@ -1171,7 +1197,7 @@ export function evaluateHoldOutProbeSuite(net: MlpValueNetwork): number {
   if (suite.length === 0) return 0;
 
   let passed = 0;
-  const tempInput = new Float32Array(INPUT_DIM);
+  const tempInput = new Float32Array(TRAINER_BUF_DIM);
 
   for (const probe of suite) {
     const legalMoves = generateLegalMoves(probe.state);
@@ -1185,7 +1211,7 @@ export function evaluateHoldOutProbeSuite(net: MlpValueNetwork): number {
       if (next.isTerminal) {
         score = next.terminalWinner === probe.state.turn ? 1.0 : 0.0;
       } else {
-        encodeStateToTensor(next, tempInput);
+        encodeStateForNet(next, net, tempInput);
         score = -net.forward(tempInput);
       }
       if (score > bestScore) {
@@ -1197,7 +1223,7 @@ export function evaluateHoldOutProbeSuite(net: MlpValueNetwork): number {
     if (probe.goodMoveUcis.includes(bestUci)) {
       passed += 1.0;
     } else {
-      encodeStateToTensor(probe.state, tempInput);
+      encodeStateForNet(probe.state, net, tempInput);
       const rawVal = net.forward(tempInput);
       if (rawVal * probe.expectedBestSign > 0.05) {
         passed += 0.5;
@@ -1253,6 +1279,10 @@ export interface SerializedLabCheckpoint {
   candidate: SerializedCandidateState;
   lastSavedAt?: string | null;
   humanGamesPlayedAgainst?: Record<string, number>;
+  /** Inntakssett. Utelates for K, så K-sjekkpunkter er uendret. */
+  featureSet?: FeatureSetId;
+  /** Navneprefiks. Utelates for 'M', så vanlige 5M-sjekkpunkter er uendret. */
+  refIdPrefix?: string;
 }
 
 /**
@@ -1280,6 +1310,10 @@ export class FiveByFiveTrainingLab {
   public stopPoints: StopPointMetadata[] = [];
 
   public candidate: NeuralCandidateAgent;
+  /** Inntakssett for kandidat, referanser og målnett (OpenZero v0.3). Standard K. */
+  public readonly featureSet: FeatureSetId;
+  /** Navneprefiks for frosne generasjoner og kandidat (standard 'M' gir M0, M1 ...). */
+  public readonly refIdPrefix: string;
 
   public totalTrainingGames: number = 0;
   public elapsedTrainingMs: number = 0;
@@ -1297,8 +1331,8 @@ export class FiveByFiveTrainingLab {
   private colorScheduleCursor: number = 0;
   private cachedActiveRefNet: MlpValueNetwork | null = null;
   private cachedActiveRefId: string = '';
-  private tempRefInput: Float32Array = new Float32Array(INPUT_DIM);
-  private tempMetricInput: Float32Array = new Float32Array(INPUT_DIM);
+  private tempRefInput: Float32Array = new Float32Array(TRAINER_BUF_DIM);
+  private tempMetricInput: Float32Array = new Float32Array(TRAINER_BUF_DIM);
 
   // Treningslab 2.0 (plan 028). Standard er av: dagens læring og ny generasjon ved 60 % seiere.
   public learningOptions: LearningOptions = { ...DEFAULT_LEARNING_OPTIONS };
@@ -1311,7 +1345,7 @@ export class FiveByFiveTrainingLab {
   private generationGamesAtStart: number = 0;
   // Egen PRNG for lærerens trekk av stillinger og for D1-tie-break, så standardstrømmen er uendret.
   private teacherRng: SeededRandom;
-  private tempTeacherInput: Float32Array = new Float32Array(INPUT_DIM);
+  private tempTeacherInput: Float32Array = new Float32Array(TRAINER_BUF_DIM);
   // A/B-løp (plan 034). Tomt suffiks og ingen serie = vanlig kjøring, uendret.
   private refIdSuffix: string = '';
   private refSeries: 'A' | 'B' | null = null;
@@ -1333,9 +1367,13 @@ export class FiveByFiveTrainingLab {
   constructor(
     seed: number = 42,
     params: TrainingHyperparameters = DEFAULT_HYPERPARAMETERS,
-    stopConditions: RunStopConditions = DEFAULT_STOP_CONDITIONS
+    stopConditions: RunStopConditions = DEFAULT_STOP_CONDITIONS,
+    featureSet: FeatureSetId = 'K',
+    refIdPrefix: string = 'M'
   ) {
     this.seed = seed;
+    this.featureSet = featureSet;
+    this.refIdPrefix = refIdPrefix;
     this.rng = new SeededRandom(seed);
     this.teacherRng = new SeededRandom((seed ^ 0x7e57c0de) >>> 0);
     this.params = { ...params };
@@ -1343,7 +1381,7 @@ export class FiveByFiveTrainingLab {
     this.runId = `kjoring_s${seed}_${Date.now().toString(36).slice(-4)}`;
 
     // Opprett den ene lærende kandidaten
-    this.candidate = new NeuralCandidateAgent(this.rng, this.params);
+    this.candidate = new NeuralCandidateAgent(this.rng, this.params, featureSet, refIdPrefix);
 
     // 1. Lagre startmodellen som frossen referanse M0
     this.initM0FrozenStartModel();
@@ -1360,7 +1398,7 @@ export class FiveByFiveTrainingLab {
     const initialChecksum = this.candidate.onlineNet.getWeightsChecksum();
 
     const m0: FrozenGenerationModel = {
-      refId: 'M0',
+      refId: `${this.refIdPrefix}0`,
       generationNumber: 0,
       isStartModel: true,
       candidateModelVersion: 'kandidat_startmodell_step0',
@@ -1392,10 +1430,10 @@ export class FiveByFiveTrainingLab {
     this.activeReferenceIndex = 0;
     this.lastSavedAt = m0.lastSavedAt || new Date().toISOString();
 
-    const net = new MlpValueNetwork(this.rng);
+    const net = createNetForFeatureSet(this.featureSet, this.rng);
     net.restoreWeights(initialWeights);
     this.cachedActiveRefNet = net;
-    this.cachedActiveRefId = 'M0';
+    this.cachedActiveRefId = `${this.refIdPrefix}0`;
   }
 
   public getActiveReference(): FrozenGenerationModel {
@@ -1462,7 +1500,7 @@ export class FiveByFiveTrainingLab {
     if (extras.hasCachedActiveNet) {
       // Egen PRNG til konstruktøren: labens PRNG-strøm skal ikke forskyves (i uavbrutt kjøring lå nettverket i cache).
       const activeRef = this.getActiveReference();
-      const net = new MlpValueNetwork(new SeededRandom(0));
+      const net = createNetForFeatureSet(this.featureSet, new SeededRandom(0));
       net.restoreWeights(activeRef.weights);
       this.cachedActiveRefNet = net;
       this.cachedActiveRefId = activeRef.refId;
@@ -1538,7 +1576,7 @@ export class FiveByFiveTrainingLab {
   private getActiveRefNetwork(): MlpValueNetwork {
     const activeRef = this.getActiveReference();
     if (this.cachedActiveRefId !== activeRef.refId || !this.cachedActiveRefNet) {
-      const net = new MlpValueNetwork(this.rng);
+      const net = createNetForFeatureSet(this.featureSet, this.rng);
       net.restoreWeights(activeRef.weights);
       this.cachedActiveRefNet = net;
       this.cachedActiveRefId = activeRef.refId;
@@ -1643,7 +1681,7 @@ export class FiveByFiveTrainingLab {
     while (!state.isTerminal) {
       // Sanntids V(s)-evaluering av nåværende ikke-terminale stilling for Live Metric Dashboard (siste 1000 stillinger).
       // Bruker countForAudit = false slik at 1-ply verifikasjonstester og trenings-PRNG forblir uberørt.
-      encodeStateToTensor(state, this.tempMetricInput);
+      encodeStateForNet(state, candidate.onlineNet, this.tempMetricInput);
       const vMoverNow = candidate.onlineNet.forward(this.tempMetricInput, 0, false);
       const vTargetMoverNow = candidate.targetNet.forward(this.tempMetricInput, 0, false);
       const perspectiveSign = state.turn === candidateColor ? 1.0 : -1.0;
@@ -1893,7 +1931,7 @@ export class FiveByFiveTrainingLab {
         winRate >= this.params.promotionWinRateThreshold);
 
     const nextGenNumber = this.getNextGenerationNumber();
-    const newRefId = meetsPromotion ? `M${nextGenNumber}${this.refIdSuffix}` : null;
+    const newRefId = meetsPromotion ? `${this.refIdPrefix}${nextGenNumber}${this.refIdSuffix}` : null;
 
     const row: BlockMeasurementRow = {
       id: `block_${this.blockCounter}_mot_${activeRef.refId}`,
@@ -2147,7 +2185,7 @@ export class FiveByFiveTrainingLab {
 
     for (const ref of this.references) {
       const refId = ref.refId;
-      const targetNextRefId = `M${ref.generationNumber + 1}${this.refIdSuffix}`;
+      const targetNextRefId = `${this.refIdPrefix}${ref.generationNumber + 1}${this.refIdSuffix}`;
 
       const refBlocks = this.blockLog.filter(
         (b) => b.referenceId === refId && b.isComplete
@@ -2367,13 +2405,13 @@ export class FiveByFiveTrainingLab {
     ciUpperA: number;
     sampleGames: StoredEvalGameRecord[];
   } {
-    const netA = new MlpValueNetwork(this.rng);
+    const netA = createNetForFeatureSet(this.featureSet, this.rng);
     netA.restoreWeights(modelA.weights);
 
-    const netB = new MlpValueNetwork(this.rng);
+    const netB = createNetForFeatureSet(this.featureSet, this.rng);
     netB.restoreWeights(modelB.weights);
 
-    const tempInput = new Float32Array(INPUT_DIM);
+    const tempInput = new Float32Array(TRAINER_BUF_DIM);
     let winsA = 0;
     let lossesA = 0;
     let draws = 0;
@@ -2507,10 +2545,25 @@ export class FiveByFiveTrainingLab {
       blockLog: this.blockLog.map((e) => ({ ...e })),
       lossHistory: this.lossHistory.map((l) => ({ ...l })),
       candidate: candidateSerialized,
+      ...(this.featureSet !== 'K' ? { featureSet: this.featureSet } : {}),
+      ...(this.refIdPrefix !== 'M' ? { refIdPrefix: this.refIdPrefix } : {}),
     };
   }
 
   public restoreCheckpoint(ckpt: SerializedLabCheckpoint): void {
+    // Nettene har inntaksstørrelsen til laben; et sjekkpunkt fra et annet sett kan ikke gjenopprettes.
+    const ckptSet: FeatureSetId = ckpt.featureSet ?? 'K';
+    if (ckptSet !== this.featureSet) {
+      throw new Error(
+        `Sjekkpunktet bruker inntakssett ${ckptSet}, men laben er laget for ${this.featureSet}`
+      );
+    }
+    const ckptPrefix: string = ckpt.refIdPrefix ?? 'M';
+    if (ckptPrefix !== this.refIdPrefix) {
+      throw new Error(
+        `Sjekkpunktet bruker navneprefiks ${ckptPrefix}, men laben er laget for ${this.refIdPrefix}`
+      );
+    }
     this.seed = ckpt.seed;
     this.rng.restore(ckpt.prngState);
     this.params = { ...DEFAULT_HYPERPARAMETERS, ...ckpt.hyperparameters };
@@ -2551,7 +2604,7 @@ export class FiveByFiveTrainingLab {
     if (ckpt.candidate) {
       const cData = ckpt.candidate;
       const c = this.candidate;
-      c.activeOpponentRefId = cData.activeOpponentRefId || 'M0';
+      c.activeOpponentRefId = cData.activeOpponentRefId || `${this.refIdPrefix}0`;
       c.generationLineageCount = cData.generationLineageCount || 0;
       c.completedBlocksCount = cData.completedBlocksCount || 0;
       c.completedBlocksInCurrentRef = cData.completedBlocksInCurrentRef || 0;
@@ -2634,7 +2687,7 @@ export class FiveByFiveTrainingLab {
         continue;
       }
 
-      encodeStateToTensor(state, this.tempMetricInput);
+      encodeStateForNet(state, c.onlineNet, this.tempMetricInput);
       const vMover = c.onlineNet.forward(this.tempMetricInput, 0, false);
       const vTargetMover = c.targetNet.forward(this.tempMetricInput, 0, false);
       const sign = state.turn === candidateColor ? 1.0 : -1.0;
@@ -2691,7 +2744,7 @@ export class FiveByFiveTrainingLab {
         continue;
       }
 
-      encodeStateToTensor(state, this.tempMetricInput);
+      encodeStateForNet(state, c.onlineNet, this.tempMetricInput);
       const vMover = c.onlineNet.forward(this.tempMetricInput, 0, false);
       const vTargetMover = c.targetNet.forward(this.tempMetricInput, 0, false);
       const sign = state.turn === candidateColor ? 1.0 : -1.0;
@@ -2716,7 +2769,7 @@ export class FiveByFiveTrainingLab {
             bestMove = m;
             break;
           }
-          encodeStateToTensor(next, this.tempMetricInput);
+          encodeStateForNet(next, c.onlineNet, this.tempMetricInput);
           const sc = -c.onlineNet.forward(this.tempMetricInput, 0, false);
           if (sc > bestScore) {
             bestScore = sc;
@@ -2981,9 +3034,9 @@ export class FiveByFiveTrainingLab {
       ...DEFAULT_CUSTOM_SIMULATION_ELO_CONFIG,
       ...customConfig,
     };
-    const m0Ref = this.references.find((r) => r.isStartModel || r.refId === 'M0');
+    const m0Ref = this.references.find((r) => r.isStartModel || r.refId === `${this.refIdPrefix}0`);
     const resolvedM0Anchor =
-      this.knownBotProfileElos['M0']?.elo ??
+      this.knownBotProfileElos[`${this.refIdPrefix}0`]?.elo ??
       (typeof m0Ref?.baseElo === 'number' && m0Ref.baseElo > 0 ? m0Ref.baseElo : null) ??
       (cfg.m0AnchorElo && cfg.m0AnchorElo !== 1000 ? cfg.m0AnchorElo : 100);
     const m0Anchor = Math.round(resolvedM0Anchor);
@@ -3250,7 +3303,7 @@ export class FiveByFiveTrainingLab {
           explanation: `Intern 5×5-rating: Hentet direkte fra bottens fastsatte profilrating R(${ref.refId}) = ${establishedBotElo} Elo som utgangspunkt for videre trening (${stats.totalGames} spilte / ${stats.decidedGames} avgjorte partier som frossen motstander).`,
         };
       } else {
-        const parentId = ref.defeatedRefId || `M${Math.max(0, i - 1)}`;
+        const parentId = ref.defeatedRefId || `${this.refIdPrefix}${Math.max(0, i - 1)}`;
         const parentEntry = refEloMap[parentId];
         const parentElo =
           parentEntry?.estimatedSimElo ??
@@ -3312,7 +3365,7 @@ export class FiveByFiveTrainingLab {
 
     // 3. Beregn tilpasset 5×5 Elo for den aktive lærende kandidaten (M{N}-Kandidat)
     const nextMIndex = this.getNextGenerationNumber();
-    const candidateMNumber = `M${nextMIndex}${this.refIdSuffix}-Kandidat`;
+    const candidateMNumber = `${this.refIdPrefix}${nextMIndex}${this.refIdSuffix}-Kandidat`;
     const baseRefElo =
       refEloMap[activeRef.refId]?.estimatedSimElo ??
       activeRef.baseElo ??
@@ -3614,7 +3667,7 @@ export class FiveByFiveTrainingLab {
       } else {
         // For M1, M2, ...:
         // Denne generasjonen ble oppnådd ved å slå parentRefId (f.eks. M0 for M1).
-        const parentRefId = ref.defeatedRefId || `M${i - 1}`;
+        const parentRefId = ref.defeatedRefId || `${this.refIdPrefix}${i - 1}`;
         const blocksToAchieveThisGen = this.blockLog.filter(
           (b) =>
             b.referenceId === parentRefId &&
@@ -3723,7 +3776,7 @@ export class FiveByFiveTrainingLab {
     const stageMeanBlkWR = stageBlockCount > 0 ? stageBlockWRSum / stageBlockCount : null;
 
     rows.push({
-      generationId: `M${nextGenIdx}${this.refIdSuffix} (Kandidat)`,
+      generationId: `${this.refIdPrefix}${nextGenIdx}${this.refIdSuffix} (Kandidat)`,
       mIndex: nextGenIdx,
       botKey: 'kandidat',
       modelVersionId: this.candidate.getModelVersionLabel(),
@@ -3840,7 +3893,7 @@ export class FiveByFiveTrainingLab {
       const newRef: FrozenGenerationModel = {
         refId: bot.mTag,
         generationNumber: Math.max(0, Math.round(bot.generationIndex)),
-        isStartModel: bot.mTag === 'M0',
+        isStartModel: bot.mTag === `${this.refIdPrefix}0`,
         candidateModelVersion: `${bot.mTag}_elo${botElo}_step${bot.optimizerSteps}`,
         defeatedRefId: bot.defeatedRefId ?? null,
         promotedAtTrainingGames: bot.trainingGames,
@@ -3871,7 +3924,7 @@ export class FiveByFiveTrainingLab {
       targetRef = newRef;
     }
 
-    const net = new MlpValueNetwork(this.rng);
+    const net = createNetForFeatureSet(this.featureSet, this.rng);
     net.restoreWeights(targetRef.weights);
     this.cachedActiveRefNet = net;
     this.cachedActiveRefId = targetRef.refId;

@@ -6,7 +6,9 @@ import { VarietyTracker, formatVarietyLines, type VarietySummary } from '../neur
 import { MlpValueNetwork } from '../neuralLab/mlpNetwork';
 import type { SerializedMlpWeights } from '../neuralLab/mlpNetwork';
 import { SeededRandom } from '../neuralLab/prng';
-import { INPUT_DIM } from '../neuralLab/fiveByFiveEngine';
+import { FEATURE_SET_DIMS, type FeatureSetId } from '../neuralLab/featureSets5x5';
+import { FEATURE_SET_6X6_DIMS } from '../neuralLab/featureSets6x6';
+import { FEATURE_SET_8X8_DIMS } from '../neuralLab/featureSets8x8';
 import {
   LabTournamentBot,
   getBotSearchDepth,
@@ -49,6 +51,7 @@ export interface Participant {
   weights: SerializedMlpWeights;
   searchDepth: number; // native søkedybde (kun lab-botter); barnebotter er alltid D0
   brainFormat: '5x5' | '6x6' | '8x8'; // hvilket brett hjernen er laget for; barnebotter er '5x5'
+  featureSet?: FeatureSetId; // satt for 5MV2-, 6MV2- og 8MV2-botter (inntakssett A–D; 6MV2 og 8MV2 bare D); mangler for vanlige botter og barnebotter
 }
 
 interface GameRec {
@@ -87,11 +90,18 @@ type ShowMode = 'raskt' | 'se';
 
 const DEFAULT_VISUAL_COUNT = 3;
 const BRAIN_LABEL: Record<Participant['brainFormat'], string> = { '5x5': '5M', '6x6': '6M', '8x8': '8M' };
+/** Hjernetagg i resultatlinjen: barnebot «Barn», 5MV2/6MV2/8MV2 for botter med inntakssett, ellers brettet. */
+const brainLabelOf = (p: Participant): string =>
+  p.isKids
+    ? 'Barn'
+    : p.featureSet !== undefined
+      ? (p.brainFormat === '6x6' ? '6MV2' : p.brainFormat === '8x8' ? '8MV2' : '5MV2')
+      : BRAIN_LABEL[p.brainFormat];
 
 function botInfo(p: Participant | undefined, depth: number): DuelBotLabel {
   return {
     fullName: `${p?.tag ?? '?'}-D${depth}`,
-    brain: !p ? '' : p.isKids ? 'Barn' : BRAIN_LABEL[p.brainFormat],
+    brain: !p ? '' : brainLabelOf(p),
   };
 }
 
@@ -231,10 +241,13 @@ export const DuelView: React.FC<DuelViewProps> = ({ labBots, labBotsLoaded, user
       weights: b.weights,
       searchDepth: getBotSearchDepth(b),
       brainFormat: getBotBrainFormat(b),
+      featureSet: b.featureSet,
     }));
-    if (labSorted.length > 0) {
+    // Malen for barnebotter er alltid en vanlig 5×5-K-bot (ikke 5MV2), så nullvektene får 335 inntak
+    const kMal = labSorted.find((b) => b.featureSet === undefined && getBotBrainFormat(b) === '5x5');
+    if (kMal) {
       // Barnebotter har ingen hjerne: nullvekter, D0 (samme som turneringen)
-      const zero = createZeroWeightsLike(labSorted[0].weights);
+      const zero = createZeroWeightsLike(kMal.weights);
       for (const ub of userBots) {
         list.push({
           key: `kids:${ub.id}`,
@@ -264,11 +277,20 @@ export const DuelView: React.FC<DuelViewProps> = ({ labBots, labBotsLoaded, user
     return map;
   };
   // «Meg mot bot» har eget brettvalg (5×5 og 8×8). Nettene der bygges for 8×8, så 6M-botter (D0) spiller 842-nettet.
-  const humanNetByKey = useMemo(() => netByKeyForBoard('8x8'), [labSorted, participants]);
+  // 5MV2-botter spiller bare 5×5 (nettet har flere inntak), så de får 5×5-nett og er ikke med i 8×8-kartet.
+  const humanNetByKey = useMemo(() => {
+    const map = netByKeyForBoard('8x8');
+    for (const b of labSorted) {
+      if (b.featureSet !== undefined && canBotPlayOnBoard(b, '5x5')) {
+        map.set(`lab:${b.id}`, createNetForBotOnBoard(b, '5x5', labSorted));
+      }
+    }
+    return map;
+  }, [labSorted, participants]);
 
   // Botter som kan spille på 8×8 (6M og 8M med D0 og D1, 5M og barnebotter). HumanVsBotView velger selv brett og filtrerer på hjerne
   const humanParticipants = useMemo<Participant[]>(
-    () => participants.filter((p) => canBotPlayOnBoard(p, '8x8')),
+    () => participants.filter((p) => canBotPlayOnBoard(p, '8x8') || canBotPlayOnBoard(p, '5x5')),
     [participants]
   );
 
@@ -429,7 +451,8 @@ export const DuelView: React.FC<DuelViewProps> = ({ labBots, labBotsLoaded, user
     setVisualPlaying(visualN > 0);
     setRunning(true);
 
-    const tempInput = new Float32Array(INPUT_DIM);
+    // Bufferen må romme største inntakssett: 835 (5MV2), 1198 (6MV2), 2122 (8MV2) og 842 (8×8-hjerner)
+    const tempInput = new Float32Array(Math.max(FEATURE_SET_DIMS.D, FEATURE_SET_6X6_DIMS.D, FEATURE_SET_8X8_DIMS.D, 842));
     // Oppsett for parti nummer i: farger, dybder og seed følger indeksen (samme som før)
     const gameOpts = (i: number, recordMoves: boolean): PlayGameOptions => {
       const aWhite = i % 2 === 0;
