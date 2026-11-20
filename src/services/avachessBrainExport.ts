@@ -50,14 +50,14 @@ export function planShelf(bots: LabTournamentBot[], options: ShelfPlanOptions): 
   for (const bot of bots) {
     // 5MV2-, 6MV2- og 8MV2-botter (featureSet) har annet inntak og vektformat: de er ikke med i eksporten ennå
     if (bot.featureSet !== undefined) {
-      excluded.push({ bot, reason: `${getBotTags(bot).brain}-botter eksporteres i nytt format senere` });
+      excluded.push({ bot, reason: getBotBrainFormat(bot) === '8x8' ? '8MV2 eksporteres i egen seksjon under' : `${getBotTags(bot).brain}-botter eksporteres i nytt format senere` });
       continue;
     }
     const brain = getBotBrainFormat(bot);
     if (brain !== '5x5') {
       excluded.push({
         bot,
-        reason: brain === '8x8' ? '8×8-hjerne kan ikke eksporteres ennå' : '6×6-hjerne kan ikke eksporteres ennå',
+        reason: brain === '8x8' ? '8×8-hjerner eksporteres i egne seksjoner under (8M og 8MV2)' : '6×6-hjerne kan ikke eksporteres ennå',
       });
       continue;
     }

@@ -87,7 +87,7 @@ export const DepthComparisonView: React.FC<DepthComparisonViewProps> = ({ labBot
           </p>
           {syncStatus && <p className="text-xs text-emerald-300 mt-2">{syncStatus}</p>}
           {labBots.some((b) => b.featureSet !== undefined) && (
-            <p className="text-xs text-slate-500 mt-2">5MV2-, 6MV2- og 8MV2-botter eksporteres i nytt format senere.</p>
+            <p className="text-xs text-slate-500 mt-2">5MV2- og 6MV2-botter eksporteres i nytt format senere. 8M og 8MV2 eksporteres i Eksport-fanen.</p>
           )}
         </div>
         {onSync && (

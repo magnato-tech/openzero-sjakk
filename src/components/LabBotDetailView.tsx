@@ -511,7 +511,7 @@ const ExportBrainCard: React.FC<{ bot: LabTournamentBot }> = ({ bot }) => {
 
   let blocked: string | null = null;
   if (getBotBrainFormat(bot) !== '5x5') {
-    blocked = `${getBotBrainFormat(bot) === '8x8' ? '8×8' : '6×6'}-hjerner kan ikke eksporteres ennå.`;
+    blocked = getBotBrainFormat(bot) === '8x8' ? '8×8-hjerner eksporteres fra Eksport-fanen (egne seksjoner for 8M og 8MV2).' : '6×6-hjerner kan ikke eksporteres ennå.';
   } else if (getBotSearchDepth(bot) > 0) {
     blocked = 'D1 eksporteres når AvaChess støtter D1';
   } else if (getRegisteredRating(bot, '5x5') === null) {

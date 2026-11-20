@@ -29,13 +29,22 @@ import {
   encodeStateForNet8x8,
   encodeWithFeatures8x8,
 } from './featureSets8x8';
-import { fenFromBoard8x8 } from './chessFacts8x8';
+import {
+  CastleRights8x8,
+  computeFacts8x8FromRecord,
+  createFacts8x8,
+  Facts8x8,
+  fenFromBoard8x8,
+} from './chessFacts8x8';
 
 /** Maks antall halvtrekk i ett parti før det avsluttes som remis (max_length). */
 export const MAX_PLIES_8X8 = 200;
 
 /** Felles tom repetisjonstabell for fakta-koding (fakta bruker ikke gjentakelser). */
 const NO_REPETITIONS_8X8: Map<string, number> = new Map();
+
+/** Gjenbrukt fakta-buffer for encodeFacts8x8FromRecord. Fylles på nytt for hver stilling. */
+let recordFacts: Facts8x8 | null = null;
 
 /**
  * Bygger 8×8-nettet for en vektliste. Uten inntakssett: dagens 842-nett (uendret). Med sett: nett med
@@ -98,7 +107,17 @@ export function encodeFacts8x8FromRecord(
   out: Float32Array
 ): void {
   const chess = new Chess(factFen(board, turn, castle, ep));
-  encodeWithFeatures8x8(chess, featureSet, scratch, NO_REPETITIONS_8X8);
+  // Fakta regnes fra brettet og rettighetene (samme som FEN-stillingen gir), uten chess.js-mobilitet.
+  const t: 1 | -1 = turn === 1 ? 1 : -1;
+  const rights: CastleRights8x8 = {
+    wk: (castle & 1) !== 0,
+    wq: (castle & 2) !== 0,
+    bk: (castle & 4) !== 0,
+    bq: (castle & 8) !== 0,
+  };
+  if (recordFacts === null) recordFacts = createFacts8x8();
+  const facts = computeFacts8x8FromRecord(board, t, rights, ep, recordFacts);
+  encodeWithFeatures8x8(chess, featureSet, scratch, NO_REPETITIONS_8X8, facts);
   out.set(scratch.subarray(INPUT_DIM_8X8, FEATURE_SET_8X8_DIMS[featureSet]), INPUT_DIM_8X8);
 }
 

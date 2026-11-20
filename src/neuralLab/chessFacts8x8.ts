@@ -28,8 +28,9 @@
  *
  * Maks verdier: potensial og mobilitet er 27 på 8×8 (dronning i midten). Brukes i featureSets8x8.ts.
  *
- * Ytelse: geometrien bruker faste retningstabeller og skriver direkte i `out`. `mobility` bruker
- * chess.js, så den allokerer. `computeFacts8x8FromBoard` bygger to nye Chess-objekter per kall.
+ * Ytelse: geometrien bruker faste retningstabeller og skriver direkte i `out`. `mobility` regnes
+ * direkte på brettet (mobilityFromBoard8x8) uten chess.js. Bare `fen()` kalles på chess-banen.
+ * `addMobilityReference` og `computeFacts8x8Reference` er den gamle chess.js-versjonen, kun for tester.
  */
 
 import { Chess } from 'chess.js';
@@ -282,8 +283,12 @@ function otherSideChess(chess: Chess): Chess {
   return new Chess(parts.join(' '));
 }
 
-/** Mobilitet for begge sider. Terminal stilling gir 0 for begge (mobility er da allerede 0). */
-function addMobility(chess: Chess, f: Facts8x8): void {
+/**
+ * Referanse for mobilitet med chess.js: den gamle, langsomme implementasjonen. Beholdes for tester
+ * som sammenligner den raske telleren mot denne. Ikke brukt i beregningen.
+ * Terminal stilling gir 0 for begge (mobility er da allerede 0).
+ */
+export function addMobilityReference(chess: Chess, f: Facts8x8): void {
   const moverSide = chess.turn() === 'w' ? 0 : 1;
   const moverMoves = chess.moves({ verbose: true });
   // Dette gir samme resultat som chess.isGameOver(): matt og patt er at det ikke finnes lovlige
@@ -298,6 +303,363 @@ function addMobility(chess: Chess, f: Facts8x8): void {
   }
   countDistinctTargets(moverMoves, f.mobility[moverSide]);
   countDistinctTargets(otherSideChess(chess).moves({ verbose: true }), f.mobility[1 - moverSide]);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Rask mobilitet direkte på Int8Array(64). Gir samme resultat som addMobilityReference.
+// Ingen Chess-objekter, ingen strenger og ingen allokering per kall (unntatt fen() i chess-banen).
+// Reglene følger chess.js 1.4 `_moves`: rokade krever rettighet, tomme felt og at kongen ikke står i
+// sjakk eller passerer/havner på angrepet felt. Lovlighet sjekkes ved å gjøre trekket på brettet og
+// angre det. Én forskjell fra chess.js: rokade krever at kongen står på e1/e8 (ellers kan ikke
+// rettigheten gi rokade). Rettighet uten tårn gir rokade i både chess.js og denne telleren.
+// ---------------------------------------------------------------------------------------------
+
+/** Rokaderettigheter per side (hvit k/q, svart k/q). */
+export interface CastleRights8x8 {
+  wk: boolean;
+  wq: boolean;
+  bk: boolean;
+  bq: boolean;
+}
+
+/** Ingen rokaderettigheter. Brukt når historikk og rokade ikke finnes (computeFacts8x8FromBoard). */
+export const NO_CASTLE_RIGHTS_8X8: CastleRights8x8 = { wk: false, wq: false, bk: false, bq: false };
+
+const MK_NORMAL = 0;
+const MK_EP = 1;
+const MK_SHORT = 2;
+const MK_LONG = 3;
+const MOB_MAX_PSEUDO = 1024;
+
+// Forhåndsallokerte arbeidsbuffere. Brettet kopieres inn per kall og gjøres om og tilbake under kontroll.
+const MOB_BOARD = new Int8Array(SQUARES_8X8);
+const PM_FROM = new Int8Array(MOB_MAX_PSEUDO);
+const PM_TO = new Int8Array(MOB_MAX_PSEUDO);
+const PM_KIND = new Int8Array(MOB_MAX_PSEUDO);
+const PM_KING_CAP = new Uint8Array(MOB_MAX_PSEUDO);
+
+function pushPseudo(n: number, from: number, to: number, kind: number, kingCap: number): number {
+  if (n >= MOB_MAX_PSEUDO) throw new Error('For mange pseudo-lovlige trekk i mobilitetsberegningen');
+  PM_FROM[n] = from;
+  PM_TO[n] = to;
+  PM_KIND[n] = kind;
+  PM_KING_CAP[n] = kingCap;
+  return n + 1;
+}
+
+/** Første brikke-verdi på en stråle fra (r, c), 0 hvis strålen går ut av brettet. */
+function rayHit(b: Int8Array, r: number, c: number, dr: number, dc: number): number {
+  let nr = r + dr;
+  let nc = c + dc;
+  while (nr >= 0 && nr < BOARD_8X8 && nc >= 0 && nc < BOARD_8X8) {
+    const p = b[nr * BOARD_8X8 + nc];
+    if (p !== 0) return p;
+    nr += dr;
+    nc += dc;
+  }
+  return 0;
+}
+
+/** Angriper side `by` (1 hvit, -1 svart) feltet `sq`? Bønder, springere, konge og glidere. */
+function isAttackedBy(b: Int8Array, sq: number, by: number): boolean {
+  const r = (sq / BOARD_8X8) | 0;
+  const c = sq % BOARD_8X8;
+  // En angripende bonde står én rad bak feltet sett fra angriperens retning.
+  const pr = r - by;
+  if (pr >= 0 && pr < BOARD_8X8) {
+    if (c > 0 && b[pr * BOARD_8X8 + c - 1] === by * PIECE_PAWN) return true;
+    if (c < BOARD_8X8 - 1 && b[pr * BOARD_8X8 + c + 1] === by * PIECE_PAWN) return true;
+  }
+  for (let i = 0; i < 8; i++) {
+    const nr = r + KNIGHT_DR[i];
+    const nc = c + KNIGHT_DC[i];
+    if (nr >= 0 && nr < BOARD_8X8 && nc >= 0 && nc < BOARD_8X8 && b[nr * BOARD_8X8 + nc] === by * PIECE_KNIGHT) {
+      return true;
+    }
+    const kr = r + KING_DR[i];
+    const kc = c + KING_DC[i];
+    if (kr >= 0 && kr < BOARD_8X8 && kc >= 0 && kc < BOARD_8X8 && b[kr * BOARD_8X8 + kc] === by * PIECE_KING) {
+      return true;
+    }
+  }
+  for (let d = 0; d < 4; d++) {
+    const o = rayHit(b, r, c, ORTHO_DR[d], ORTHO_DC[d]);
+    if (o === by * PIECE_ROOK || o === by * PIECE_QUEEN) return true;
+    const dg = rayHit(b, r, c, DIAG_DR[d], DIAG_DC[d]);
+    if (dg === by * PIECE_BISHOP || dg === by * PIECE_QUEEN) return true;
+  }
+  return false;
+}
+
+/**
+ * Pseudo-lovlige trekk for `color` (1 hvit, -1 svart) inn i PM_*-buffrene. Returnerer antallet.
+ * Samme rekkefølge og betingelser som chess.js `_moves`. Trekk til samme felt fra samme brikke
+ * finnes ikke to ganger (forvandling gir ett trekk, siden lovligheten er lik for alle fire).
+ */
+function genPseudo(b: Int8Array, color: number, kRight: boolean, qRight: boolean, ep: number): number {
+  let n = 0;
+  for (let from = 0; from < SQUARES_8X8; from++) {
+    const p = b[from];
+    if (p === 0 || p * color < 0) continue;
+    const abs = p * color;
+    const r = (from / BOARD_8X8) | 0;
+    const c = from % BOARD_8X8;
+
+    if (abs === PIECE_PAWN) {
+      const nr = r + color;
+      if (nr < 0 || nr >= BOARD_8X8) continue;
+      const one = nr * BOARD_8X8 + c;
+      if (b[one] === 0) {
+        n = pushPseudo(n, from, one, MK_NORMAL, 0);
+        if (r === (color === 1 ? 1 : 6)) {
+          const two = one + BOARD_8X8 * color;
+          if (b[two] === 0) n = pushPseudo(n, from, two, MK_NORMAL, 0);
+        }
+      }
+      for (let dc = -1; dc <= 1; dc += 2) {
+        const nc = c + dc;
+        if (nc < 0 || nc >= BOARD_8X8) continue;
+        const to = nr * BOARD_8X8 + nc;
+        const tp = b[to];
+        if (tp * color < 0) {
+          n = pushPseudo(n, from, to, MK_NORMAL, tp === -color * PIECE_KING ? 1 : 0);
+        } else if (to === ep) {
+          n = pushPseudo(n, from, to, MK_EP, 0);
+        }
+      }
+      continue;
+    }
+
+    if (abs === PIECE_KNIGHT || abs === PIECE_KING) {
+      const dr = abs === PIECE_KNIGHT ? KNIGHT_DR : KING_DR;
+      const dc = abs === PIECE_KNIGHT ? KNIGHT_DC : KING_DC;
+      for (let i = 0; i < 8; i++) {
+        const nr = r + dr[i];
+        const nc = c + dc[i];
+        if (nr < 0 || nr >= BOARD_8X8 || nc < 0 || nc >= BOARD_8X8) continue;
+        const to = nr * BOARD_8X8 + nc;
+        const tp = b[to];
+        if (tp === 0) n = pushPseudo(n, from, to, MK_NORMAL, 0);
+        else if (tp * color < 0) n = pushPseudo(n, from, to, MK_NORMAL, tp === -color * PIECE_KING ? 1 : 0);
+      }
+      // Rokade: kongen må stå på hjemmefeltet. Rettighet, tomme felt og angrepsfrie felt må finnes.
+      if (abs === PIECE_KING && from === (color === 1 ? 4 : 60)) {
+        const enemy = -color;
+        if (
+          kRight &&
+          b[from + 1] === 0 &&
+          b[from + 2] === 0 &&
+          !isAttackedBy(b, from, enemy) &&
+          !isAttackedBy(b, from + 1, enemy) &&
+          !isAttackedBy(b, from + 2, enemy)
+        ) {
+          n = pushPseudo(n, from, from + 2, MK_SHORT, 0);
+        }
+        if (
+          qRight &&
+          b[from - 1] === 0 &&
+          b[from - 2] === 0 &&
+          b[from - 3] === 0 &&
+          !isAttackedBy(b, from, enemy) &&
+          !isAttackedBy(b, from - 1, enemy) &&
+          !isAttackedBy(b, from - 2, enemy)
+        ) {
+          n = pushPseudo(n, from, from - 2, MK_LONG, 0);
+        }
+      }
+      continue;
+    }
+
+    // Glidere: løper (diagonalt), tårn (ortogonalt), dronning (begge)
+    const ortho = abs === PIECE_ROOK || abs === PIECE_QUEEN;
+    const diag = abs === PIECE_BISHOP || abs === PIECE_QUEEN;
+    for (let d = 0; d < 4; d++) {
+      for (let pass = 0; pass < 2; pass++) {
+        if (pass === 0 && !ortho) continue;
+        if (pass === 1 && !diag) continue;
+        const dr = pass === 0 ? ORTHO_DR[d] : DIAG_DR[d];
+        const dc = pass === 0 ? ORTHO_DC[d] : DIAG_DC[d];
+        let nr = r + dr;
+        let nc = c + dc;
+        while (nr >= 0 && nr < BOARD_8X8 && nc >= 0 && nc < BOARD_8X8) {
+          const to = nr * BOARD_8X8 + nc;
+          const tp = b[to];
+          if (tp === 0) {
+            n = pushPseudo(n, from, to, MK_NORMAL, 0);
+          } else {
+            if (tp * color < 0) n = pushPseudo(n, from, to, MK_NORMAL, tp === -color * PIECE_KING ? 1 : 0);
+            break;
+          }
+          nr += dr;
+          nc += dc;
+        }
+      }
+    }
+  }
+  return n;
+}
+
+/**
+ * Lovlige trekk for én side, telt inn i `arr` (antall ulike målfelt per fra-felt, uten kongefangst).
+ * Returnerer antall lovlige trekk, inkludert kongefangst (brukes til terminalsjekken).
+ * `b` må være MOB_BOARD. Brettet gjøres om og tilbake for hvert trekk.
+ */
+function sideMobility(b: Int8Array, color: number, kRight: boolean, qRight: boolean, ep: number, arr: Int8Array): number {
+  let kingSq = -1;
+  for (let sq = 0; sq < SQUARES_8X8; sq++) {
+    if (b[sq] === color * PIECE_KING) {
+      kingSq = sq;
+      break;
+    }
+  }
+  const n = genPseudo(b, color, kRight, qRight, ep);
+  let total = 0;
+  for (let i = 0; i < n; i++) {
+    const from = PM_FROM[i];
+    const to = PM_TO[i];
+    const kind = PM_KIND[i];
+    const piece = b[from];
+
+    let capSq = -1;
+    let savedCap = 0;
+    let rf = -1;
+    let rt = -1;
+    let savedRf = 0;
+    let savedRt = 0;
+    const savedTo = b[to];
+    if (kind === MK_EP) {
+      // En passant: den slåtte bonden står på samme rad som den som slår, i kolonnen til målfeltet.
+      capSq = to - BOARD_8X8 * color;
+      savedCap = b[capSq];
+      b[capSq] = 0;
+    } else if (kind === MK_SHORT) {
+      rf = from + 3;
+      rt = from + 1;
+    } else if (kind === MK_LONG) {
+      rf = from - 4;
+      rt = from - 1;
+    }
+    if (rf >= 0) {
+      savedRf = b[rf];
+      savedRt = b[rt];
+      b[rt] = b[rf];
+      b[rf] = 0;
+    }
+    b[from] = 0;
+    b[to] = piece;
+
+    const ks = piece === color * PIECE_KING ? to : kingSq;
+    // Ingen konge gir ingen lovlighetssjekk, som i chess.js.
+    const legal = ks < 0 || !isAttackedBy(b, ks, -color);
+
+    b[to] = savedTo;
+    b[from] = piece;
+    if (rf >= 0) {
+      b[rt] = savedRt;
+      b[rf] = savedRf;
+    }
+    if (capSq >= 0) b[capSq] = savedCap;
+
+    if (legal) {
+      total++;
+      if (PM_KING_CAP[i] === 0) arr[from]++;
+    }
+  }
+  return total;
+}
+
+/**
+ * Mobilitet for begge sider fra brett og rettigheter. Fyller f.mobility og returnerer antall lovlige
+ * trekk for siden i trekket (inkludert kongefangst). Nullstiller f.mobility først.
+ */
+function mobilityCore(
+  board: Int8Array,
+  turn: PlayerColor,
+  cr: CastleRights8x8,
+  ep: number,
+  f: Facts8x8
+): number {
+  const t = turn === 1 ? 1 : -1;
+  f.mobility[0].fill(0);
+  f.mobility[1].fill(0);
+  MOB_BOARD.set(board);
+  const moverIdx = t === 1 ? 0 : 1;
+  const mK = t === 1 ? cr.wk : cr.bk;
+  const mQ = t === 1 ? cr.wq : cr.bq;
+  const oK = t === 1 ? cr.bk : cr.wk;
+  const oQ = t === 1 ? cr.bq : cr.wq;
+  const legal = sideMobility(MOB_BOARD, t, mK, mQ, ep, f.mobility[moverIdx]);
+  // Den andre siden får sine trekk fra stillingen med byttet tur: ingen en passant, rettighetene beholdes.
+  sideMobility(MOB_BOARD, -t, oK, oQ, -1, f.mobility[1 - moverIdx]);
+  return legal;
+}
+
+/** Samme som chess.js isInsufficientMaterial, gjort fra brettet. */
+function insufficientMaterialFromBoard(board: Int8Array): boolean {
+  let numPieces = 0;
+  let bishops = 0;
+  let knights = 0;
+  let bishopSum = 0;
+  for (let sq = 0; sq < SQUARES_8X8; sq++) {
+    const p = board[sq];
+    if (p === 0) continue;
+    numPieces++;
+    const abs = p > 0 ? p : -p;
+    if (abs === PIECE_BISHOP) {
+      bishops++;
+      bishopSum += (((sq / BOARD_8X8) | 0) + (sq % BOARD_8X8)) & 1;
+    } else if (abs === PIECE_KNIGHT) {
+      knights++;
+    }
+  }
+  if (numPieces === 2) return true;
+  if (numPieces === 3 && (bishops === 1 || knights === 1)) return true;
+  if (numPieces === bishops + 2) return bishopSum === 0 || bishopSum === bishops;
+  return false;
+}
+
+/** Feltindeks for en passant fra FEN-feltet (-1 hvis `-`). Kalles med fen() bare én gang per stilling. */
+function epSquareFromFen(fen: string): number {
+  const ep = fen.split(' ')[3];
+  return ep === '-' ? -1 : algebraicToSquare8x8(ep);
+}
+
+/** Mobilitet fra chess-objektet: rettigheter og en passant fra stillingen, remis fra chess.js. */
+function addMobility(chess: Chess, board: Int8Array, f: Facts8x8): void {
+  const turn: PlayerColor = chess.turn() === 'w' ? 1 : -1;
+  const w = chess.getCastlingRights('w');
+  const b = chess.getCastlingRights('b');
+  const cr: CastleRights8x8 = { wk: w.k, wq: w.q, bk: b.k, bq: b.q };
+  const legal = mobilityCore(board, turn, cr, epSquareFromFen(chess.fen()), f);
+  // Samme terminalregel som før: ingen lovlige trekk for siden i trekket, eller remis.
+  if (
+    legal === 0 ||
+    chess.isDrawByFiftyMoves() ||
+    chess.isInsufficientMaterial() ||
+    chess.isThreefoldRepetition()
+  ) {
+    f.mobility[0].fill(0);
+    f.mobility[1].fill(0);
+  }
+}
+
+/**
+ * Mobilitet fra brett, tur, rokaderettigheter og en passant-felt (-1 hvis ingen). Gir samme `mobility`
+ * som addMobilityReference på tilsvarende stilling med halvtrekk 0 og uten historikk. Terminal er
+ * matt/patt eller for lite materiale, som i computeFacts8x8FromBoard. Fyller f.mobility fra nullstilt.
+ */
+export function mobilityFromBoard8x8(
+  board: Int8Array,
+  turn: PlayerColor,
+  castleRights: CastleRights8x8,
+  epSquare: number,
+  f: Facts8x8
+): void {
+  const legal = mobilityCore(board, turn, castleRights, epSquare, f);
+  if (legal === 0 || insufficientMaterialFromBoard(board)) {
+    f.mobility[0].fill(0);
+    f.mobility[1].fill(0);
+  }
 }
 
 /** Dominansklasse 0..5 per felt, fra hvits synspunkt. */
@@ -325,7 +687,21 @@ export function computeFacts8x8(chess: Chess, out?: Facts8x8): Facts8x8 {
   resetFacts8x8(f);
   const { board } = extractInt8Board8x8FromChess(chess);
   addGeometry(board, f);
-  addMobility(chess, f);
+  addMobility(chess, board, f);
+  addDominance(f);
+  return f;
+}
+
+/**
+ * Samme som computeFacts8x8, men mobilitet fra den gamle chess.js-referansen (addMobilityReference).
+ * Brukes bare av tester og målinger for å sammenligne.
+ */
+export function computeFacts8x8Reference(chess: Chess, out?: Facts8x8): Facts8x8 {
+  const f = out ?? createFacts8x8();
+  resetFacts8x8(f);
+  const { board } = extractInt8Board8x8FromChess(chess);
+  addGeometry(board, f);
+  addMobilityReference(chess, f);
   addDominance(f);
   return f;
 }
@@ -359,24 +735,49 @@ export function fenFromBoard8x8(board: Int8Array, turn: PlayerColor): string {
   return `${placement} ${turn === 1 ? 'w' : 'b'} - - 0 1`;
 }
 
+/** Kaster feil for ugyldig brett, med samme krav som chess.js/fenFromBoard8x8 (64 felt, kjente koder, én konge hver). */
+function validateBoard8x8(board: Int8Array): void {
+  if (board.length !== SQUARES_8X8) throw new Error(`Brettet må ha 64 felt, fikk ${board.length}`);
+  let whiteKings = 0;
+  let blackKings = 0;
+  for (let sq = 0; sq < SQUARES_8X8; sq++) {
+    const p = board[sq];
+    const abs = p > 0 ? p : -p;
+    if (abs > PIECE_KING) throw new Error(`Ugyldig brikkekode ${p} på felt ${sq}`);
+    if (p === PIECE_KING) whiteKings++;
+    else if (p === -PIECE_KING) blackKings++;
+  }
+  if (whiteKings !== 1 || blackKings !== 1) throw new Error('Stillingen må ha nøyaktig én hvit og én svart konge');
+}
+
 /**
  * Samme facts som computeFacts8x8, men fra brett og tur alene (uten chess.js-historikk).
  *
- * Geometrifaktene (attackCount, attackerTypeCount, potential, attacked, latent, kingNeighbour,
- * pawnPath, dominanceClass) er identiske med computeFacts8x8 på samme stilling.
- *
- * Mobilitet kan avvike fra den ekte stillingen på tre måter:
- * - Rokade finnes ikke (`- -`), så kongens rokademål g1/c1/g8/c8 mangler.
- * - En passant finnes ikke, så bondefangst på en passant-felt mangler.
- * - Terminal stilling er bare matt, patt og for lite materiale. Remis etter tre like stillinger og
- *   50-trekksregelen oppdages ikke, fordi halvtrekkstelleren og historikken ikke finnes.
- * Brukes ved replay, der bare brettet er lagret.
+ * Rokaderettigheter og en passant-felt sendes inn (samme som stillingen de er lagret fra). Remis etter
+ * tre like stillinger og 50-trekksregelen oppdages ikke, fordi historikk og halvtrekkstelling ikke finnes.
+ * Terminal stilling er matt, patt eller for lite materiale.
  */
-export function computeFacts8x8FromBoard(board: Int8Array, turn: PlayerColor, out?: Facts8x8): Facts8x8 {
+export function computeFacts8x8FromRecord(
+  board: Int8Array,
+  turn: PlayerColor,
+  castleRights: CastleRights8x8,
+  epSquare: number,
+  out?: Facts8x8
+): Facts8x8 {
+  validateBoard8x8(board);
   const f = out ?? createFacts8x8();
   resetFacts8x8(f);
   addGeometry(board, f);
-  addMobility(new Chess(fenFromBoard8x8(board, turn)), f);
+  mobilityFromBoard8x8(board, turn, castleRights, epSquare, f);
   addDominance(f);
   return f;
+}
+
+/**
+ * Samme facts som computeFacts8x8, men fra brett og tur alene, uten rokade og en passant (`- -`).
+ * Mobilitet kan da avvike fra den ekte stillingen: rokade (g1/c1/g8/c8) og bondefangst på en
+ * passant-felt mangler. Brukes ved replay der bare brettet er lagret. Se computeFacts8x8FromRecord.
+ */
+export function computeFacts8x8FromBoard(board: Int8Array, turn: PlayerColor, out?: Facts8x8): Facts8x8 {
+  return computeFacts8x8FromRecord(board, turn, NO_CASTLE_RIGHTS_8X8, -1, out);
 }
