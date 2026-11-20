@@ -153,6 +153,9 @@ export function shelfSlotForRating(rating: number): number {
 /** Minste antall ratingpartier i et brettformat før ratingen registreres (NSF krever 5; vi bruker 10). */
 export const MIN_RATING_GAMES = 10;
 
+/** Etablert rating på et brett: minst så mange ratingpartier. Brukes av Duell-filteret og Hurtigrating. */
+export const ESTABLISHED_RATING_MIN_GAMES = 30;
+
 /** Fargetrinn etter antall ratingpartier: oransje fra 10, gul fra 30, grønn fra 50. */
 export type RatingTier = 'none' | 'orange' | 'yellow' | 'green';
 

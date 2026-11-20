@@ -1,7 +1,7 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { Download, Info, CheckCircle2 } from 'lucide-react';
 import { LabTournamentBot, formatBotDisplayTag } from '../neuralLab/labTournamentBots';
-import { ratingTierForGames } from '../neuralLab/brainInspection';
+import { ratingTierForGames, ESTABLISHED_RATING_MIN_GAMES } from '../neuralLab/brainInspection';
 import type { RatingTier } from '../neuralLab/brainInspection';
 import {
   planShelf,
@@ -46,7 +46,6 @@ const FAMILY_CHOICES: Family8x8[] = ['8x8-m', '8x8-v2'];
 /** Alle plasser på ratingstigen, 100 til 2000 med steg 2. */
 const SHELF_SLOTS: number[] = Array.from({ length: 951 }, (_, i) => 100 + i * 2);
 const ZERO_ID = '__nullvekter__';
-const ENDELIG_MIN_GAMES = 30;
 const MIN_GAMES_OPTIONS: number[] = [10, 30, 50];
 
 const MIN_GAMES_PILL: Record<number, { active: string; label: string }> = {
@@ -176,12 +175,12 @@ export const ExportView: React.FC<ExportViewProps> = ({ labBots }) => {
     ? Object.values(diff.statusBySlot).filter((s) => s === 'endret').length
     : null;
 
-  const underEndelig = picked.filter((c) => c.games < ENDELIG_MIN_GAMES).length;
+  const underEndelig = picked.filter((c) => c.games < ESTABLISHED_RATING_MIN_GAMES).length;
   const endeligBlocked: string | null =
     picked.length === 0
       ? 'Ingen botter oppfyller kravet, så det finnes ingen endelig fil.'
       : underEndelig > 0
-        ? `Endelig fil krever at alle valgte botter har minst ${ENDELIG_MIN_GAMES} ratingpartier. ${underEndelig} har færre.`
+        ? `Endelig fil krever at alle valgte botter har minst ${ESTABLISHED_RATING_MIN_GAMES} ratingpartier. ${underEndelig} har færre.`
         : null;
   const effectiveKind: 'prove' | 'endelig' =
     kind === 'endelig' && !endeligBlocked ? 'endelig' : 'prove';

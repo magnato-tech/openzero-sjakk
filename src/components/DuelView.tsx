@@ -36,6 +36,9 @@ import {
   visibleBots,
 } from '../neuralLab/botListFilter';
 import { displayBotName, displayBotTag } from '../neuralLab/botDisplayName';
+import { ESTABLISHED_RATING_MIN_GAMES } from '../neuralLab/brainInspection';
+import { QuickRatingPanel } from './QuickRatingPanel';
+import type { QuickRef } from './QuickRatingPanel';
 
 interface DuelViewProps {
   labBots: LabTournamentBot[];
@@ -120,11 +123,28 @@ function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => window.setTimeout(resolve, ms));
 }
 
+/** Etablert rating på valgt brett (Duell-filteret og referansene i Hurtigrating): barnebot fast 100, lab-bot med minst ESTABLISHED_RATING_MIN_GAMES partier. */
+function establishedRatingOn(
+  p: Participant,
+  board: GameBoardFormat,
+  botByKey: Map<string, LabTournamentBot>
+): RefRating | null {
+  if (p.isKids) return { rating: 100, games: null };
+  const bot = botByKey.get(p.key);
+  if (!bot) return null;
+  const rating = getBotFormatRating(bot, board);
+  if (rating === null) return null;
+  const games = getBotFormatGames(bot, board);
+  return games >= ESTABLISHED_RATING_MIN_GAMES ? { rating, games } : null;
+}
+
 const COUNT_PRESETS = [20, 50, 100, 200, 500];
 const MIN_GAMES = 2;
 const MAX_GAMES = 2000;
 const BATCH_MS = 40;
 const SEED_BASE = 70000;
+/** Egen seed-serie per referanse i Hurtigrating (større enn duellens, så de ikke overlapper). */
+const QUICK_SEED_STEP = 1000000;
 const TIE_BREAK_NOISE = 0.015;
 
 const END_LABELS: Record<GameEndKind, string> = {
@@ -305,6 +325,18 @@ export const DuelView: React.FC<DuelViewProps> = ({ labBots, labBotsLoaded, user
     [participants]
   );
 
+  // Lab-botene per nøkkel (for målt rating i filteret og Hurtigrating)
+  const botByKey = useMemo(
+    () => new Map<string, LabTournamentBot>(labSorted.map((b): [string, LabTournamentBot] => [`lab:${b.id}`, b])),
+    [labSorted]
+  );
+
+  // Temp-buffer til Hurtigrating (samme størrelse som duellen)
+  const quickTempInput = useMemo(
+    () => new Float32Array(Math.max(FEATURE_SET_DIMS.D, FEATURE_SET_6X6_DIMS.D, FEATURE_SET_8X8_DIMS.D, 842)),
+    []
+  );
+
   const defaultAKey = labSorted[0] ? `lab:${labSorted[0].id}` : participants[0]?.key ?? '';
   const defaultBKey = labSorted[labSorted.length - 1]
     ? `lab:${labSorted[labSorted.length - 1].id}`
@@ -322,6 +354,9 @@ export const DuelView: React.FC<DuelViewProps> = ({ labBots, labBotsLoaded, user
   // Hjernefilter per side (tom = alle)
   const [aBrain, setABrain] = useState<Set<string>>(() => new Set());
   const [bBrain, setBBrain] = useState<Set<string>>(() => new Set());
+  // Filter «Etablert rating» per side (av = alle botter)
+  const [aEst, setAEst] = useState<boolean>(false);
+  const [bEst, setBEst] = useState<boolean>(false);
   // Visning: rask («Bare resultat») eller trekk for trekk («Se partiene»)
   const [viewMode, setViewMode] = useState<ShowMode>('raskt');
   const [speed, setSpeed] = useState<DuelSpeed>('normal');
@@ -377,8 +412,16 @@ export const DuelView: React.FC<DuelViewProps> = ({ labBots, labBotsLoaded, user
   // Listene for A og B: D-filter, hjernefilter og alfabetisk sortering, hver for seg
   const aDFilter = effectiveDepth(boardParticipants, aDepthPick, board);
   const bDFilter = effectiveDepth(boardParticipants, bDepthPick, board);
-  const aList = visibleBots(boardParticipants, aDepthPick, aBrain, board);
-  const bList = visibleBots(boardParticipants, bDepthPick, bBrain, board);
+  // Listene med etablert-filter av (bare botter med etablert rating på brettet, når filteret er på)
+  const isEstablished = (p: Participant) => establishedRatingOn(p, board, botByKey) !== null;
+  const listFor = (depth: 0 | 1, brain: Set<string>, est: boolean): Participant[] => {
+    const base = visibleBots(boardParticipants, depth, brain, board);
+    return est ? base.filter(isEstablished) : base;
+  };
+  const aList = listFor(aDepthPick, aBrain, aEst);
+  const bList = listFor(bDepthPick, bBrain, bEst);
+  const aEstCount = visibleBots(boardParticipants, aDepthPick, aBrain, board).filter(isEstablished).length;
+  const bEstCount = visibleBots(boardParticipants, bDepthPick, bBrain, board).filter(isEstablished).length;
   const pickFrom = (list: Participant[], key: string | null): Participant | undefined =>
     list.find((p) => p.key === key) ??
     (key ? list.find((p) => p.key === key.replace(/__D\d+$/, '')) : undefined) ??
@@ -391,15 +434,17 @@ export const DuelView: React.FC<DuelViewProps> = ({ labBots, labBotsLoaded, user
   const aD = depthAllowed(aP) ? aDFilter : 0;
   const bD = depthAllowed(bP) ? bDFilter : 0;
 
-  // Endrer D-filter eller hjernefilter for én side. Faller valgt bot ut, byttes den til første i listen.
-  function changeSide(side: 'A' | 'B', patch: { depth?: 0 | 1; brain?: Set<string> }) {
+  // Endrer D-filter, hjernefilter eller etablert-filter for én side. Faller valgt bot ut, byttes den til første i listen.
+  function changeSide(side: 'A' | 'B', patch: { depth?: 0 | 1; brain?: Set<string>; est?: boolean }) {
     const isA = side === 'A';
     const depth = patch.depth ?? (isA ? aDepthPick : bDepthPick);
     const brain = patch.brain ?? (isA ? aBrain : bBrain);
+    const est = patch.est ?? (isA ? aEst : bEst);
     if (patch.depth !== undefined) (isA ? setADepthPick : setBDepthPick)(patch.depth);
     if (patch.brain !== undefined) (isA ? setABrain : setBBrain)(patch.brain);
+    if (patch.est !== undefined) (isA ? setAEst : setBEst)(patch.est);
     const current = isA ? aP : bP;
-    const next = visibleBots(boardParticipants, depth, brain, board);
+    const next = listFor(depth, brain, est);
     if (!current || !next.some((p) => p.key === current.key)) {
       (isA ? setAKeyPick : setBKeyPick)(next[0]?.key ?? null);
     }
@@ -740,6 +785,16 @@ export const DuelView: React.FC<DuelViewProps> = ({ labBots, labBotsLoaded, user
           board={board}
           disabled={running}
         />
+        <div className="flex flex-wrap items-center gap-2">
+          <Pill
+            active={side === 'A' ? aEst : bEst}
+            disabled={running}
+            title={`Bare botter med etablert rating (minst ${ESTABLISHED_RATING_MIN_GAMES} ratingpartier på ${board})`}
+            onClick={() => changeSide(side, { est: !(side === 'A' ? aEst : bEst) })}
+          >
+            {`Etablert rating (≥${ESTABLISHED_RATING_MIN_GAMES} partier) (${side === 'A' ? aEstCount : bEstCount})`}
+          </Pill>
+        </div>
         {list.length === 0 ? (
           <p className="text-sm text-slate-400">Ingen botter passer filteret</p>
         ) : (
@@ -777,6 +832,32 @@ export const DuelView: React.FC<DuelViewProps> = ({ labBots, labBotsLoaded, user
         {note && <p className="text-[11px] text-slate-500">{note}</p>}
       </div>
     );
+  };
+
+  // Hurtigrating: Bot A mot valgte referanser (etablerte botter som kan spille brettet, uten A selv)
+  const aNetQ = aP ? netByKey.get(aP.key) : undefined;
+  const quickRefs: QuickRef[] = boardParticipants.flatMap((p) => {
+    if (!aP || p.key === aP.key || !canBotPlayOnBoard(p, board)) return [];
+    const r = establishedRatingOn(p, board, botByKey);
+    return r ? [{ key: p.key, label: p.label, rating: r.rating, games: r.games, searchDepth: p.searchDepth }] : [];
+  });
+  // Oppsett for ett hurtigrating-parti. Farger veksler med partinummeret, og hver referanse har sin egen seed.
+  const makeQuickGameOpts = (ref: QuickRef, refIndex: number, gi: number): PlayGameOptions => {
+    const refNet = netByKey.get(ref.key);
+    if (!aNetQ || !refNet) throw new Error('Mangler nett for Hurtigrating');
+    const aWhite = gi % 2 === 0;
+    return {
+      board,
+      whiteNet: aWhite ? aNetQ : refNet,
+      blackNet: aWhite ? refNet : aNetQ,
+      whiteDepth: aWhite ? aD : ref.searchDepth,
+      blackDepth: aWhite ? ref.searchDepth : aD,
+      rng: new SeededRandom(SEED_BASE + (refIndex + 1) * QUICK_SEED_STEP + gi * 97),
+      tempInput: quickTempInput,
+      tieBreakNoise: TIE_BREAK_NOISE,
+      maxPlies: maxPliesForBoard,
+      recordMoves: false,
+    };
   };
 
   const modeSwitch = (
@@ -1199,6 +1280,17 @@ export const DuelView: React.FC<DuelViewProps> = ({ labBots, labBotsLoaded, user
           <p className="text-sm text-slate-400">Ingen duell kjørt ennå. Velg botter og trykk «Start duell».</p>
         )}
       </section>
+
+      {aP && aNetQ && (
+        <QuickRatingPanel
+          key={`${board}|${aP.key}|${aD}`}
+          board={board}
+          aName={`${aP.tag}-D${aD}`}
+          refs={quickRefs}
+          disabled={running}
+          makeGameOpts={makeQuickGameOpts}
+        />
+      )}
         </>
       )}
     </div>
